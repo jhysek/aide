@@ -49,6 +49,52 @@ afterEach(() => {
 })
 
 describe('project chat lifecycle and persistence', () => {
+  it('persists a separate chat model per project and uses its provider and model for new turns', async () => {
+    const agents = structuredClone(project.settings.agents)
+    const selected = { provider: 'codex' as const, model: 'gpt-6.1-sol', label: 'Sol 6.1' }
+    repo.updateProject(project.id, { settings: { ...project.settings, chatAgent: selected } })
+    getDb().$client.close()
+    initDb(dir)
+    expect(repo.getProject(project.id).settings.chatAgent).toEqual(selected)
+    expect(repo.getProject(project.id).settings.agents).toEqual(agents)
+
+    const accepted = sendChat(project.id, 'Hello with the selected model')
+    expect(accepted.messages.every((m) => m.provider === selected.provider && m.model === selected.model)).toBe(true)
+    await tick()
+    expect(getAdapter).toHaveBeenNthCalledWith(1, selected.provider)
+    expect(calls[0].opts).toMatchObject({ model: selected.model, readOnly: true, webSearch: true })
+
+    const other = repo.createProject('Other project', '/other')
+    sendChat(other.id, 'Hello with the project default')
+    await tick()
+    expect(getAdapter).toHaveBeenNthCalledWith(2, other.settings.agents.orchestrator.provider)
+    expect(calls[1].opts.model).toBe(other.settings.agents.orchestrator.model)
+    expect(repo.getProject(other.id).settings.chatAgent).toBeUndefined()
+  })
+
+  it('keeps an accepted turn on its selected model and applies a model change to the next turn', async () => {
+    const selected = { provider: 'codex' as const, model: 'gpt-6.1-sol' }
+    repo.updateProject(project.id, { settings: { ...project.settings, chatAgent: selected } })
+    sendChat(project.id, 'Remember this question')
+    const next = { provider: 'claude' as const, model: 'claude-sonnet-5-5' }
+    repo.updateProject(project.id, { settings: { ...project.settings, chatAgent: next } })
+    await tick()
+    expect(getAdapter).toHaveBeenNthCalledWith(1, selected.provider)
+    expect(calls[0].opts.model).toBe(selected.model)
+    calls[0].result.resolve(success({ reply: 'I remember it.', tasks: [] }))
+    await tick()
+
+    sendChat(project.id, 'Follow up using the new model')
+    await tick()
+    expect(getAdapter).toHaveBeenNthCalledWith(2, next.provider)
+    expect(calls[1].opts.model).toBe(next.model)
+    expect(calls[1].opts.prompt).toContain('Remember this question')
+    expect(calls[1].opts.prompt).toContain('I remember it.')
+    expect(repo.listChatMessages(project.id).map((m) => m.model)).toEqual([
+      selected.model, selected.model, next.model, next.model
+    ])
+  })
+
   it('acknowledges and reserves before async work, prevents duplicates, and allows other projects', async () => {
     const context = deferred<Awaited<ReturnType<typeof loadProjectContext>>>()
     vi.mocked(loadProjectContext).mockReturnValue(context.promise)

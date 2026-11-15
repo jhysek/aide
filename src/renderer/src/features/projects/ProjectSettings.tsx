@@ -3,14 +3,13 @@ import { AnimatePresence, motion } from 'motion/react'
 import { toast } from 'sonner'
 import { Bot, Eye, FileText, EyeOff, GitBranch, ImageIcon, Network, Plus, Trash2, X } from 'lucide-react'
 import { cn } from '@/lib/cn'
-import { Button, Input, Label, ProviderDot, Select } from '@/components/ui'
+import { Button, Input, Label, Select } from '@/components/ui'
+import { ModelPicker } from '@/components/ModelPicker'
 import { useActiveProject, useStore } from '@/store/useStore'
 import { getDeployCommand } from '@shared/deployCommands'
 import {
   DEFAULT_SETTINGS,
   TIERS,
-  type AgentConfig,
-  type ModelOption,
   type Project,
   type ProjectContextFiles,
   type Tier
@@ -412,44 +411,6 @@ function RoleRow({ icon, title, hint, children }: { icon: ReactNode; title: stri
         <span className="block text-[11px] text-faint">{hint}</span>
       </span>
       {children}
-    </div>
-  )
-}
-
-function ModelPicker({ models, value, onChange }: { models: ModelOption[]; value: AgentConfig; onChange: (a: AgentConfig) => void }) {
-  const key = `${value.provider}:${value.model}`
-  const known = models.some((m) => `${m.provider}:${m.model}` === key)
-  return (
-    <div className="flex min-w-0 flex-1 items-center gap-2">
-      <ProviderDot provider={value.provider} />
-      <Select
-        value={key}
-        className="min-w-0 flex-1"
-        onChange={(v) => {
-          const m = models.find((x) => `${x.provider}:${x.model}` === v)
-          if (m) onChange({ ...value, provider: m.provider, model: m.model, label: m.label })
-        }}
-      >
-        {!known && <option value={key}>{value.label ?? value.model}</option>}
-        <optgroup label="Claude (Claude Code)">
-          {models
-            .filter((m) => m.provider === 'claude')
-            .map((m) => (
-              <option key={m.model} value={`claude:${m.model}`}>
-                {m.label}
-              </option>
-            ))}
-        </optgroup>
-        <optgroup label="ChatGPT (Codex)">
-          {models
-            .filter((m) => m.provider === 'codex')
-            .map((m) => (
-              <option key={m.model} value={`codex:${m.model}`}>
-                {m.label}
-              </option>
-            ))}
-        </optgroup>
-      </Select>
     </div>
   )
 }

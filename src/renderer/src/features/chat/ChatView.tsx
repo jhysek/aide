@@ -1,8 +1,10 @@
 import { useEffect, useRef, useState } from 'react'
 import { useStore as useZustandStore } from 'zustand'
 import { ArrowUp, MessageSquare, Square, LoaderCircle, ArrowUpRight } from 'lucide-react'
-import type { ChatMessage, Project } from '@shared/types'
-import { AgentChip, Button, Textarea } from '@/components/ui'
+import { toast } from 'sonner'
+import type { AgentConfig, ChatMessage, Project } from '@shared/types'
+import { Button, Textarea } from '@/components/ui'
+import { ModelPicker } from '@/components/ModelPicker'
 import { useStore } from '@/store/useStore'
 import { cn } from '@/lib/cn'
 import { createChatStore, EMPTY_CHAT } from './state'
@@ -12,10 +14,14 @@ const chat = createChatStore(window.aide)
 export function ChatView({ project }: { project: Project }) {
   const state = useZustandStore(chat.store, (s) => s.projects[project.id] ?? EMPTY_CHAT)
   const [retry, setRetry] = useState(0)
+  const [savingModel, setSavingModel] = useState(false)
+  const savingModelRef = useRef(false)
+  const models = useStore((s) => s.models)
+  const updateProject = useStore((s) => s.updateProject)
   const scroll = useRef<HTMLDivElement>(null)
   const nearBottom = useRef(true)
   const composing = useRef(false)
-  const agent = project.settings.agents.orchestrator
+  const agent = project.settings.chatAgent ?? project.settings.agents.orchestrator
   const running = state.messages.find((m) => m.status === 'running')
 
   useEffect(() => chat.connect(project.id), [project.id, retry])
@@ -29,14 +35,35 @@ export function ChatView({ project }: { project: Project }) {
     store.selectTask(id)
   }
 
+  async function selectModel(selected: AgentConfig) {
+    if (savingModelRef.current) return
+    savingModelRef.current = true
+    setSavingModel(true)
+    try {
+      await updateProject({ ...project, settings: { ...project.settings, chatAgent: selected } })
+    } catch (error) {
+      toast.error('Could not change chat model', { description: String(error) })
+    } finally {
+      savingModelRef.current = false
+      setSavingModel(false)
+    }
+  }
+
+  function send() {
+    if (!savingModelRef.current) void chat.send(project.id)
+  }
+
   return (
     <div className="flex h-full min-h-0 flex-col">
-      <div className="flex shrink-0 items-center justify-between border-b border-line px-6 py-3">
+      <div className="flex shrink-0 items-center justify-between gap-4 border-b border-line px-6 py-3">
         <div>
           <h1 className="text-[14px] font-medium">Project chat</h1>
           <p className="mt-0.5 text-[11px] text-muted">Read project files, research the web, and turn ideas into tasks.</p>
         </div>
-        <AgentChip provider={agent.provider} label={agent.label || agent.model} />
+        <div className="flex w-60 shrink-0">
+          <ModelPicker models={models} value={agent} label="Chat model" disabled={savingModel || state.sending || !!running}
+            onChange={(selected) => void selectModel(selected)} />
+        </div>
       </div>
       <div ref={scroll} onScroll={() => {
         const el = scroll.current
@@ -70,14 +97,14 @@ export function ChatView({ project }: { project: Project }) {
             onKeyDown={(e) => {
               if (e.key === 'Enter' && !e.shiftKey && !composing.current && !e.nativeEvent.isComposing && e.keyCode !== 229) {
                 e.preventDefault()
-                void chat.send(project.id)
+                send()
               }
             }} />
           <div className="mt-2 flex items-center justify-between">
             <span className="text-[11px] text-faint">Enter to send · Shift+Enter for a new line</span>
             {running ? <Button onClick={() => void chat.stop(project.id, running.id)} size="sm"><Square size={12} /> Stop</Button> :
-              <Button variant="primary" size="sm" onClick={() => void chat.send(project.id)}
-                disabled={!state.loaded || state.loading || state.sending || !state.draft.trim()}>
+              <Button variant="primary" size="sm" onClick={send}
+                disabled={!state.loaded || state.loading || state.sending || savingModel || !state.draft.trim()}>
                 <ArrowUp size={13} /> {state.sending ? 'Sending…' : 'Send'}
               </Button>}
           </div>

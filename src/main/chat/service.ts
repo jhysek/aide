@@ -26,7 +26,7 @@ export function sendChat(projectId: string, content: string): ChatSnapshot {
   const turn: ActiveTurn = { messageId: '' }
   active.set(projectId, turn)
   try {
-    const messages = repo.recordChatTurn(projectId, content.trim(), project.settings.agents.orchestrator)
+    const messages = repo.recordChatTurn(projectId, content.trim(), project.settings.chatAgent ?? project.settings.agents.orchestrator)
     turn.messageId = messages[1].id
     for (const message of messages) emit.chatChanged(message)
     setImmediate(() => { void execute(project, turn) })
@@ -57,7 +57,7 @@ async function execute(project: Project, turn: ActiveTurn): Promise<void> {
     if (!current()) return
     const context = await loadProjectContext(project.path)
     if (!current()) return
-    const agent = project.settings.agents.orchestrator
+    const agent = project.settings.chatAgent ?? project.settings.agents.orchestrator
     const prompt = buildChatPrompt(project, repo.listTasks(project.id), repo.listChatMessages(project.id))
     turn.process = getAdapter(agent.provider).run({
       cwd: project.path, model: agent.model, prompt,

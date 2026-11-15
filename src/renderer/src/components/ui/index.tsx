@@ -71,19 +71,25 @@ export function Select({
   value,
   onChange,
   children,
-  className
+  className,
+  disabled,
+  'aria-label': ariaLabel
 }: {
   value: string
   onChange: (v: string) => void
   children: ReactNode
   className?: string
+  disabled?: boolean
+  'aria-label'?: string
 }) {
   return (
     <select
+      disabled={disabled}
+      aria-label={ariaLabel}
       value={value}
       onChange={(e) => onChange(e.target.value)}
       className={cn(
-        'h-8 rounded-lg border border-line bg-black/30 px-2 text-[13px] text-fg outline-none focus:border-accent/60',
+        'h-8 rounded-lg border border-line bg-black/30 px-2 text-[13px] text-fg outline-none focus:border-accent/60 disabled:opacity-40',
         className
       )}
     >
