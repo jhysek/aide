@@ -1,3 +1,4 @@
+import { fallbackAgent, isUsageLimitError } from '../agents/fallback'
 import { getAdapter } from '../agents/registry'
 import * as repo from '../repo'
 import { pickWorker } from './routing'
@@ -37,12 +38,17 @@ async function run(taskId: string): Promise<void> {
     } catch {
       /* use orchestrator */
     }
-    const proc = getAdapter(agent.provider).run(
-      { cwd: project.path, model: agent.model, prompt: titlePrompt(task.description), jsonSchema: TITLE_SCHEMA, readOnly: true },
-      () => {}
-    )
-    const timer = setTimeout(() => proc.cancel(), 60_000)
-    const res = await proc.result.finally(() => clearTimeout(timer))
+    const attempt = async (a: typeof agent) => {
+      const proc = getAdapter(a.provider).run(
+        { cwd: project.path, model: a.model, prompt: titlePrompt(task.description), jsonSchema: TITLE_SCHEMA, readOnly: true },
+        () => {}
+      )
+      const timer = setTimeout(() => proc.cancel(), 60_000)
+      return proc.result.finally(() => clearTimeout(timer))
+    }
+    let res = await attempt(agent)
+    const alt = isUsageLimitError(res) ? fallbackAgent(agent) : null
+    if (alt) res = await attempt(alt)
     if (res.isError || res.cancelled) return
     const title = extractTitle(res.structured, res.finalText)
     if (!title) return

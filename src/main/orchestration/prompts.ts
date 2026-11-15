@@ -77,6 +77,15 @@ ${plan ? `\n<plan from="orchestrator">\n${plan.instructions}\n</plan>\n` : ''}
 When you are done, reply with a short summary of what you changed and how you verified it.`
 }
 
+/** Prefixes a prompt with task context for a worker that switched provider and has no session to resume. */
+export function switchedProviderPrompt(task: Task, prompt: string): string {
+  return `${workerPrompt(task, null)}
+
+Note: a different agent already started on this task. Its work is committed in this worktree; check \`git log\` and \`git diff\` to see what exists before continuing.
+
+${prompt}`
+}
+
 export function fixPrompt(review: ReviewResult): string {
   const comments = review.comments.map((c, i) => `${i + 1}. ${c}`).join('\n')
   return `The reviewer requested changes to your work:

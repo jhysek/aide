@@ -1,5 +1,6 @@
 import { existsSync } from 'node:fs'
 import { TIERS, type AgentConfig, type AgentEvent, type AgentRole, type Task, type Tier } from '@shared/types'
+import { fallbackAgent, isUsageLimitError } from '../agents/fallback'
 import { getAdapter } from '../agents/registry'
 import type { AgentProcess, AgentResult, AgentRunOptions } from '../agents/types'
 import { commitAll, createWorktree, diffSummary, fullDiff, mergeMainIntoWorktree } from '../git/worktrees'
@@ -16,6 +17,7 @@ import {
   orchestratorPrompt,
   REVIEW_SCHEMA,
   reviewerPrompt,
+  switchedProviderPrompt,
   workerPrompt,
   type OrchestratorPlan,
   type ReviewResult
@@ -26,6 +28,8 @@ class CancelledError extends Error {}
 interface Control {
   cancelled: boolean
   current: AgentProcess | null
+  /** Agents (`provider:model`) that hit their usage limit during this pipeline run. */
+  exhausted: Set<string>
 }
 
 const active = new Map<string, Control>()
@@ -45,23 +49,80 @@ export function cancelAll(): void {
   for (const id of active.keys()) cancelTask(id)
 }
 
+const agentKey = (a: AgentConfig) => `${a.provider}:${a.model}`
 const label = (a: AgentConfig) => a.label ?? a.model
 
 function setStatus(taskId: string, statusText: string, extra: Partial<Task> = {}): Task {
   return repo.updateTask(taskId, { statusText, ...extra })
 }
 
-/** Runs one agent, records its run and events, and throws when it is cancelled. */
+/**
+ * Runs one agent, switching once to the analogous model on the other provider when the
+ * usage limit is hit. Returns the agent that actually ran.
+ */
 async function runAgent(
   ctl: Control,
   task: Task,
   role: AgentRole,
   agent: AgentConfig,
-  opts: Omit<AgentRunOptions, 'model'> & { note?: string }
-): Promise<AgentResult> {
+  opts: Omit<AgentRunOptions, 'model'> & { note?: string; systemAppendFor?: (a: AgentConfig) => string }
+): Promise<{ res: AgentResult; agent: AgentConfig }> {
+  const switchTo = (to: AgentConfig, note: string): AgentConfig => {
+    const prompt = opts.resumeSessionId ? switchedProviderPrompt(task, opts.prompt) : opts.prompt
+    opts = {
+      ...opts,
+      prompt,
+      systemAppend: opts.systemAppendFor ? opts.systemAppendFor(to) : opts.systemAppend,
+      resumeSessionId: null, note: [opts.note, note].filter(Boolean).join('\n') }
+    return to
+  }
+  const preFallback = ctl.exhausted.has(agentKey(agent)) ? fallbackAgent(agent) : null
+  if (preFallback) {
+    agent = switchTo(
+      preFallback,
+      `${label(agent)} is out of usage — using ${label(preFallback)} instead`
+    )
+  }
+  const first = await runOnce(ctl, task, role, agent, opts)
+  if (!first.res.isError || !isUsageLimitError(first.res)) return finish(first, role, agent)
+  ctl.exhausted.add(agentKey(agent))
+  const alt = fallbackAgent(agent)
+  if (!alt || ctl.exhausted.has(agentKey(alt))) return finish(first, role, agent)
+  const msg = `${label(agent)} hit its usage limit — switching to ${label(alt)}`
+  repo.addRunEvent(first.runId, task.id, { type: 'system', text: msg })
+  setStatus(task.id, `${roleTitle(role)} · ${msg}`.slice(0, 160))
+  const next = switchTo(alt, `Continuing on ${label(alt)} after ${label(agent)} hit its usage limit`)
+  const second = await runOnce(ctl, task, role, next, opts)
+  if (second.res.isError && isUsageLimitError(second.res)) ctl.exhausted.add(agentKey(next))
+  return finish(second, role, next, agent)
+}
+
+function finish(
+  r: { res: AgentResult; runId: string },
+  role: AgentRole,
+  agent: AgentConfig,
+  original?: AgentConfig
+): { res: AgentResult; agent: AgentConfig } {
+  if (r.res.isError) {
+    const who = original
+      ? `${roleTitle(role)} · ${label(original)} → ${label(agent)}`
+      : `${roleTitle(role)} · ${label(agent)}`
+    throw new Error(`${who} failed: ${(r.res.errorMessage ?? 'unknown error').slice(0, 500)}`)
+  }
+  return { res: r.res, agent }
+}
+
+/** Runs one agent once, records its run and events, and throws when it is cancelled. */
+async function runOnce(
+  ctl: Control,
+  task: Task,
+  role: AgentRole,
+  agent: AgentConfig,
+  opts: Omit<AgentRunOptions, 'model'> & { note?: string; systemAppendFor?: (a: AgentConfig) => string }
+): Promise<{ res: AgentResult; runId: string }> {
   if (ctl.cancelled) throw new CancelledError()
   const run = repo.createRun({ taskId: task.id, role, provider: agent.provider, model: agent.model })
-  const { note, ...agentOpts } = opts
+  const { note, systemAppendFor: _unused, ...agentOpts } = opts
   if (note) repo.addRunEvent(run.id, task.id, { type: 'system', text: note })
   const who = `${roleTitle(role)} · ${label(agent)}`
   let lastStatusAt = 0
@@ -89,8 +150,7 @@ async function runAgent(
     cliSessionId: res.sessionId
   })
   if (res.cancelled || ctl.cancelled) throw new CancelledError()
-  if (res.isError) throw new Error(`${who} failed: ${(res.errorMessage ?? 'unknown error').slice(0, 500)}`)
-  return res
+  return { res, runId: run.id }
 }
 
 function roleTitle(role: AgentRole): string {
@@ -122,7 +182,7 @@ export interface StartOptions {
 
 export function startTask(taskId: string, opts: StartOptions = {}): void {
   if (active.has(taskId)) return
-  const ctl: Control = { cancelled: false, current: null }
+  const ctl: Control = { cancelled: false, current: null, exhausted: new Set() }
   active.set(taskId, ctl)
   void runPipeline(ctl, taskId, opts).finally(() => active.delete(taskId))
 }
@@ -180,10 +240,11 @@ async function runPipeline(ctl: Control, taskId: string, opts: StartOptions): Pr
       worker = agents.workers[opts.workerIndex]
       prompt = workerPrompt(task, null, opts.feedback)
     } else {
-      const res = await runAgent(ctl, task, 'orchestrator', agents.orchestrator, {
+      const { res } = await runAgent(ctl, task, 'orchestrator', agents.orchestrator, {
         cwd,
         prompt: orchestratorPrompt(task, agents.workers, opts.feedback),
         systemAppend: instructionsFor(agents.orchestrator),
+        systemAppendFor: instructionsFor,
         jsonSchema: ORCHESTRATOR_SCHEMA as unknown as Record<string, unknown>,
         readOnly: true
       })
@@ -199,13 +260,17 @@ async function runPipeline(ctl: Control, taskId: string, opts: StartOptions): Pr
 
     let fixes = 0
     for (;;) {
-      const res = await runAgent(ctl, task, 'worker', worker, {
+      const ran = await runAgent(ctl, task, 'worker', worker, {
         cwd,
         prompt,
         systemAppend: instructionsFor(worker),
+        systemAppendFor: instructionsFor,
         resumeSessionId: sessionId,
         note: opts.feedback && fixes === 0 ? `You: ${opts.feedback}` : undefined
       })
+      const res = ran.res
+      if (agentKey(ran.agent) !== agentKey(worker)) sessionId = null
+      worker = ran.agent
       sessionId = res.sessionId ?? sessionId
       await commitAll(cwd, `aide: ${task.title}${fixes ? ` (fix ${fixes})` : ''}`)
 
@@ -217,13 +282,14 @@ async function runPipeline(ctl: Control, taskId: string, opts: StartOptions): Pr
 
       setStatus(taskId, `Reviewer · ${label(agents.reviewer)} is reviewing…`)
       const review = parseReview(
-        await runAgent(ctl, task, 'reviewer', agents.reviewer, {
+        (await runAgent(ctl, task, 'reviewer', agents.reviewer, {
           cwd,
           prompt: reviewerPrompt(task, await fullDiff(project.path, cwd), res.finalText, opts.feedback, wasApplied),
           systemAppend: instructionsFor(agents.reviewer),
+        systemAppendFor: instructionsFor,
           jsonSchema: REVIEW_SCHEMA as unknown as Record<string, unknown>,
           readOnly: true
-        })
+        })).res
       )
       if (review.verdict === 'approve') {
         finishWaiting(taskId, `Reviewer approved: ${review.summary}`.slice(0, 200))

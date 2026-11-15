@@ -50,6 +50,7 @@ export const claudeAdapter: AgentAdapter = {
         structured: state.structured,
         isError,
         cancelled,
+        rateLimited: isError && !!state.rateLimited,
         errorMessage: isError ? (stderr.trim() || state.finalText || `claude exited with ${exitCode}`) : undefined
       }
     })

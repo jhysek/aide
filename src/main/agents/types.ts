@@ -22,6 +22,8 @@ export interface AgentResult {
   isError: boolean
   cancelled: boolean
   errorMessage?: string
+  /** The provider reported that the usage / rate limit was hit. */
+  rateLimited?: boolean
 }
 
 export interface AgentProcess {

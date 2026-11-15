@@ -86,3 +86,13 @@ describe('unwrapShell', () => {
     expect(unwrapShell('ls -la')).toBe('ls -la')
   })
 })
+
+describe('rate_limit_event', () => {
+  it('flags rejected status only', () => {
+    const s: ClaudeParseState = { sessionId: null, finalText: '', structured: null, isError: false }
+    parseClaudeLine({ type: 'rate_limit_event', rate_limit_info: { status: 'allowed' } }, s)
+    expect(s.rateLimited).toBeFalsy()
+    parseClaudeLine({ type: 'rate_limit_event', rate_limit_info: { status: 'rejected' } }, s)
+    expect(s.rateLimited).toBe(true)
+  })
+})

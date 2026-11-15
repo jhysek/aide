@@ -38,6 +38,7 @@ export interface ClaudeParseState {
   finalText: string
   structured: unknown
   isError: boolean
+  rateLimited?: boolean
 }
 
 /** Maps one line of `claude -p --output-format stream-json --verbose` to normalized events. */
@@ -65,6 +66,9 @@ export function parseClaudeLine(obj: any, state: ClaudeParseState): AgentEvent[]
           out.push({ type: 'tool_result', output: clip(stringifyContent(block.content)), isError: !!block.is_error })
         }
       }
+      break
+    case 'rate_limit_event':
+      if (obj.rate_limit_info?.status === 'rejected') state.rateLimited = true
       break
     case 'result': {
       state.finalText = typeof obj.result === 'string' ? obj.result : ''
