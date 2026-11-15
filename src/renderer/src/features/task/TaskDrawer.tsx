@@ -175,19 +175,21 @@ function DrawerContent({ task, expanded }: { task: Task; expanded: boolean }) {
 
           {/* actions */}
           <div className="mt-3 flex flex-wrap items-center gap-1.5">
-            {!done && hasChanges && !running && (
+            {!done && !running && (task.column === 'review' ? !!task.worktreePath : hasChanges) && (
               <Button variant="gradient" onClick={() => set({ applyTaskId: task.id })}>
                 <ArrowUpRight size={14} /> Apply to main
-                <span className="ml-1 font-mono text-[11px] text-white/75">
-                  +{summary!.insertions} −{summary!.deletions}
-                </span>
+                {summary?.hasChanges && (
+                  <span className="ml-1 font-mono text-[11px] text-white/75">
+                    +{summary.insertions} −{summary.deletions}
+                  </span>
+                )}
               </Button>
             )}
             {running ? (
               <Button variant="danger" onClick={() => void window.aide.tasks.cancel(task.id)}>
                 <Square size={12} /> Stop
               </Button>
-            ) : !done && (
+            ) : !done && task.column !== 'review' && (
               <div className="relative flex">
                 <Button
                   variant={hasChanges ? 'secondary' : 'primary'}
