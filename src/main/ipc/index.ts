@@ -9,7 +9,7 @@ import { getSubscriptionUsage } from '../usage'
 import { listModels } from '../agents/registry'
 import { loadProjectContext } from '../orchestration/context'
 import { cancelTask, isRunning, startTask } from '../orchestration/pipeline'
-import { applyToMain, checkConflicts, copyToMain, diffSummary, fullDiff, git, mergeMainIntoWorktree, removeWorktree } from '../git/worktrees'
+import { appliedDiff, applyToMain, checkConflicts, copyToMain, diffSummary, fullDiff, git, mergeMainIntoWorktree, parseNumstat, removeWorktree } from '../git/worktrees'
 import { ensureTerminal, killTerminal, resizeTerminal, writeTerminal } from '../terminal/ptyManager'
 
 export function registerIpc(): void {
@@ -105,12 +105,19 @@ export function registerIpc(): void {
 
   handle(IPC.tasksDiffSummary, async (id: string) => {
     const task = repo.getTask(id)
-    if (!task.worktreePath) return { files: [], insertions: 0, deletions: 0, hasChanges: false }
+    if (!task.worktreePath) {
+      if (task.appliedCommit) {
+        return parseNumstat(await appliedDiff(repo.getProject(task.projectId).path, task.appliedCommit, true))
+      }
+      return { files: [], insertions: 0, deletions: 0, hasChanges: false }
+    }
     return diffSummary(repo.getProject(task.projectId).path, task.worktreePath)
   })
   handle(IPC.tasksDiff, async (id: string) => {
     const task = repo.getTask(id)
-    if (!task.worktreePath) return ''
+    if (!task.worktreePath) {
+      return task.appliedCommit ? appliedDiff(repo.getProject(task.projectId).path, task.appliedCommit) : ''
+    }
     return fullDiff(repo.getProject(task.projectId).path, task.worktreePath)
   })
 

@@ -138,6 +138,31 @@ export async function fullDiff(repo: string, worktree: string): Promise<string> 
   return git(worktree, ['diff', ...staged, base])
 }
 
+/** Diff of an already applied task: the commit on main against its first parent. */
+export async function appliedDiff(repo: string, commit: string, numstat = false): Promise<string> {
+  try {
+    return await git(repo, ['diff', ...(numstat ? ['--numstat'] : []), `${commit}^1`, commit])
+  } catch {
+    return ''
+  }
+}
+
+export function parseNumstat(out: string): DiffSummary {
+  const files = out
+    .split('\n')
+    .filter(Boolean)
+    .map((l) => {
+      const [ins, del, ...rest] = l.split('\t')
+      return { path: rest.join('\t'), insertions: Number(ins) || 0, deletions: Number(del) || 0 }
+    })
+  return {
+    files,
+    insertions: files.reduce((n, f) => n + f.insertions, 0),
+    deletions: files.reduce((n, f) => n + f.deletions, 0),
+    hasChanges: files.length > 0
+  }
+}
+
 /** Uncommitted changes in the main checkout, ignoring aide's own folder. */
 async function dirtyFiles(repo: string): Promise<string[]> {
   const out = await git(repo, ['status', '--porcelain'])
