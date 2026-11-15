@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { ArrowDown, ArrowUp, Check, GitBranch, Loader2, RefreshCw, Search } from 'lucide-react'
+import { ArrowDown, ArrowUp, Check, EyeOff, GitBranch, Loader2, RefreshCw, Search } from 'lucide-react'
 import { toast } from 'sonner'
 import { Button } from '@/components/ui'
 import { cn } from '@/lib/cn'
@@ -17,15 +17,15 @@ export function ReposView({ project }: { project: Project }) {
   const inFlight = useRef(false)
   const pending = useRef(false)
 
-  const apply = useCallback(
-    (list: RepoStatus[]) => {
-      setRepos(list)
-      useStore.getState().set({
-        repoAttention: { ...useStore.getState().repoAttention, [project.id]: list.filter(needsAttention).length }
-      })
-    },
-    [project.id]
-  )
+  const hiddenRepos = project.settings.hiddenRepos
+  const visibleRepos = repos?.filter((r) => !hiddenRepos?.includes(r.path)) ?? null
+
+  useEffect(() => {
+    if (!visibleRepos) return
+    useStore.setState((s) => ({
+      repoAttention: { ...s.repoAttention, [project.id]: visibleRepos.filter(needsAttention).length }
+    }))
+  }, [repos, hiddenRepos, project.id])
 
   const refresh = useCallback(
     async (opts?: { silent?: boolean }) => {
@@ -37,7 +37,7 @@ export function ReposView({ project }: { project: Project }) {
       inFlight.current = true
       if (!opts?.silent) setBusy(true)
       try {
-        apply(await window.aide.repos.list(project.id))
+        setRepos(await window.aide.repos.list(project.id))
       } catch (e) {
         if (!opts?.silent) toast.error('Could not read repositories', { description: String(e) })
       } finally {
@@ -49,13 +49,33 @@ export function ReposView({ project }: { project: Project }) {
         }
       }
     },
-    [project.id, apply]
+    [project.id]
   )
+
+  const hide = async (r: RepoStatus) => {
+    try {
+      const updated = await window.aide.repos.setHidden(project.id, r.path, true)
+      useStore.setState((s) => ({ projects: s.projects.map((x) => (x.id === updated.id ? updated : x)) }))
+      toast(`Hid ${r.name}`, {
+        description: 'Show it again in Project settings → Repositories.',
+        action: {
+          label: 'Undo',
+          onClick: () =>
+            void window.aide.repos.setHidden(project.id, r.path, false).then((p) => {
+              useStore.setState((s) => ({ projects: s.projects.map((x) => (x.id === p.id ? p : x)) }))
+              void refresh()
+            }).catch((e) => toast.error('Could not show repository', { description: String(e) }))
+        }
+      })
+    } catch (e) {
+      toast.error('Could not hide repository', { description: String(e) })
+    }
+  }
 
   const rescan = async () => {
     setBusy(true)
     try {
-      apply(await window.aide.repos.rescan(project.id))
+      setRepos(await window.aide.repos.rescan(project.id))
     } catch (e) {
       toast.error('Rescan failed', { description: String(e) })
     } finally {
@@ -74,13 +94,13 @@ export function ReposView({ project }: { project: Project }) {
       window.removeEventListener('focus', onFocus)
       clearInterval(t)
     }
-  }, [refresh])
+  }, [refresh, hiddenRepos])
 
-  const current = repos?.find((r) => r.path === selected) ?? null
+  const current = visibleRepos?.find((r) => r.path === selected) ?? null
   useEffect(() => {
-    if (repos && selected && !current) setSelected(null)
-    if (repos && !selected && repos.length === 1) setSelected(repos[0].path)
-  }, [repos, selected, current])
+    if (visibleRepos && selected && !current) setSelected(null)
+    if (visibleRepos && !selected && visibleRepos.length === 1) setSelected(visibleRepos[0].path)
+  }, [repos, hiddenRepos, selected, current])
 
   return (
     <div className="flex h-full min-h-0">
@@ -102,9 +122,9 @@ export function ReposView({ project }: { project: Project }) {
               <Loader2 size={16} className="animate-spin" />
             </div>
           )}
-          {repos?.length === 0 && (
+          {visibleRepos?.length === 0 && (
             <div className="rounded-xl border border-line bg-white/[0.02] p-5 text-[12.5px] leading-relaxed text-muted">
-              No git repositories were found in <span className="font-mono text-fg">{project.path}</span> (looked up to 3 levels deep).
+              No visible git repositories in <span className="font-mono text-fg">{project.path}</span> (scanned up to 3 levels deep; hidden repos are listed in Project settings → Repositories).
               If the project folder itself should be a repo, initialize git from project settings, then press Rescan.
               <div className="mt-3">
                 <Button size="sm" onClick={() => void rescan()}>
@@ -113,8 +133,8 @@ export function ReposView({ project }: { project: Project }) {
               </div>
             </div>
           )}
-          {repos?.map((r) => (
-            <RepoCard key={r.path} repo={r} active={r.path === selected} onClick={() => setSelected(r.path === selected ? null : r.path)} />
+          {visibleRepos?.map((r) => (
+            <RepoCard key={r.path} repo={r} active={r.path === selected} onClick={() => setSelected(r.path === selected ? null : r.path)} onHide={() => void hide(r)} />
           ))}
         </div>
       </div>
@@ -165,18 +185,21 @@ export function RepoBadges({ repo }: { repo: RepoStatus }) {
   )
 }
 
-function RepoCard({ repo, active, onClick }: { repo: RepoStatus; active: boolean; onClick: () => void }) {
+function RepoCard({ repo, active, onClick, onHide }: { repo: RepoStatus; active: boolean; onClick: () => void; onHide: () => void }) {
   return (
-    <button
+    <div
+      role="button"
+      tabIndex={0}
       onClick={onClick}
+      onKeyDown={(e) => e.key === 'Enter' && e.target === e.currentTarget && onClick()}
       className={cn(
-        'w-full rounded-xl border bg-white/[0.02] p-3 text-left transition-colors hover:bg-white/[0.05]',
+        'group relative w-full cursor-pointer rounded-xl border bg-white/[0.02] p-3 text-left transition-colors hover:bg-white/[0.05]',
         active ? 'border-accent/60 bg-white/[0.05]' : 'border-line'
       )}
     >
       <div className="flex items-baseline justify-between gap-2">
         <span className="truncate text-[13px] font-semibold">{repo.name}</span>
-        <span className="truncate font-mono text-[10.5px] text-faint">{repo.path}</span>
+        <span className="truncate font-mono text-[10.5px] text-faint group-hover:invisible">{repo.path}</span>
       </div>
       <div className="mt-1 mb-2 flex items-center gap-1 text-[11.5px] text-muted">
         <GitBranch size={11} />
@@ -184,6 +207,16 @@ function RepoCard({ repo, active, onClick }: { repo: RepoStatus; active: boolean
         {repo.upstream && <span className="truncate text-faint">→ {repo.upstream}</span>}
       </div>
       {repo.error ? <div className="text-[11px] text-failed">{repo.error}</div> : <RepoBadges repo={repo} />}
-    </button>
+      <button
+        title="Hide this repository"
+        onClick={(e) => {
+          e.stopPropagation()
+          onHide()
+        }}
+        className="absolute top-2 right-2 hidden rounded p-1 text-faint group-hover:block hover:bg-white/[0.1] hover:text-fg"
+      >
+        <EyeOff size={12} />
+      </button>
+    </div>
   )
 }

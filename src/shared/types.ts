@@ -43,6 +43,8 @@ export interface ProjectSettings {
   autoStart: boolean
   /** Git repos inside the project folder (relative paths, '.' = root). Undefined = never scanned. */
   repos?: string[]
+  /** Repos (relative paths) the user hid from the Repos tab. Still scanned, just not shown. */
+  hiddenRepos?: string[]
 }
 
 export interface RepoFile {

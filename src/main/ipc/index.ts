@@ -29,7 +29,7 @@ export function registerIpc(): void {
   }
   const statusAll = (projectId: string) => {
     const project = repo.getProject(projectId)
-    return Promise.all((project.settings.repos ?? []).map((r) => repos.repoStatus(join(project.path, r), r, repos.nestedRepos(r, project.settings.repos ?? []))))
+    return Promise.all((project.settings.repos ?? []).filter((r) => !(project.settings.hiddenRepos ?? []).includes(r)).map((r) => repos.repoStatus(join(project.path, r), r, repos.nestedRepos(r, project.settings.repos ?? []))))
   }
   const rescan = (projectId: string) => {
     const project = repo.getProject(projectId)
@@ -39,6 +39,13 @@ export function registerIpc(): void {
   handle(IPC.reposList, (projectId: string) => {
     if (repo.getProject(projectId).settings.repos === undefined) return rescan(projectId)
     return statusAll(projectId)
+  })
+  handle(IPC.reposSetHidden, (projectId: string, p: string, hidden: boolean) => {
+    const project = repo.getProject(projectId)
+    // Un-hiding is always allowed so entries whose folder disappeared can still be removed.
+    if (hidden && !(project.settings.repos ?? []).includes(p)) throw new Error('Unknown repository.')
+    const rest = (project.settings.hiddenRepos ?? []).filter((r) => r !== p)
+    return repo.updateProject(projectId, { settings: { ...project.settings, hiddenRepos: hidden ? [...rest, p].sort() : rest } })
   })
   handle(IPC.reposRescan, (projectId: string) => rescan(projectId))
   handle(IPC.reposStatus, (projectId: string, p: string) => {
@@ -70,7 +77,7 @@ export function registerIpc(): void {
   })
   handle(IPC.projectsUpdate, (id: string, patch) => {
     // The repo list is owned by the main process; a stale renderer copy must not overwrite it.
-    if (patch.settings) patch = { ...patch, settings: { ...patch.settings, repos: repo.getProject(id).settings.repos } }
+    if (patch.settings) patch = { ...patch, settings: { ...patch.settings, repos: repo.getProject(id).settings.repos, hiddenRepos: repo.getProject(id).settings.hiddenRepos } }
     return repo.updateProject(id, patch)
   })
   handle(IPC.projectsRemove, (id: string) => {

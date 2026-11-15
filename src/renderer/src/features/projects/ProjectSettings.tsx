@@ -1,7 +1,7 @@
 import { useEffect, useState, type ReactNode } from 'react'
 import { AnimatePresence, motion } from 'motion/react'
 import { toast } from 'sonner'
-import { Bot, Eye, FileText, GitBranch, ImageIcon, Network, Plus, Trash2, X } from 'lucide-react'
+import { Bot, Eye, FileText, EyeOff, GitBranch, ImageIcon, Network, Plus, Trash2, X } from 'lucide-react'
 import { cn } from '@/lib/cn'
 import { Button, Input, Label, ProviderDot, Select } from '@/components/ui'
 import { useActiveProject, useStore } from '@/store/useStore'
@@ -58,6 +58,42 @@ function SettingsBody({ project, onClose }: { project: Project; onClose: () => v
     void loadCtx()
   }, [project.id])
 
+  // Repository lists are managed separately; keep them in step with the settings draft.
+  const repos = project.settings.repos
+  const hiddenRepos = project.settings.hiddenRepos
+  useEffect(() => {
+    setDraft((d) => ({ ...d, settings: { ...d.settings, repos, hiddenRepos } }))
+  }, [repos, hiddenRepos])
+  const [tab, setTab] = useState<'general' | 'repos'>('general')
+  useEffect(() => {
+    if (tab !== 'repos') return
+    let active = true
+    void window.aide.projects.list().then((projects) => {
+      const current = projects.find((p) => p.id === project.id)
+      if (!active || !current) return
+      useStore.setState((s) => ({
+        projects: s.projects.map((p) => p.id === project.id
+          ? { ...p, settings: { ...p.settings, repos: current.settings.repos } }
+          : p)
+      }))
+    }).catch((e) => {
+      if (active) toast.error('Could not load repositories', { description: String(e) })
+    })
+    return () => { active = false }
+  }, [project.id, tab])
+  const hiddenList = hiddenRepos ?? []
+  const hiddenSet = new Set(hiddenList)
+  const foundSet = new Set(project.settings.repos ?? [])
+  const allRepos = [...new Set([...(project.settings.repos ?? []), ...hiddenList])].sort((a, b) => (a === '.' ? -1 : b === '.' ? 1 : a.localeCompare(b)))
+  const setRepoHidden = async (path: string, hidden: boolean) => {
+    try {
+      const updated = await window.aide.repos.setHidden(project.id, path, hidden)
+      useStore.setState((s) => ({ projects: s.projects.map((x) => (x.id === updated.id ? updated : x)) }))
+    } catch (e) {
+      toast.error(hidden ? 'Could not hide repository' : 'Could not show repository', { description: String(e) })
+    }
+  }
+
   const agents = draft.settings.agents
   const setAgents = (patch: Partial<typeof agents>) =>
     setDraft((d) => ({ ...d, settings: { ...d.settings, agents: { ...d.settings.agents, ...patch } } }))
@@ -81,7 +117,25 @@ function SettingsBody({ project, onClose }: { project: Project; onClose: () => v
         </Button>
       </header>
 
+      <div className="flex shrink-0 gap-1 border-b border-line px-5">
+        {(['general', 'repos'] as const).map((t) => (
+          <button
+            key={t}
+            onClick={() => setTab(t)}
+            className={cn(
+              '-mb-px border-b-2 px-3 py-2 text-[12.5px] font-medium transition-colors',
+              tab === t ? 'border-accent text-fg' : 'border-transparent text-muted hover:text-fg'
+            )}
+          >
+            {t === 'general' ? 'General' : 'Repositories'}
+            {t === 'repos' && hiddenList.length > 0 && <span className="ml-1.5 text-[10px] text-faint">{hiddenList.length} hidden</span>}
+          </button>
+        ))}
+      </div>
+
       <div className="min-h-0 flex-1 space-y-7 overflow-y-auto px-5 py-5">
+        {tab === 'general' && (
+          <>
         <Section title="General">
           <Label>Name</Label>
           <Input value={draft.name} onChange={(e) => setDraft({ ...draft, name: e.target.value })} />
@@ -240,7 +294,7 @@ function SettingsBody({ project, onClose }: { project: Project; onClose: () => v
           <div className="flex gap-2">
             <Button
               variant="secondary"
-              onClick={() => setDraft((d) => ({ ...d, settings: { ...structuredClone(DEFAULT_SETTINGS), repos: d.settings.repos } }))}
+              onClick={() => setDraft((d) => ({ ...d, settings: { ...structuredClone(DEFAULT_SETTINGS), repos: d.settings.repos, hiddenRepos: d.settings.hiddenRepos } }))}
             >
               Reset agents to defaults
             </Button>
@@ -255,6 +309,41 @@ function SettingsBody({ project, onClose }: { project: Project; onClose: () => v
             </Button>
           </div>
         </Section>
+          </>
+        )}
+        {tab === 'repos' && (
+          <>
+            <Section title="Repositories" description="Git repos found in the project folder. Hidden repos are not shown in the Repos tab, polled, or counted in its badge.">
+              {allRepos.length === 0 ? (
+                <p className="text-[12px] text-faint">No repositories found. Use Rescan in the Repos tab.</p>
+              ) : (
+                <div className="space-y-1.5">
+                  {allRepos.map((r) => {
+                    const hidden = hiddenSet.has(r)
+                    const missing = !foundSet.has(r)
+                    return (
+                      <div key={r} className="flex items-center gap-2 rounded-xl border border-line bg-white/[0.02] py-1.5 pr-2 pl-3">
+                        <span className={cn('truncate font-mono text-[12px]', hidden && 'text-muted')}>{r === '.' ? '. (project root)' : r}</span>
+                        {missing && <span className="rounded-md bg-failed/10 px-1.5 py-0.5 text-[10.5px] text-failed">not found</span>}
+                        <span className="ml-auto" />
+                        {hidden && <span className="text-[11px] text-faint">hidden</span>}
+                        {missing ? (
+                          <Button size="sm" onClick={() => void setRepoHidden(r, false)}>
+                            <Trash2 size={12} /> Remove
+                          </Button>
+                        ) : (
+                          <Button size="sm" onClick={() => void setRepoHidden(r, !hidden)}>
+                            {hidden ? <Eye size={12} /> : <EyeOff size={12} />} {hidden ? 'Show' : 'Hide'}
+                          </Button>
+                        )}
+                      </div>
+                    )
+                  })}
+                </div>
+              )}
+            </Section>
+          </>
+        )}
       </div>
 
       <footer className="flex items-center justify-end gap-2 border-t border-line px-5 py-3">

@@ -1,4 +1,4 @@
-import { useEffect } from 'react'
+import { useEffect, useRef } from 'react'
 import { Toaster } from 'sonner'
 import { FolderPlus, GitBranch, KanbanSquare } from 'lucide-react'
 import { cn } from '@/lib/cn'
@@ -10,6 +10,7 @@ import { NewTaskDialog, PendingMoveDialog } from '@/features/board/Dialogs'
 import { Sidebar } from '@/features/projects/Sidebar'
 import { ProjectSettings } from '@/features/projects/ProjectSettings'
 import { ReposView, needsAttention } from '@/features/repos/ReposView'
+import type { RepoStatus } from '@shared/types'
 import { TaskDrawer } from '@/features/task/TaskDrawer'
 import { ApplyDialog } from '@/features/task/ApplyDialog'
 import { TerminalPanel } from '@/features/terminal/TerminalPanel'
@@ -72,7 +73,7 @@ export function App() {
         <main className="flex min-w-0 flex-1 flex-col">
           <div className="relative flex min-h-0 flex-1">
             <div className="flex min-w-0 flex-1 flex-col pb-0">
-              {ready && project && <ProjectTabs projectId={project.id} tab={tab} />}
+              {ready && project && <ProjectTabs key={project.id} projectId={project.id} tab={tab} />}
               <div className="min-h-0 flex-1">
                 <ErrorBoundary label={tab === 'repos' ? 'Repos' : 'Board'}>
                   {ready && (project ? tab === 'repos' ? <ReposView key={project.id} project={project} /> : <Board /> : <Welcome />)}
@@ -116,18 +117,32 @@ export function App() {
 function ProjectTabs({ projectId, tab }: { projectId: string; tab: 'tasks' | 'repos' }) {
   const setProjectTab = useStore((s) => s.setProjectTab)
   const attention = useStore((s) => s.repoAttention[projectId] ?? 0)
+  const hiddenRepos = useStore((s) => s.projects.find((p) => p.id === projectId)?.settings.hiddenRepos)
+  const lastStatuses = useRef<RepoStatus[] | null>(null)
   useEffect(() => {
     // Keeps the badge fresh while the Tasks tab is shown (the Repos tab does its own refresh).
     if (tab === 'repos') return
+    let active = true
+    const apply = (list: RepoStatus[]) => {
+      const hidden = useStore.getState().projects.find((p) => p.id === projectId)?.settings.hiddenRepos ?? []
+      useStore.setState((s) => ({
+        repoAttention: { ...s.repoAttention, [projectId]: list.filter((r) => !hidden.includes(r.path) && needsAttention(r)).length }
+      }))
+    }
+    if (lastStatuses.current) apply(lastStatuses.current)
     const poll = () =>
       window.aide.repos.list(projectId).then(
-        (list) => useStore.getState().set({ repoAttention: { ...useStore.getState().repoAttention, [projectId]: list.filter(needsAttention).length } }),
+        (list) => {
+          if (!active) return
+          lastStatuses.current = list
+          apply(list)
+        },
         () => {}
       )
     void poll()
     const t = setInterval(poll, 30_000)
-    return () => clearInterval(t)
-  }, [projectId, tab])
+    return () => { active = false; clearInterval(t) }
+  }, [projectId, tab, hiddenRepos])
   const items = [
     { id: 'tasks' as const, label: 'Tasks', icon: KanbanSquare },
     { id: 'repos' as const, label: 'Repos', icon: GitBranch }
