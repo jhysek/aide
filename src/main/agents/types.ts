@@ -12,6 +12,8 @@ export interface AgentRunOptions {
   jsonSchema?: Record<string, unknown>
   /** Read-only roles (orchestrator, reviewer) cannot edit files. */
   readOnly?: boolean
+  /** Project chat only: enable read-only web research. */
+  webSearch?: boolean
 }
 
 export interface AgentResult {

@@ -77,6 +77,33 @@ describe('parseCodexLine', () => {
     )
     expect(out).toEqual([{ type: 'tool', name: 'edit', input: 'update a.ts, add b.ts' }])
   })
+
+  it('treats a top-level provider error as failure even after an agent message', () => {
+    const s: CodexParseState = { sessionId: null, finalText: '', isError: false }
+    parseCodexLine({ type: 'item.completed', item: { type: 'agent_message', text: '{"reply":"ok","tasks":[]}' } }, s)
+    parseCodexLine({ type: 'error', message: 'Authentication expired' }, s)
+    expect(s.isError).toBe(true)
+    expect(s.errorMessage).toBe('Authentication expired')
+  })
+
+  it('clears a recoverable reconnect error when the turn succeeds', () => {
+    const s: CodexParseState = { sessionId: null, finalText: '', isError: false }
+    parseCodexLine({ type: 'error', message: 'Reconnecting... 1/5' }, s)
+    parseCodexLine({ type: 'item.completed', item: { type: 'agent_message', text: 'Recovered reply' } }, s)
+    parseCodexLine({ type: 'turn.completed', usage: { output_tokens: 10 } }, s)
+    expect(s.isError).toBe(false)
+    expect(s.errorMessage).toBeUndefined()
+    expect(s.finalText).toBe('Recovered reply')
+  })
+
+  it('preserves terminal turn failures even if a completion event follows', () => {
+    const s: CodexParseState = { sessionId: null, finalText: '', isError: false }
+    parseCodexLine({ type: 'error', message: 'Reconnecting... 5/5' }, s)
+    parseCodexLine({ type: 'turn.failed', error: { message: 'Connection lost' } }, s)
+    parseCodexLine({ type: 'turn.completed' }, s)
+    expect(s.isError).toBe(true)
+    expect(s.errorMessage).toBe('Connection lost')
+  })
 })
 
 describe('unwrapShell', () => {

@@ -1,0 +1,110 @@
+import type { AgentEvent, ChatActivity, ChatMessage, ChatSnapshot, Project } from '@shared/types'
+import type { AgentProcess } from '../agents/types'
+import { getAdapter } from '../agents/registry'
+import { loadProjectContext, projectInstructions } from '../orchestration/context'
+import * as repo from '../repo'
+import { emit } from '../events'
+import { buildChatPrompt, CHAT_RESPONSE_SCHEMA, validateChatResponse } from './prompt'
+
+interface ActiveTurn {
+  messageId: string
+  process?: AgentProcess
+}
+const active = new Map<string, ActiveTurn>()
+
+export function chatHistory(projectId: string): ChatSnapshot {
+  repo.getProject(projectId)
+  return { messages: repo.listChatMessages(projectId), activeMessageId: active.get(projectId)?.messageId ?? null }
+}
+
+/** Reserve synchronously; return acceptance before context loading or CLI execution. */
+export function sendChat(projectId: string, content: string): ChatSnapshot {
+  if (typeof content !== 'string' || !content.trim()) throw new Error('Enter a message to send.')
+  if (content.length > 32_000) throw new Error('Messages must be at most 32,000 characters.')
+  const project = repo.getProject(projectId)
+  if (active.has(projectId)) throw new Error('This project already has a running chat. Stop it or wait for the reply.')
+  const turn: ActiveTurn = { messageId: '' }
+  active.set(projectId, turn)
+  try {
+    const messages = repo.recordChatTurn(projectId, content.trim(), project.settings.agents.orchestrator)
+    turn.messageId = messages[1].id
+    for (const message of messages) emit.chatChanged(message)
+    setImmediate(() => { void execute(project, turn) })
+    return { messages, activeMessageId: turn.messageId }
+  } catch (error) {
+    active.delete(projectId)
+    throw error
+  }
+}
+
+function activityForEvent(event: AgentEvent): Omit<ChatActivity, 'ts'> | null {
+  switch (event.type) {
+    case 'tool':
+      if (event.name === 'StructuredOutput') return null
+      return { kind: 'tool', text: `${event.name}${event.input ? `: ${event.input.slice(0, 400)}` : ''}` }
+    case 'tool_result': return { kind: event.isError ? 'error' : 'progress', text: event.isError ? 'Tool reported an error' : 'Tool finished' }
+    case 'session': return { kind: 'progress', text: 'Reading project context…' }
+    case 'thinking': case 'text': return { kind: 'progress', text: 'Preparing reply…' }
+    // Final JSON, commentary and tool output are never interpreted as actions or extra replies.
+    default: return null
+  }
+}
+
+async function execute(project: Project, turn: ActiveTurn): Promise<void> {
+  const current = () => active.get(project.id) === turn
+  let lastActivity = ''
+  try {
+    if (!current()) return
+    const context = await loadProjectContext(project.path)
+    if (!current()) return
+    const agent = project.settings.agents.orchestrator
+    const prompt = buildChatPrompt(project, repo.listTasks(project.id), repo.listChatMessages(project.id))
+    turn.process = getAdapter(agent.provider).run({
+      cwd: project.path, model: agent.model, prompt,
+      systemAppend: projectInstructions(agent.provider, context, project.path).slice(0, 32_000),
+      readOnly: true, webSearch: true, jsonSchema: CHAT_RESPONSE_SCHEMA
+    }, (event) => {
+      if (!current()) return
+      const activity = activityForEvent(event)
+      if (!activity || activity.text === lastActivity) return
+      lastActivity = activity.text
+      publish(repo.addChatActivity(turn.messageId, { ...activity, ts: Date.now() }))
+    })
+    const result = await turn.process.result
+    if (!current()) return
+    if (result.cancelled) {
+      publish(repo.endChatTurn(turn.messageId, 'cancelled', 'Stopped by you.'))
+    } else if (result.isError || result.exitCode !== 0) {
+      throw new Error(result.errorMessage || 'The chat agent failed. Check the CLI login and project model settings.')
+    } else {
+      let value = result.structured
+      if (value == null) {
+        try { value = JSON.parse(result.finalText) } catch { /* validation provides a visible error */ }
+      }
+      const response = validateChatResponse(value)
+      publish(repo.completeChatTurn(turn.messageId, response.reply, response.tasks))
+    }
+  } catch (error) {
+    if (current()) publish(repo.endChatTurn(turn.messageId, 'failed', String(error instanceof Error ? error.message : error).slice(0, 4000)))
+  } finally {
+    if (current()) active.delete(project.id)
+  }
+}
+
+function publish(message: ChatMessage | undefined): void {
+  if (message) emit.chatChanged(message)
+}
+
+export function cancelChat(projectId: string, messageId?: string): void {
+  const turn = active.get(projectId)
+  if (!turn || (messageId && turn.messageId !== messageId)) return
+  // Invalidate callbacks before killing the process or touching persistence.
+  active.delete(projectId)
+  try { turn.process?.cancel() } finally {
+    publish(repo.endChatTurn(turn.messageId, 'cancelled', 'Stopped by you.'))
+  }
+}
+
+export function cancelAllChats(): void {
+  for (const projectId of active.keys()) cancelChat(projectId)
+}

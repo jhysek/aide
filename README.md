@@ -33,6 +33,12 @@ pnpm typecheck
 Each project has its own agent roster (Project settings, `⌘,`). The project's `CLAUDE.md` and
 `AGENTS.md` are given to every agent, whichever CLI it runs on.
 
+The **Chat** tab keeps one saved conversation per project using its configured orchestrator
+model. The agent can read project files and search the web, including in folders without a
+root git repository. Ask it to create tasks to add real Backlog cards, then open them from
+the reply. Chat does not edit project files or start task runs. Drafts survive tab switches;
+running replies continue in the background and can be stopped with **Stop**.
+
 Task lifecycle:
 
 1. **Backlog**: drag a card to **In Progress** (or press Run) to start.

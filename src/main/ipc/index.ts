@@ -13,6 +13,7 @@ import { loadProjectContext } from '../orchestration/context'
 import { cancelTask, isRunning, startTask } from '../orchestration/pipeline'
 import { appliedDiff, applyToMain, checkConflicts, copyToMain, diffSummary, fullDiff, git, mergeMainIntoWorktree, parseNumstat, removeWorktree } from '../git/worktrees'
 import { ensureTerminal, killTerminal, resizeTerminal, writeTerminal } from '../terminal/ptyManager'
+import { cancelChat, chatHistory, sendChat } from '../chat/service'
 
 export function registerIpc(): void {
   const handle = (channel: string, fn: (...args: any[]) => unknown) =>
@@ -87,6 +88,7 @@ export function registerIpc(): void {
     return repo.updateProject(id, patch)
   })
   handle(IPC.projectsRemove, (id: string) => {
+    cancelChat(id)
     for (const t of repo.listTasks(id)) cancelTask(t.id)
     killTerminal(`project:${id}`)
     repo.removeProject(id)
@@ -102,6 +104,10 @@ export function registerIpc(): void {
   })
   handle(IPC.models, () => listModels())
   handle(IPC.usage, (opts?: { force?: boolean }) => getSubscriptionUsage(opts))
+
+  handle(IPC.chatHistory, (projectId: string) => chatHistory(projectId))
+  handle(IPC.chatSend, (projectId: string, content: string) => sendChat(projectId, content))
+  handle(IPC.chatCancel, (projectId: string, messageId: string) => cancelChat(projectId, messageId))
 
   // ---------- tasks ----------
   handle(IPC.tasksList, (projectId: string) => repo.listTasks(projectId))

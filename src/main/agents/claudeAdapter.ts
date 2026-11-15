@@ -8,7 +8,9 @@ export const claudeAdapter: AgentAdapter = {
   run(opts, onEvent) {
     const args = ['-p', '--output-format', 'stream-json', '--verbose', '--model', opts.model]
     if (opts.readOnly) {
-      args.push('--tools', 'Read,Grep,Glob', '--permission-mode', 'dontAsk')
+      const tools = opts.webSearch ? 'Read,Grep,Glob,WebSearch,WebFetch' : 'Read,Grep,Glob'
+      args.push('--tools', tools, '--permission-mode', 'dontAsk')
+      if (opts.webSearch) args.push('--allowedTools', tools)
     } else {
       // Workers run in an isolated git worktree. Auto mode lets them edit and run commands
       // without prompting, while a classifier still blocks risky actions.

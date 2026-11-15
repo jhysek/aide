@@ -14,13 +14,15 @@ export const codexAdapter: AgentAdapter = {
   run(opts, onEvent) {
     const sandbox = opts.readOnly ? 'read-only' : 'workspace-write'
     let schemaDir: string | null = null
-    const args = ['exec']
+    const args = opts.readOnly && opts.webSearch ? ['-a', 'never', 'exec'] : ['exec']
     if (opts.resumeSessionId) {
       args.push('resume', opts.resumeSessionId)
       args.push('-c', `sandbox_mode="${sandbox}"`)
     } else {
       args.push('--sandbox', sandbox, '-C', opts.cwd)
     }
+    // The global --search flag is not forwarded to exec; override its config explicitly.
+    if (opts.readOnly && opts.webSearch) args.push('-c', 'web_search="live"')
     args.push('--json', '--skip-git-repo-check', '-m', opts.model)
     if (opts.jsonSchema) {
       schemaDir = mkdtempSync(join(tmpdir(), 'aide-schema-'))

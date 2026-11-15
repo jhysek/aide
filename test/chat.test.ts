@@ -1,0 +1,270 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import type { AgentEvent, Project } from '../src/shared/types'
+import type { AgentResult, AgentRunOptions } from '../src/main/agents/types'
+
+vi.mock('../src/main/events', () => ({ emit: { taskChanged: vi.fn(), chatChanged: vi.fn() } }))
+vi.mock('../src/main/orchestration/context', () => ({ loadProjectContext: vi.fn(), projectInstructions: vi.fn(() => 'Project instructions') }))
+vi.mock('../src/main/agents/registry', () => ({ getAdapter: vi.fn() }))
+
+import { initDb, getDb } from '../src/main/db'
+import * as repo from '../src/main/repo'
+import { emit } from '../src/main/events'
+import { getAdapter } from '../src/main/agents/registry'
+import { loadProjectContext } from '../src/main/orchestration/context'
+import { cancelAllChats, cancelChat, chatHistory, sendChat } from '../src/main/chat/service'
+import { buildChatPrompt, chatHistoryForPrompt, validateChatResponse } from '../src/main/chat/prompt'
+
+function deferred<T>() {
+  let resolve!: (value: T) => void
+  let reject!: (reason: unknown) => void
+  const promise = new Promise<T>((yes, no) => { resolve = yes; reject = no })
+  return { promise, resolve, reject }
+}
+const tick = () => new Promise<void>((resolve) => setImmediate(resolve))
+const success = (structured: unknown): AgentResult => ({ exitCode: 0, sessionId: 'session', finalText: '', structured, isError: false, cancelled: false })
+let dir: string
+let project: Project
+let calls: { opts: AgentRunOptions; event: (event: AgentEvent) => void; result: ReturnType<typeof deferred<AgentResult>>; cancel: ReturnType<typeof vi.fn> }[]
+
+beforeEach(() => {
+  vi.clearAllMocks()
+  dir = mkdtempSync(join(tmpdir(), 'aide-chat-test-'))
+  initDb(dir)
+  project = repo.createProject('Alpha', join(dir, 'non-git-project'))
+  calls = []
+  vi.mocked(loadProjectContext).mockResolvedValue({ claudeMd: null, agentsMd: null, isGitRepo: false })
+  vi.mocked(getAdapter).mockImplementation(() => ({ provider: 'claude', run(opts, event) {
+    const call = { opts, event, result: deferred<AgentResult>(), cancel: vi.fn() }
+    calls.push(call)
+    return { result: call.result.promise, cancel: call.cancel }
+  } }))
+})
+afterEach(() => {
+  cancelAllChats()
+  getDb().$client.close()
+  rmSync(dir, { recursive: true, force: true })
+})
+
+describe('project chat lifecycle and persistence', () => {
+  it('acknowledges and reserves before async work, prevents duplicates, and allows other projects', async () => {
+    const context = deferred<Awaited<ReturnType<typeof loadProjectContext>>>()
+    vi.mocked(loadProjectContext).mockReturnValue(context.promise)
+    const accepted = sendChat(project.id, 'Hello')
+    expect(accepted.messages.map((m) => m.role)).toEqual(['user', 'assistant'])
+    expect(chatHistory(project.id).activeMessageId).toBe(accepted.activeMessageId)
+    expect(() => sendChat(project.id, 'Again')).toThrow('already has a running chat')
+    const other = repo.createProject('Beta', '/beta')
+    expect(sendChat(other.id, 'Other').messages.every((m) => m.projectId === other.id)).toBe(true)
+    await tick()
+    expect(calls).toHaveLength(0)
+    context.resolve({ claudeMd: null, agentsMd: null, isGitRepo: false })
+    await tick()
+    expect(calls).toHaveLength(2)
+    expect(calls[0].opts).toMatchObject({ cwd: project.path, readOnly: true, webSearch: true, model: project.settings.agents.orchestrator.model })
+    expect(calls[0].opts.systemAppend).toBe('Project instructions')
+  })
+
+  it('creates normal Backlog tasks once, only from the validated final result', async () => {
+    const { activeMessageId } = sendChat(project.id, 'Create tasks to fix the bug')
+    await tick()
+    const response = { reply: 'Here is the work to do.', tasks: [{ title: ' Fix bug ', description: 'Reproduce and fix it' }] }
+    calls[0].event({ type: 'text', text: JSON.stringify(response) })
+    calls[0].event({ type: 'result', text: JSON.stringify(response), isError: false })
+    calls[0].event({ type: 'result', text: JSON.stringify(response), isError: false })
+    expect(repo.listTasks(project.id)).toEqual([])
+    calls[0].result.resolve(success(response))
+    await tick()
+    const [task] = repo.listTasks(project.id)
+    expect(task).toMatchObject({ title: 'Fix bug', projectId: project.id, column: 'backlog', runState: 'idle', worktreePath: null })
+    expect(emit.taskChanged).toHaveBeenCalledExactlyOnceWith(task)
+    expect(chatHistory(project.id)).toMatchObject({ activeMessageId: null })
+    const reply = repo.listChatMessages(project.id)[1]
+    expect(reply).toMatchObject({ id: activeMessageId, status: 'completed', content: response.reply, createdTaskIds: [task.id] })
+    expect(reply.content).not.toContain('"tasks"')
+    expect(repo.completeChatTurn(activeMessageId!, response.reply, response.tasks)).toBeUndefined()
+    calls[0].event({ type: 'tool', name: 'late', input: 'ignored' })
+    expect(repo.listTasks(project.id)).toHaveLength(1)
+    getDb().$client.close()
+    initDb(dir)
+    expect(repo.listChatMessages(project.id)[1]).toEqual(reply)
+  })
+
+  it('saves ordinary replies without tasks and replays prior context on follow-up', async () => {
+    sendChat(project.id, 'Remember the file foo.ts')
+    await tick()
+    calls[0].result.resolve({ ...success(null), finalText: JSON.stringify({ reply: 'I found foo.ts.', tasks: [] }) })
+    await tick()
+    expect(repo.listTasks(project.id)).toHaveLength(0)
+    sendChat(project.id, 'What did I mention?')
+    await tick()
+    expect(calls[1].opts.prompt).toContain('Remember the file foo.ts')
+    expect(calls[1].opts.prompt).toContain('I found foo.ts.')
+    expect(calls[1].opts.prompt).toContain('What did I mention?')
+    expect(calls[1].opts.resumeSessionId).toBeUndefined()
+  })
+
+  it('retains the detailed user request when retrying a failed reply', async () => {
+    const request = 'Read src/main/repo.ts and explain how task ordering is persisted.'
+    sendChat(project.id, request)
+    await tick()
+    calls[0].result.resolve({ ...success(null), isError: true, errorMessage: 'Connection lost' })
+    await tick()
+    sendChat(project.id, 'Try again')
+    await tick()
+    expect(calls[1].opts.prompt).toContain(request)
+    expect(calls[1].opts.prompt).toContain('Try again')
+    expect(calls[1].opts.prompt).not.toContain('Connection lost')
+  })
+
+  it('rolls back all tasks if an action insert fails before completion', async () => {
+    getDb().$client.exec(`CREATE TRIGGER fail_chat_task BEFORE INSERT ON tasks
+      WHEN NEW.title = 'fail' BEGIN SELECT RAISE(ABORT, 'simulated insert failure'); END`)
+    sendChat(project.id, 'Create two tasks')
+    await tick()
+    calls[0].result.resolve(success({ reply: 'Proposed tasks', tasks: [
+      { title: 'first', description: '' }, { title: 'fail', description: '' }
+    ] }))
+    await tick()
+    expect(repo.listTasks(project.id)).toEqual([])
+    expect(emit.taskChanged).not.toHaveBeenCalled()
+    expect(repo.listChatMessages(project.id)[1]).toMatchObject({ status: 'failed', createdTaskIds: [], content: '' })
+  })
+
+  it.each([
+    { reply: 'Bad', tasks: [{ title: '', description: 'bad' }] },
+    { reply: 'Bad', tasks: [{ title: 'Valid first', description: '' }, { title: 'Wrong project', description: '', projectId: 'other' }] },
+    { reply: 'Bad', tasks: [], deleteProject: true },
+    { reply: '', tasks: [] },
+    null
+  ])('rejects an entire invalid response without partial actions: %j', async (response) => {
+    sendChat(project.id, 'Create tasks')
+    await tick()
+    calls[0].result.resolve(success(response))
+    await tick()
+    expect(repo.listTasks(project.id)).toHaveLength(0)
+    expect(emit.taskChanged).not.toHaveBeenCalled()
+    expect(repo.listChatMessages(project.id)[1]).toMatchObject({ status: 'failed', content: '', createdTaskIds: [] })
+    expect(chatHistory(project.id).activeMessageId).toBeNull()
+  })
+
+  it.each(['failure', 'rejection', 'cancelled'] as const)('does not execute actions on provider %s and releases the turn', async (mode) => {
+    sendChat(project.id, 'Create a task')
+    await tick()
+    const result = success({ reply: 'Done', tasks: [{ title: 'Must not exist', description: '' }] })
+    if (mode === 'rejection') calls[0].result.reject(new Error('Authentication required'))
+    else calls[0].result.resolve({ ...result, isError: true, cancelled: mode === 'cancelled', errorMessage: 'Provider failed' })
+    await tick()
+    expect(repo.listTasks(project.id)).toHaveLength(0)
+    expect(repo.listChatMessages(project.id)[1].status).toBe(mode === 'cancelled' ? 'cancelled' : 'failed')
+    expect(() => sendChat(project.id, 'Try again')).not.toThrow()
+  })
+
+  it('handles synchronous CLI failures visibly', async () => {
+    vi.mocked(getAdapter).mockImplementation(() => { throw new Error('Failed to start claude: ENOENT') })
+    sendChat(project.id, 'Hello')
+    await tick()
+    expect(repo.listChatMessages(project.id)[1]).toMatchObject({ status: 'failed', error: 'Failed to start claude: ENOENT' })
+    expect(chatHistory(project.id).activeMessageId).toBeNull()
+  })
+
+  it('ignores late callbacks/results after stop or deletion, including when a new turn exists', async () => {
+    const first = sendChat(project.id, 'Create a task').activeMessageId!
+    await tick()
+    cancelChat(project.id, first)
+    expect(calls[0].cancel).toHaveBeenCalledOnce()
+    expect(repo.listChatMessages(project.id)[1].status).toBe('cancelled')
+    const second = sendChat(project.id, 'New question').activeMessageId!
+    cancelChat(project.id, first) // An old renderer Stop request must not stop the new reply.
+    await tick()
+    expect(chatHistory(project.id).activeMessageId).toBe(second)
+    calls[0].event({ type: 'tool', name: 'late', input: '' })
+    calls[0].result.resolve(success({ reply: 'Late', tasks: [{ title: 'No', description: '' }] }))
+    await tick()
+    expect(repo.listTasks(project.id)).toHaveLength(0)
+    cancelChat(project.id)
+    repo.removeProject(project.id)
+    calls[1].event({ type: 'text', text: 'Late' })
+    calls[1].result.resolve(success({ reply: 'Late', tasks: [{ title: 'No', description: '' }] }))
+    await tick()
+    expect(repo.listChatMessages(project.id)).toHaveLength(0)
+    expect(repo.listTasks(project.id)).toHaveLength(0)
+  })
+
+  it('cancels before context finishes without launching a CLI', async () => {
+    const context = deferred<Awaited<ReturnType<typeof loadProjectContext>>>()
+    vi.mocked(loadProjectContext).mockReturnValue(context.promise)
+    const turn = sendChat(project.id, 'Hello')
+    await tick()
+    cancelChat(project.id, turn.activeMessageId!)
+    context.resolve({ claudeMd: null, agentsMd: null, isGitRepo: false })
+    await tick()
+    expect(calls).toHaveLength(0)
+    expect(repo.listChatMessages(project.id)[1].status).toBe('cancelled')
+  })
+
+  it('recovers unfinished turns after reopening the database', () => {
+    repo.recordChatTurn(project.id, 'unfinished', project.settings.agents.orchestrator)
+    getDb().$client.close()
+    initDb(dir)
+    repo.recoverStaleChatTurns()
+    expect(chatHistory(project.id)).toMatchObject({ activeMessageId: null, messages: [{ content: 'unfinished' }, { status: 'interrupted', createdTaskIds: [] }] })
+    expect(repo.listChatMessages(project.id)[1].error).toContain('Interrupted')
+    repo.removeProject(project.id)
+    expect(repo.listChatMessages(project.id)).toEqual([])
+  })
+
+  it('rejects blank, oversized, and unknown-project messages without history', () => {
+    expect(() => sendChat(project.id, ' \n ')).toThrow('Enter a message')
+    expect(() => sendChat(project.id, 'x'.repeat(32_001))).toThrow('32,000')
+    expect(() => sendChat('missing', 'Hello')).toThrow('not found')
+    expect(repo.listChatMessages(project.id)).toEqual([])
+  })
+})
+
+describe('chat prompt and action contract', () => {
+  it.each(['failed', 'cancelled', 'interrupted'] as const)('retains unanswered requests after %s turns, with bounded history and no failed assistant output', (status) => {
+    repo.recordChatTurn(project.id, 'earlier question', project.settings.agents.orchestrator)
+    repo.completeChatTurn(repo.listChatMessages(project.id)[1].id, 'earlier answer', [])
+    repo.recordChatTurn(project.id, 'detailed unanswered request', project.settings.agents.orchestrator)
+    repo.endChatTurn(repo.listChatMessages(project.id)[3].id, status, 'Provider error')
+    repo.recordChatTurn(project.id, 'Try again', project.settings.agents.orchestrator)
+    const messages = repo.listChatMessages(project.id).map((message) => message.status === status
+      ? { ...message, content: 'Unusable assistant output' } : message)
+    expect(chatHistoryForPrompt(messages).map((m) => m.content)).toEqual([
+      'earlier question', 'earlier answer', 'detailed unanswered request', 'Try again'
+    ])
+    expect(chatHistoryForPrompt(messages, 36).map((m) => m.content)).toEqual(['detailed unanswered request', 'Try again'])
+    expect(chatHistoryForPrompt(messages, 35).map((m) => m.content)).toEqual(['Try again'])
+    expect(buildChatPrompt(project, [], messages)).not.toContain('Unusable assistant output')
+    expect(repo.listChatMessages(project.id)).toHaveLength(6)
+  })
+
+  it('bounds complete recent exchanges, retains latest input, and isolates project data', () => {
+    repo.recordChatTurn(project.id, 'old question', project.settings.agents.orchestrator)
+    const old = repo.listChatMessages(project.id)[1]
+    repo.completeChatTurn(old.id, 'old answer', [])
+    repo.recordChatTurn(project.id, 'new question', project.settings.agents.orchestrator)
+    repo.completeChatTurn(repo.listChatMessages(project.id)[3].id, 'new answer', [])
+    repo.recordChatTurn(project.id, 'latest question', project.settings.agents.orchestrator)
+    const messages = repo.listChatMessages(project.id)
+    expect(chatHistoryForPrompt(messages, 40).map((m) => m.content)).toEqual(['new question', 'new answer', 'latest question'])
+    expect(chatHistoryForPrompt(messages, 1).map((m) => m.content)).toEqual(['latest question'])
+    expect(repo.listChatMessages(project.id)).toHaveLength(6)
+    const other = repo.createProject('SECRET PROJECT', '/secret')
+    const task = repo.createTask({ projectId: other.id, title: 'SECRET TASK', description: '' })
+    const alien = repo.recordChatTurn(other.id, 'SECRET MESSAGE', other.settings.agents.orchestrator)
+    const prompt = buildChatPrompt(project, [task], [...alien, ...messages])
+    expect(prompt).not.toContain('SECRET')
+    expect(prompt).toContain(project.path)
+    expect(prompt).toContain('latest question')
+  })
+
+  it('rejects extra operations and malformed task data', () => {
+    expect(() => validateChatResponse({ reply: 'OK', tasks: [{ title: 'x', description: '', operation: 'run' }] })).toThrow()
+    expect(() => validateChatResponse({ reply: 'OK', tasks: [{ title: 'x'.repeat(201), description: '' }] })).toThrow()
+    expect(validateChatResponse({ reply: ' OK ', tasks: [] })).toEqual({ reply: 'OK', tasks: [] })
+  })
+})

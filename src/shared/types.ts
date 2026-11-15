@@ -132,6 +132,38 @@ export interface Task {
   updatedAt: number
 }
 
+export type ChatStatus = 'running' | 'completed' | 'failed' | 'cancelled' | 'interrupted'
+
+export interface ChatActivity {
+  ts: number
+  kind: 'progress' | 'tool' | 'error'
+  text: string
+}
+
+/** One saved conversation per project; assistant messages also identify a turn. */
+export interface ChatMessage {
+  id: string
+  projectId: string
+  sequence: number
+  role: 'user' | 'assistant'
+  content: string
+  status: ChatStatus
+  provider: Provider
+  model: string
+  createdAt: number
+  updatedAt: number
+  activity: ChatActivity[]
+  createdTaskIds: string[]
+  error: string | null
+  /** Increases on every update so snapshots cannot overwrite newer events. */
+  revision: number
+}
+
+export interface ChatSnapshot {
+  messages: ChatMessage[]
+  activeMessageId: string | null
+}
+
 export type RunStatus = 'running' | 'succeeded' | 'failed' | 'cancelled'
 
 export interface Run {

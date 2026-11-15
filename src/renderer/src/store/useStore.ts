@@ -35,7 +35,7 @@ export interface PendingMove {
   reason: 'running' | 'unapplied'
 }
 
-export type ProjectTab = 'tasks' | 'repos'
+export type ProjectTab = 'tasks' | 'repos' | 'chat'
 
 interface State {
   ready: boolean

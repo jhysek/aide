@@ -1,10 +1,11 @@
 import { useEffect, useRef } from 'react'
 import { Toaster } from 'sonner'
-import { FolderPlus, GitBranch, KanbanSquare } from 'lucide-react'
+import { FolderPlus, GitBranch, KanbanSquare, MessageSquare } from 'lucide-react'
 import { cn } from '@/lib/cn'
 import { Button } from '@/components/ui'
 import { ErrorBoundary } from '@/components/ErrorBoundary'
-import { useActiveProject, useStore } from '@/store/useStore'
+import { useActiveProject, useStore, type ProjectTab } from '@/store/useStore'
+import { ChatView } from '@/features/chat/ChatView'
 import { Board } from '@/features/board/Board'
 import { NewTaskDialog, PendingMoveDialog } from '@/features/board/Dialogs'
 import { Sidebar } from '@/features/projects/Sidebar'
@@ -75,8 +76,8 @@ export function App() {
             <div className="flex min-w-0 flex-1 flex-col pb-0">
               {ready && project && <ProjectTabs key={project.id} projectId={project.id} tab={tab} />}
               <div className="min-h-0 flex-1">
-                <ErrorBoundary label={tab === 'repos' ? 'Repos' : 'Board'}>
-                  {ready && (project ? tab === 'repos' ? <ReposView key={project.id} project={project} /> : <Board /> : <Welcome />)}
+                <ErrorBoundary key={`${project?.id}:${tab}`} label={tab === 'chat' ? 'Chat' : tab === 'repos' ? 'Repos' : 'Board'}>
+                  {ready && (project ? tab === 'chat' ? <ChatView key={project.id} project={project} /> : tab === 'repos' ? <ReposView key={project.id} project={project} /> : <Board /> : <Welcome />)}
                 </ErrorBoundary>
               </div>
             </div>
@@ -114,7 +115,7 @@ export function App() {
   )
 }
 
-function ProjectTabs({ projectId, tab }: { projectId: string; tab: 'tasks' | 'repos' }) {
+function ProjectTabs({ projectId, tab }: { projectId: string; tab: ProjectTab }) {
   const setProjectTab = useStore((s) => s.setProjectTab)
   const attention = useStore((s) => s.repoAttention[projectId] ?? 0)
   const hiddenRepos = useStore((s) => s.projects.find((p) => p.id === projectId)?.settings.hiddenRepos)
@@ -145,6 +146,7 @@ function ProjectTabs({ projectId, tab }: { projectId: string; tab: 'tasks' | 're
   }, [projectId, tab, hiddenRepos])
   const items = [
     { id: 'tasks' as const, label: 'Tasks', icon: KanbanSquare },
+    { id: 'chat' as const, label: 'Chat', icon: MessageSquare },
     { id: 'repos' as const, label: 'Repos', icon: GitBranch }
   ]
   return (

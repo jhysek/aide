@@ -3,7 +3,8 @@ import { app, BrowserWindow, shell } from 'electron'
 import { initDb } from './db'
 import { loadShellPath } from './env'
 import { registerIpc } from './ipc'
-import { recoverStaleRuns } from './repo'
+import { recoverStaleChatTurns, recoverStaleRuns } from './repo'
+import { cancelAllChats } from './chat/service'
 import { cancelAll } from './orchestration/pipeline'
 import { killAllTerminals } from './terminal/ptyManager'
 
@@ -49,6 +50,7 @@ app.whenReady().then(() => {
   loadShellPath()
   initDb(app.getPath('userData'))
   recoverStaleRuns()
+  recoverStaleChatTurns()
   registerIpc()
   createWindow()
 
@@ -58,6 +60,7 @@ app.whenReady().then(() => {
 })
 
 app.on('before-quit', () => {
+  cancelAllChats()
   cancelAll()
   killAllTerminals()
 })

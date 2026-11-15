@@ -36,6 +36,11 @@ const api: AideApi = {
   },
   models: invoke(IPC.models) as AideApi['models'],
   usage: invoke(IPC.usage) as AideApi['usage'],
+  chat: {
+    history: invoke(IPC.chatHistory) as AideApi['chat']['history'],
+    send: invoke(IPC.chatSend) as AideApi['chat']['send'],
+    cancel: invoke(IPC.chatCancel) as AideApi['chat']['cancel']
+  },
   tasks: {
     list: invoke(IPC.tasksList) as AideApi['tasks']['list'],
     create: invoke(IPC.tasksCreate) as AideApi['tasks']['create'],
@@ -62,6 +67,7 @@ const api: AideApi = {
     kill: invoke(IPC.terminalKill) as AideApi['terminal']['kill']
   },
   on: {
+    chatChanged: subscribe(IPC.evChatChanged),
     taskChanged: subscribe(IPC.evTaskChanged),
     taskRemoved: subscribe(IPC.evTaskRemoved),
     runEvent: subscribe(IPC.evRunEvent),

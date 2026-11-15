@@ -1,10 +1,14 @@
-import { and, asc, eq } from 'drizzle-orm'
+import { and, asc, desc, eq, sql } from 'drizzle-orm'
 import { randomBytes } from 'node:crypto'
 import { getDb, schema } from './db'
 import { emit } from './events'
 import {
   DEFAULT_SETTINGS,
+  type AgentConfig,
   type AgentEvent,
+  type ChatActivity,
+  type ChatMessage,
+  type ChatStatus,
   type Column,
   type Project,
   type ProjectSettings,
@@ -13,7 +17,7 @@ import {
   type Task
 } from '@shared/types'
 
-const { projects, tasks, runs, runEvents } = schema
+const { projects, tasks, runs, runEvents, chatMessages } = schema
 
 const ALPHABET = '0123456789abcdefghijklmnopqrstuvwxyz'
 function nanoid(size: number): string {
@@ -87,9 +91,9 @@ export function getTask(id: string): Task {
   return t
 }
 
-export function createTask(input: { projectId: string; title: string; description: string }): Task {
+function insertTask(input: { projectId: string; title: string; description: string }, db = getDb()): Task {
   const now = Date.now()
-  const backlog = getDb()
+  const backlog = db
     .select()
     .from(tasks)
     .where(and(eq(tasks.projectId, input.projectId), eq(tasks.column, 'backlog')))
@@ -110,7 +114,12 @@ export function createTask(input: { projectId: string; title: string; descriptio
     createdAt: now,
     updatedAt: now
   }
-  getDb().insert(tasks).values(task).run()
+  db.insert(tasks).values(task).run()
+  return task
+}
+
+export function createTask(input: { projectId: string; title: string; description: string }): Task {
+  const task = insertTask(input)
   emit.taskChanged(task)
   return task
 }
@@ -189,4 +198,65 @@ export function addRunEvent(runId: string, taskId: string, event: AgentEvent): R
 
 export function listRunEvents(runId: string): RunEvent[] {
   return getDb().select().from(runEvents).where(eq(runEvents.runId, runId)).orderBy(asc(runEvents.id)).all()
+}
+
+// ---------- project chat ----------
+
+export function listChatMessages(projectId: string): ChatMessage[] {
+  return getDb().select().from(chatMessages).where(eq(chatMessages.projectId, projectId))
+    .orderBy(asc(chatMessages.sequence)).all()
+}
+
+export function recordChatTurn(projectId: string, content: string, agent: AgentConfig): ChatMessage[] {
+  return getDb().transaction((tx) => {
+    const last = tx.select().from(chatMessages).where(eq(chatMessages.projectId, projectId))
+      .orderBy(desc(chatMessages.sequence)).limit(1).get()
+    const now = Date.now()
+    const messages: ChatMessage[] = (['user', 'assistant'] as const).map((role, i) => ({
+      id: nanoid(16), projectId, sequence: (last?.sequence ?? 0) + i + 1,
+      role, content: role === 'user' ? content : '', status: role === 'user' ? 'completed' : 'running',
+      provider: agent.provider, model: agent.model, createdAt: now, updatedAt: now,
+      activity: [], createdTaskIds: [], error: null, revision: 0
+    }))
+    tx.insert(chatMessages).values(messages).run()
+    return messages
+  })
+}
+
+export function addChatActivity(id: string, activity: ChatActivity): ChatMessage | undefined {
+  const db = getDb()
+  const message = db.select().from(chatMessages).where(eq(chatMessages.id, id)).get()
+  if (!message || message.status !== 'running') return
+  return db.update(chatMessages).set({
+    activity: [...message.activity, activity].slice(-100), updatedAt: Date.now(), revision: message.revision + 1
+  }).where(and(eq(chatMessages.id, id), eq(chatMessages.status, 'running'))).returning().get()
+}
+
+/** Task inserts and the completed reply commit together. Repeated/late completions are no-ops. */
+export function completeChatTurn(id: string, reply: string, requests: { title: string; description: string }[]): ChatMessage | undefined {
+  const created: Task[] = []
+  const message = getDb().transaction((tx) => {
+    const before = tx.select().from(chatMessages).where(eq(chatMessages.id, id)).get()
+    if (!before || before.status !== 'running' || before.role !== 'assistant') return
+    for (const request of requests) created.push(insertTask({ ...request, projectId: before.projectId }, tx))
+    return tx.update(chatMessages).set({
+      content: reply, status: 'completed', createdTaskIds: created.map((t) => t.id),
+      updatedAt: Date.now(), revision: before.revision + 1
+    }).where(eq(chatMessages.id, id)).returning().get()
+  })
+  // Emit only committed tasks, using the board's normal subscription.
+  for (const task of created) emit.taskChanged(task)
+  return message
+}
+
+export function endChatTurn(id: string, status: Exclude<ChatStatus, 'running' | 'completed'>, error: string): ChatMessage | undefined {
+  return getDb().update(chatMessages).set({ status, error, updatedAt: Date.now(), revision: sql`${chatMessages.revision} + 1` })
+    .where(and(eq(chatMessages.id, id), eq(chatMessages.status, 'running'))).returning().get()
+}
+
+export function recoverStaleChatTurns(): void {
+  getDb().update(chatMessages).set({
+    status: 'interrupted', error: 'Interrupted: the app closed before this reply finished.',
+    updatedAt: Date.now(), revision: sql`${chatMessages.revision} + 1`
+  }).where(eq(chatMessages.status, 'running')).run()
 }

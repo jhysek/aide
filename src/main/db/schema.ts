@@ -1,5 +1,5 @@
-import { integer, sqliteTable, text } from 'drizzle-orm/sqlite-core'
-import type { AgentEvent, AgentRole, Column, ProjectSettings, Provider, RunState, RunStatus } from '@shared/types'
+import { index, integer, sqliteTable, text, uniqueIndex } from 'drizzle-orm/sqlite-core'
+import type { AgentEvent, AgentRole, ChatActivity, ChatStatus, Column, ProjectSettings, Provider, RunState, RunStatus } from '@shared/types'
 
 export const projects = sqliteTable('projects', {
   id: text('id').primaryKey(),
@@ -45,6 +45,26 @@ export const runEvents = sqliteTable('run_events', {
   event: text('event', { mode: 'json' }).$type<AgentEvent>().notNull()
 })
 
+export const chatMessages = sqliteTable('chat_messages', {
+  id: text('id').primaryKey(),
+  projectId: text('project_id').notNull().references(() => projects.id, { onDelete: 'cascade' }),
+  sequence: integer('sequence').notNull(),
+  role: text('role').$type<'user' | 'assistant'>().notNull(),
+  content: text('content').notNull(),
+  status: text('status').$type<ChatStatus>().notNull(),
+  provider: text('provider').$type<Provider>().notNull(),
+  model: text('model').notNull(),
+  createdAt: integer('created_at').notNull(),
+  updatedAt: integer('updated_at').notNull(),
+  activity: text('activity', { mode: 'json' }).$type<ChatActivity[]>().notNull(),
+  createdTaskIds: text('created_task_ids', { mode: 'json' }).$type<string[]>().notNull(),
+  error: text('error'),
+  revision: integer('revision').notNull().default(0)
+}, (table) => [
+  uniqueIndex('chat_project_sequence').on(table.projectId, table.sequence),
+  index('chat_status').on(table.status)
+])
+
 export const DDL = `
 CREATE TABLE IF NOT EXISTS projects (
   id TEXT PRIMARY KEY,
@@ -89,4 +109,22 @@ CREATE TABLE IF NOT EXISTS run_events (
   event TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS run_events_run ON run_events(run_id);
+CREATE TABLE IF NOT EXISTS chat_messages (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  sequence INTEGER NOT NULL,
+  role TEXT NOT NULL,
+  content TEXT NOT NULL,
+  status TEXT NOT NULL,
+  provider TEXT NOT NULL,
+  model TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  activity TEXT NOT NULL,
+  created_task_ids TEXT NOT NULL,
+  error TEXT,
+  revision INTEGER NOT NULL DEFAULT 0
+);
+CREATE UNIQUE INDEX IF NOT EXISTS chat_project_sequence ON chat_messages(project_id, sequence);
+CREATE INDEX IF NOT EXISTS chat_status ON chat_messages(status);
 `

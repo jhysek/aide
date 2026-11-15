@@ -2,6 +2,8 @@ import type {
   ApplyResult,
   CopyResult,
   Column,
+  ChatMessage,
+  ChatSnapshot,
   ModelOption,
   DiffSummary,
   Project,
@@ -42,6 +44,11 @@ export interface AideApi {
   }
   models(): Promise<ModelOption[]>
   usage(opts?: { force?: boolean }): Promise<SubscriptionUsage>
+  chat: {
+    history(projectId: string): Promise<ChatSnapshot>
+    send(projectId: string, content: string): Promise<ChatSnapshot>
+    cancel(projectId: string, messageId: string): Promise<void>
+  }
   tasks: {
     list(projectId: string): Promise<Task[]>
     /** `title` may be empty; an AI then generates it from the description. */
@@ -73,6 +80,7 @@ export interface AideApi {
     kill(id: string): Promise<void>
   }
   on: {
+    chatChanged(cb: (message: ChatMessage) => void): () => void
     taskChanged(cb: (task: Task) => void): () => void
     taskRemoved(cb: (payload: { id: string; projectId: string }) => void): () => void
     runEvent(cb: (payload: RunEvent & { taskId: string }) => void): () => void
@@ -101,6 +109,10 @@ export const IPC = {
   reposDeploy: 'repos:deploy',
   models: 'models:list',
   usage: 'usage:get',
+  chatHistory: 'chat:history',
+  chatSend: 'chat:send',
+  chatCancel: 'chat:cancel',
+  evChatChanged: 'ev:chatChanged',
   tasksList: 'tasks:list',
   tasksCreate: 'tasks:create',
   tasksUpdate: 'tasks:update',

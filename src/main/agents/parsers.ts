@@ -99,6 +99,7 @@ export interface CodexParseState {
   finalText: string
   isError: boolean
   errorMessage?: string
+  turnFailed?: boolean
 }
 
 /** Maps one line of `codex exec --json` to normalized events. */
@@ -156,6 +157,11 @@ export function parseCodexLine(obj: any, state: CodexParseState): AgentEvent[] {
       }
       break
     case 'turn.completed':
+      // Top-level errors can report reconnect attempts that subsequently recover.
+      if (!state.turnFailed) {
+        state.isError = false
+        delete state.errorMessage
+      }
       out.push({
         type: 'usage',
         inputTokens: obj.usage?.input_tokens,
@@ -163,11 +169,13 @@ export function parseCodexLine(obj: any, state: CodexParseState): AgentEvent[] {
       })
       break
     case 'turn.failed':
+      state.turnFailed = true
       state.isError = true
       state.errorMessage = obj.error?.message ?? 'Turn failed'
       out.push({ type: 'stderr', text: state.errorMessage! })
       break
     case 'error':
+      state.isError = true
       state.errorMessage = obj.message ?? 'error'
       out.push({ type: 'stderr', text: state.errorMessage! })
       break
