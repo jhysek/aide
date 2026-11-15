@@ -1,0 +1,58 @@
+import { parseClaudeLine, type ClaudeParseState } from './parsers'
+import { spawnLines } from './process'
+import type { AgentAdapter } from './types'
+
+/** Runs Claude Code headless. Uses the user's Claude subscription login (no API key). */
+export const claudeAdapter: AgentAdapter = {
+  provider: 'claude',
+  run(opts, onEvent) {
+    const args = ['-p', '--output-format', 'stream-json', '--verbose', '--model', opts.model]
+    if (opts.readOnly) {
+      args.push('--tools', 'Read,Grep,Glob', '--permission-mode', 'dontAsk')
+    } else {
+      // Workers run in an isolated git worktree. Auto mode lets them edit and run commands
+      // without prompting, while a classifier still blocks risky actions.
+      args.push('--permission-mode', 'auto')
+    }
+    if (opts.systemAppend) args.push('--append-system-prompt', opts.systemAppend)
+    if (opts.jsonSchema) args.push('--json-schema', JSON.stringify(opts.jsonSchema))
+    if (opts.resumeSessionId) args.push('--resume', opts.resumeSessionId)
+
+    const state: ClaudeParseState = { sessionId: null, finalText: '', structured: null, isError: false }
+    let stderr = ''
+    const proc = spawnLines(
+      'claude',
+      args,
+      { cwd: opts.cwd, stdin: opts.prompt },
+      (line) => {
+        let obj: unknown
+        try {
+          obj = JSON.parse(line)
+        } catch {
+          onEvent({ type: 'system', text: line })
+          return
+        }
+        for (const ev of parseClaudeLine(obj, state)) onEvent(ev)
+      },
+      (text) => {
+        stderr += text
+        onEvent({ type: 'stderr', text })
+      }
+    )
+
+    const result = proc.exit.then((exitCode) => {
+      const cancelled = proc.wasKilled()
+      const isError = cancelled || exitCode !== 0 || state.isError
+      return {
+        exitCode,
+        sessionId: state.sessionId,
+        finalText: state.finalText,
+        structured: state.structured,
+        isError,
+        cancelled,
+        errorMessage: isError ? (stderr.trim() || state.finalText || `claude exited with ${exitCode}`) : undefined
+      }
+    })
+    return { result, cancel: proc.kill }
+  }
+}

@@ -1,0 +1,286 @@
+import { useEffect, useRef, useState } from 'react'
+import { AnimatePresence, motion } from 'motion/react'
+import { toast } from 'sonner'
+import {
+  ArrowUpRight,
+  ChevronDown,
+  GitBranch,
+  MessageSquareReply,
+  Play,
+  RotateCcw,
+  Square,
+  TerminalSquare,
+  Trash2,
+  X
+} from 'lucide-react'
+import { cn } from '@/lib/cn'
+import { Button, ProviderDot, RunStateBadge, Textarea } from '@/components/ui'
+import { useStore } from '@/store/useStore'
+import type { DiffSummary, Task } from '@shared/types'
+import { Timeline } from './Timeline'
+import { DiffView } from './DiffView'
+
+const COLUMN_LABEL = { backlog: 'Backlog', in_progress: 'In Progress', review: 'Review', done: 'Done' } as const
+
+export function TaskDrawer() {
+  const task = useStore((s) => (s.selectedTaskId ? s.tasks[s.selectedTaskId] : null))
+  return (
+    <AnimatePresence>
+      {task && (
+        <motion.aside
+          key="drawer"
+          initial={{ x: 40, opacity: 0 }}
+          animate={{ x: 0, opacity: 1 }}
+          exit={{ x: 40, opacity: 0 }}
+          transition={{ type: 'spring', stiffness: 380, damping: 36 }}
+          className="glass mr-3 mb-3 flex w-[460px] shrink-0 flex-col overflow-hidden rounded-2xl bg-surface/80"
+        >
+          <DrawerContent task={task} />
+        </motion.aside>
+      )}
+    </AnimatePresence>
+  )
+}
+
+function DrawerContent({ task }: { task: Task }) {
+  const selectTask = useStore((s) => s.selectTask)
+  const set = useStore((s) => s.set)
+  const openWorktreeTerminal = useStore((s) => s.openWorktreeTerminal)
+  const project = useStore((s) => s.projects.find((p) => p.id === task.projectId))
+  const [tab, setTab] = useState<'activity' | 'changes'>('activity')
+  const [summary, setSummary] = useState<DiffSummary | null>(null)
+  const [feedback, setFeedback] = useState('')
+  const [title, setTitle] = useState(task.title)
+  const [description, setDescription] = useState(task.description)
+  const [workerMenu, setWorkerMenu] = useState(false)
+  const running = task.runState === 'running'
+
+  useEffect(() => {
+    setTitle(task.title)
+    setDescription(task.description)
+    setFeedback('')
+  }, [task.id])
+
+  useEffect(() => {
+    if (!task.worktreePath) return setSummary(null)
+    window.aide.tasks.diffSummary(task.id).then(setSummary, () => setSummary(null))
+  }, [task.id, task.worktreePath, task.runState, task.column])
+
+  const saveText = () => {
+    if (title.trim() && (title !== task.title || description !== task.description)) {
+      void window.aide.tasks.update(task.id, { title: title.trim(), description })
+    }
+  }
+
+  const hasChanges = !!summary?.hasChanges
+  const workers = project?.settings.agents.workers ?? []
+
+  return (
+    <>
+      {/* header */}
+      <div className="border-b border-line p-4 pb-3">
+        <div className="flex items-center gap-2 text-[11px] text-muted">
+          <span className="rounded-md border border-line px-1.5 py-0.5">{COLUMN_LABEL[task.column]}</span>
+          {task.runState !== 'idle' && <RunStateBadge state={task.runState} />}
+          {task.branch && (
+            <span className="flex min-w-0 items-center gap-1 truncate font-mono text-faint">
+              <GitBranch size={11} />
+              {task.branch}
+            </span>
+          )}
+          <Button variant="ghost" size="icon" className="ml-auto" onClick={() => selectTask(null)}>
+            <X size={15} />
+          </Button>
+        </div>
+        <input
+          value={title}
+          onChange={(e) => setTitle(e.target.value)}
+          onBlur={saveText}
+          onKeyDown={(e) => e.key === 'Enter' && (e.target as HTMLInputElement).blur()}
+          className="mt-2 w-full bg-transparent text-[16px] font-semibold tracking-tight text-fg outline-none"
+        />
+        <Textarea
+          value={description}
+          onChange={(e) => setDescription(e.target.value)}
+          onBlur={saveText}
+          placeholder="Add a description…"
+          rows={Math.min(6, Math.max(2, description.split('\n').length))}
+          className="mt-1 border-transparent bg-transparent px-0 text-muted focus:border-transparent focus:bg-transparent"
+        />
+        {task.statusText && (
+          <p
+            title={task.statusText}
+            className={cn(
+              'selectable mt-1 line-clamp-3 font-mono text-[11px] leading-relaxed',
+              running ? 'text-[#b9b0ff]' : task.runState === 'failed' ? 'text-failed' : 'text-muted'
+            )}
+          >
+            {task.statusText}
+          </p>
+        )}
+
+        {/* actions */}
+        <div className="mt-3 flex flex-wrap items-center gap-1.5">
+          {hasChanges && !running && (
+            <Button variant="gradient" onClick={() => set({ applyTaskId: task.id })}>
+              <ArrowUpRight size={14} /> Apply to main
+              <span className="ml-1 font-mono text-[11px] text-white/75">
+                +{summary!.insertions} −{summary!.deletions}
+              </span>
+            </Button>
+          )}
+          {running ? (
+            <Button variant="danger" onClick={() => void window.aide.tasks.cancel(task.id)}>
+              <Square size={12} /> Stop
+            </Button>
+          ) : (
+            <div className="relative flex">
+              <Button
+                variant={hasChanges ? 'secondary' : 'primary'}
+                className="rounded-r-none"
+                onClick={() => void window.aide.tasks.start(task.id)}
+              >
+                {task.worktreePath ? <RotateCcw size={13} /> : <Play size={13} />}
+                {task.worktreePath ? 'Run again' : 'Run'}
+              </Button>
+              <Button
+                variant={hasChanges ? 'secondary' : 'primary'}
+                className="rounded-l-none border-l border-l-black/20 px-1.5"
+                onClick={() => setWorkerMenu(!workerMenu)}
+                title="Run with a specific worker"
+              >
+                <ChevronDown size={13} />
+              </Button>
+              {workerMenu && (
+                <WorkerMenu
+                  onClose={() => setWorkerMenu(false)}
+                  workers={workers}
+                  onPick={(i) => {
+                    setWorkerMenu(false)
+                    void window.aide.tasks.start(task.id, { workerIndex: i })
+                  }}
+                />
+              )}
+            </div>
+          )}
+          {task.worktreePath && (
+            <Button variant="ghost" size="icon" onClick={() => openWorktreeTerminal(task)} title="Open a terminal in this task's worktree">
+              <TerminalSquare size={14} />
+            </Button>
+          )}
+          <div className="ml-auto flex gap-1">
+            {task.worktreePath && !running && (
+              <Button
+                variant="ghost"
+                size="icon"
+                title="Discard worktree and changes"
+                onClick={async () => {
+                  if (!confirm('Discard this task’s worktree and all its changes?')) return
+                  await window.aide.tasks.discard(task.id)
+                  toast('Changes discarded')
+                }}
+              >
+                <RotateCcw size={14} className="text-failed/80" />
+              </Button>
+            )}
+            <Button
+              variant="ghost"
+              size="icon"
+              title="Delete task"
+              onClick={async () => {
+                if (!confirm('Delete this task? Its worktree and branch are removed too.')) return
+                await window.aide.tasks.remove(task.id)
+              }}
+            >
+              <Trash2 size={14} />
+            </Button>
+          </div>
+        </div>
+
+        {task.column === 'review' && task.worktreePath && !running && (
+          <div className="mt-3 flex gap-1.5">
+            <Textarea
+              value={feedback}
+              onChange={(e) => setFeedback(e.target.value)}
+              rows={1}
+              placeholder="Request changes from the worker…"
+              className="min-h-8 py-1.5"
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && (e.metaKey || e.ctrlKey) && feedback.trim()) {
+                  void window.aide.tasks.requestChanges(task.id, feedback.trim())
+                  setFeedback('')
+                }
+              }}
+            />
+            <Button
+              disabled={!feedback.trim()}
+              onClick={() => {
+                void window.aide.tasks.requestChanges(task.id, feedback.trim())
+                setFeedback('')
+              }}
+              title="Send back to the worker (⌘↵)"
+            >
+              <MessageSquareReply size={14} />
+            </Button>
+          </div>
+        )}
+      </div>
+
+      {/* tabs */}
+      <div className="flex gap-1 px-4 pt-3 pb-2">
+        {(['activity', 'changes'] as const).map((t) => (
+          <button
+            key={t}
+            onClick={() => setTab(t)}
+            className={cn(
+              'relative rounded-md px-2.5 py-1 text-[12px] font-medium capitalize transition-colors',
+              tab === t ? 'text-fg' : 'text-muted hover:text-fg'
+            )}
+          >
+            {tab === t && <motion.span layoutId="drawer-tab" className="absolute inset-0 rounded-md bg-white/[0.07]" />}
+            <span className="relative">
+              {t}
+              {t === 'changes' && summary?.hasChanges && (
+                <span className="ml-1.5 font-mono text-[10px] text-muted">{summary.files.length}</span>
+              )}
+            </span>
+          </button>
+        ))}
+      </div>
+      <div className="min-h-0 flex-1">{tab === 'activity' ? <Timeline taskId={task.id} /> : <DiffView task={task} />}</div>
+    </>
+  )
+}
+
+function WorkerMenu({
+  workers,
+  onPick,
+  onClose
+}: {
+  workers: { provider: 'claude' | 'codex'; model: string; label?: string; tier?: string }[]
+  onPick: (i: number) => void
+  onClose: () => void
+}) {
+  const ref = useRef<HTMLDivElement>(null)
+  useEffect(() => {
+    const onDown = (e: MouseEvent) => !ref.current?.contains(e.target as Node) && onClose()
+    window.addEventListener('mousedown', onDown)
+    return () => window.removeEventListener('mousedown', onDown)
+  }, [onClose])
+  return (
+    <div ref={ref} className="glass absolute top-9 left-0 z-30 w-56 rounded-xl bg-surface/95 p-1 shadow-2xl shadow-black/60">
+      <div className="px-2 py-1.5 text-[10.5px] font-medium tracking-wide text-faint uppercase">Skip orchestrator, run with</div>
+      {workers.map((w, i) => (
+        <button
+          key={i}
+          onClick={() => onPick(i)}
+          className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-[12.5px] hover:bg-white/[0.06]"
+        >
+          <ProviderDot provider={w.provider} />
+          <span className="flex-1">{w.label ?? w.model}</span>
+          <span className="text-[11px] text-faint">{w.tier}</span>
+        </button>
+      ))}
+    </div>
+  )
+}

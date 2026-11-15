@@ -1,0 +1,71 @@
+# aide
+
+A desktop orchestrator for AI coding agents. Write tasks on a kanban board, and a team of
+Claude and ChatGPT agents plans, implements and reviews them, each task in its own git
+worktree. Models run through your **subscriptions**, using the official `claude` (Claude Code)
+and `codex` (Codex CLI) command-line tools, not API keys.
+
+## Requirements
+
+- macOS, Node 22+ and pnpm
+- `claude` logged in to your Claude subscription (`claude` → `/login`)
+- `codex` logged in to your ChatGPT subscription (`codex login`)
+- git
+
+## Run
+
+```sh
+pnpm install   # downloads Electron and builds native modules (better-sqlite3, node-pty)
+pnpm dev       # start the app
+pnpm test      # parser, routing and git worktree tests
+pnpm typecheck
+```
+
+## How it works
+
+| Role | Default | What it does |
+|---|---|---|
+| Orchestrator | Opus 5.5 | Reads the repo (read-only), writes a plan and picks a complexity tier |
+| Workers | Sol 6.1 (hard), Sonnet 5.5 (standard), Terra 6.1 (light), Haiku 5.5 / Luna 6 (trivial) | Implement the task in the task's worktree |
+| Reviewer | Opus 5.5 | Reviews the diff; requested changes go back to the same worker session |
+| Image generator | Sol 6.1 | Configured, not used yet |
+
+Each project has its own agent roster (Project settings, `⌘,`). The project's `CLAUDE.md` and
+`AGENTS.md` are given to every agent, whichever CLI it runs on.
+
+Task lifecycle:
+
+1. **Backlog**: drag a card to **In Progress** (or press Run) to start.
+2. aide creates `.aide/worktrees/<task>` on a new `aide/<slug>` branch. `.aide/` is added to
+   `.git/info/exclude`.
+3. Orchestrator → worker → reviewer, with up to *N* fix rounds. Everything streams into the task's
+   Activity timeline.
+4. The card moves to **Review** and waits for you. You can request changes, or press
+   **Apply to main**: a squash (or merge) commit on your current branch. The worktree and
+   branch are removed afterwards.
+5. Conflicts never touch your main checkout: main is merged into the worktree instead, and
+   either the worker or you (in a worktree terminal) resolves them.
+
+Manual drag & drop is always allowed. Dragging a running task out of In Progress stops its
+agents, and dropping a task with unapplied changes into Done asks what to do with them.
+
+Agent permissions: Claude workers run with `--permission-mode auto`, and Codex workers use the
+`workspace-write` sandbox. Orchestrator and reviewer are read-only.
+
+## Shortcuts
+
+`⌘K` commands · `⌘N` new task · `⌃`` toggle terminal · `⌘,` project settings · `⌘1–9` switch project
+
+## Layout
+
+```
+src/main            Electron main: SQLite (Drizzle), IPC, agent adapters, pipeline, git, PTY
+src/main/agents     claude / codex CLI adapters and stream parsers
+src/main/orchestration  pipeline, prompts, worker routing, CLAUDE.md/AGENTS.md context
+src/preload         typed window.aide bridge
+src/renderer        React UI (board, task drawer, terminal, settings)
+src/shared          types shared by both sides
+```
+
+Dev switches: `AIDE_USER_DATA=<dir>` uses a separate database, and `AIDE_DEBUG_PORT=<port>`
+opens a DevTools port.

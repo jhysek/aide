@@ -1,0 +1,59 @@
+import { contextBridge, ipcRenderer, type IpcRendererEvent } from 'electron'
+import { IPC, type AideApi } from '@shared/api'
+
+const invoke = (channel: string) => (...args: unknown[]) => ipcRenderer.invoke(channel, ...args)
+
+function subscribe<T>(channel: string) {
+  return (cb: (payload: T) => void) => {
+    const listener = (_e: IpcRendererEvent, payload: T) => cb(payload)
+    ipcRenderer.on(channel, listener)
+    return () => {
+      ipcRenderer.removeListener(channel, listener)
+    }
+  }
+}
+
+const api: AideApi = {
+  projects: {
+    list: invoke(IPC.projectsList) as AideApi['projects']['list'],
+    create: invoke(IPC.projectsCreate) as AideApi['projects']['create'],
+    update: invoke(IPC.projectsUpdate) as AideApi['projects']['update'],
+    remove: invoke(IPC.projectsRemove) as AideApi['projects']['remove'],
+    context: invoke(IPC.projectsContext) as AideApi['projects']['context'],
+    initGit: invoke(IPC.projectsInitGit) as AideApi['projects']['initGit']
+  },
+  models: invoke(IPC.models) as AideApi['models'],
+  tasks: {
+    list: invoke(IPC.tasksList) as AideApi['tasks']['list'],
+    create: invoke(IPC.tasksCreate) as AideApi['tasks']['create'],
+    update: invoke(IPC.tasksUpdate) as AideApi['tasks']['update'],
+    remove: invoke(IPC.tasksRemove) as AideApi['tasks']['remove'],
+    move: invoke(IPC.tasksMove) as AideApi['tasks']['move'],
+    start: invoke(IPC.tasksStart) as AideApi['tasks']['start'],
+    cancel: invoke(IPC.tasksCancel) as AideApi['tasks']['cancel'],
+    requestChanges: invoke(IPC.tasksRequestChanges) as AideApi['tasks']['requestChanges'],
+    diffSummary: invoke(IPC.tasksDiffSummary) as AideApi['tasks']['diffSummary'],
+    diff: invoke(IPC.tasksDiff) as AideApi['tasks']['diff'],
+    apply: invoke(IPC.tasksApply) as AideApi['tasks']['apply'],
+    resolveConflicts: invoke(IPC.tasksResolveConflicts) as AideApi['tasks']['resolveConflicts'],
+    discard: invoke(IPC.tasksDiscard) as AideApi['tasks']['discard'],
+    runs: invoke(IPC.tasksRuns) as AideApi['tasks']['runs'],
+    events: invoke(IPC.tasksEvents) as AideApi['tasks']['events']
+  },
+  terminal: {
+    ensure: invoke(IPC.terminalEnsure) as AideApi['terminal']['ensure'],
+    write: (id, data) => ipcRenderer.send(IPC.terminalWrite, id, data),
+    resize: (id, cols, rows) => ipcRenderer.send(IPC.terminalResize, id, cols, rows),
+    kill: invoke(IPC.terminalKill) as AideApi['terminal']['kill']
+  },
+  on: {
+    taskChanged: subscribe(IPC.evTaskChanged),
+    taskRemoved: subscribe(IPC.evTaskRemoved),
+    runEvent: subscribe(IPC.evRunEvent),
+    runChanged: subscribe(IPC.evRunChanged),
+    terminalData: subscribe(IPC.evTerminalData),
+    terminalExit: subscribe(IPC.evTerminalExit)
+  }
+}
+
+contextBridge.exposeInMainWorld('aide', api)

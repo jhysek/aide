@@ -1,0 +1,97 @@
+import type {
+  ApplyResult,
+  Column,
+  ModelOption,
+  DiffSummary,
+  Project,
+  ProjectContextFiles,
+  ProjectSettings,
+  Run,
+  RunEvent,
+  Task
+} from './types'
+
+/** Request/response API exposed to the renderer as `window.aide`. */
+export interface AideApi {
+  projects: {
+    list(): Promise<Project[]>
+    /** Opens a folder picker; returns null when cancelled. */
+    create(): Promise<Project | null>
+    update(id: string, patch: { name?: string; settings?: ProjectSettings }): Promise<Project>
+    remove(id: string): Promise<void>
+    context(id: string): Promise<ProjectContextFiles>
+    /** Initializes a git repo with a first commit in the project folder. */
+    initGit(id: string): Promise<void>
+  }
+  models(): Promise<ModelOption[]>
+  tasks: {
+    list(projectId: string): Promise<Task[]>
+    create(input: { projectId: string; title: string; description: string }): Promise<Task>
+    update(id: string, patch: { title?: string; description?: string }): Promise<Task>
+    remove(id: string): Promise<void>
+    /** Moves a task to `column`; `orderedIds` is the full new order of that column. */
+    move(id: string, column: Column, orderedIds: string[]): Promise<Task>
+    start(id: string, opts?: { workerIndex?: number }): Promise<void>
+    cancel(id: string): Promise<void>
+    /** Sends the task back to the worker with a human comment. */
+    requestChanges(id: string, comment: string): Promise<void>
+    diffSummary(id: string): Promise<DiffSummary>
+    diff(id: string): Promise<string>
+    apply(id: string, opts?: { stash?: boolean }): Promise<ApplyResult>
+    /** Merges main into the worktree; 'agent' lets the last worker resolve conflicts. */
+    resolveConflicts(id: string, mode: 'agent' | 'manual'): Promise<{ conflicts: string[] }>
+    discard(id: string): Promise<void>
+    runs(id: string): Promise<Run[]>
+    events(runId: string): Promise<RunEvent[]>
+  }
+  terminal: {
+    /** Ensures a PTY exists for `id`; returns its buffered output for replay. */
+    ensure(id: string, cwd: string): Promise<string>
+    write(id: string, data: string): void
+    resize(id: string, cols: number, rows: number): void
+    kill(id: string): Promise<void>
+  }
+  on: {
+    taskChanged(cb: (task: Task) => void): () => void
+    taskRemoved(cb: (payload: { id: string; projectId: string }) => void): () => void
+    runEvent(cb: (payload: RunEvent & { taskId: string }) => void): () => void
+    runChanged(cb: (run: Run) => void): () => void
+    terminalData(cb: (payload: { id: string; data: string }) => void): () => void
+    terminalExit(cb: (payload: { id: string; code: number }) => void): () => void
+  }
+}
+
+export const IPC = {
+  projectsList: 'projects:list',
+  projectsCreate: 'projects:create',
+  projectsUpdate: 'projects:update',
+  projectsRemove: 'projects:remove',
+  projectsContext: 'projects:context',
+  projectsInitGit: 'projects:initGit',
+  models: 'models:list',
+  tasksList: 'tasks:list',
+  tasksCreate: 'tasks:create',
+  tasksUpdate: 'tasks:update',
+  tasksRemove: 'tasks:remove',
+  tasksMove: 'tasks:move',
+  tasksStart: 'tasks:start',
+  tasksCancel: 'tasks:cancel',
+  tasksRequestChanges: 'tasks:requestChanges',
+  tasksDiffSummary: 'tasks:diffSummary',
+  tasksDiff: 'tasks:diff',
+  tasksApply: 'tasks:apply',
+  tasksResolveConflicts: 'tasks:resolveConflicts',
+  tasksDiscard: 'tasks:discard',
+  tasksRuns: 'tasks:runs',
+  tasksEvents: 'tasks:events',
+  terminalEnsure: 'terminal:ensure',
+  terminalWrite: 'terminal:write',
+  terminalResize: 'terminal:resize',
+  terminalKill: 'terminal:kill',
+  evTaskChanged: 'ev:taskChanged',
+  evTaskRemoved: 'ev:taskRemoved',
+  evRunEvent: 'ev:runEvent',
+  evRunChanged: 'ev:runChanged',
+  evTerminalData: 'ev:terminalData',
+  evTerminalExit: 'ev:terminalExit'
+} as const

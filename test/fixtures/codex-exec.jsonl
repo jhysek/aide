@@ -1,0 +1,7 @@
+{"type":"thread.started","thread_id":"01a1e11b-29da-7690-a734-40e7c83ca1b0"}
+{"type":"turn.started"}
+{"type":"item.completed","item":{"id":"item_0","type":"agent_message","text":"I’ll create `codex.txt` with `hello`.\n"}}
+{"type":"item.started","item":{"id":"item_1","type":"command_execution","command":"/bin/zsh -lc \"printf 'hello\\\\n' > codex.txt\"","aggregated_output":"","exit_code":null,"status":"in_progress"}}
+{"type":"item.completed","item":{"id":"item_1","type":"command_execution","command":"/bin/zsh -lc \"printf 'hello\\\\n' > codex.txt\"","aggregated_output":"","exit_code":0,"status":"completed"}}
+{"type":"item.completed","item":{"id":"item_2","type":"agent_message","text":"DONE"}}
+{"type":"turn.completed","usage":{"input_tokens":35529,"cached_input_tokens":25472,"cache_write_input_tokens":0,"output_tokens":60,"reasoning_output_tokens":0}}

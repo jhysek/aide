@@ -1,0 +1,172 @@
+import type { AgentEvent } from '@shared/types'
+
+const MAX_OUTPUT = 4000
+
+function clip(s: string, n = MAX_OUTPUT): string {
+  return s.length > n ? `${s.slice(0, n)}\n… (${s.length - n} more chars)` : s
+}
+
+/** Short one-line description of a Claude Code tool call. */
+export function summarizeToolInput(name: string, input: unknown): string {
+  if (!input || typeof input !== 'object') return ''
+  const i = input as Record<string, unknown>
+  const pick = (k: string) => (typeof i[k] === 'string' ? (i[k] as string) : undefined)
+  const s =
+    (name === 'Bash' && pick('command')) ||
+    pick('file_path') ||
+    pick('path') ||
+    pick('pattern') ||
+    pick('url') ||
+    pick('query') ||
+    pick('description') ||
+    JSON.stringify(i)
+  return clip(s, 400)
+}
+
+function stringifyContent(content: unknown): string {
+  if (typeof content === 'string') return content
+  if (Array.isArray(content)) {
+    return content
+      .map((c) => (c && typeof c === 'object' && 'text' in c ? String((c as { text: unknown }).text) : ''))
+      .join('\n')
+  }
+  return content == null ? '' : JSON.stringify(content)
+}
+
+export interface ClaudeParseState {
+  sessionId: string | null
+  finalText: string
+  structured: unknown
+  isError: boolean
+}
+
+/** Maps one line of `claude -p --output-format stream-json --verbose` to normalized events. */
+export function parseClaudeLine(obj: any, state: ClaudeParseState): AgentEvent[] {
+  const out: AgentEvent[] = []
+  switch (obj?.type) {
+    case 'system':
+      if (obj.subtype === 'init' && obj.session_id) {
+        state.sessionId = obj.session_id
+        out.push({ type: 'session', sessionId: obj.session_id })
+      }
+      break
+    case 'assistant':
+      for (const block of obj.message?.content ?? []) {
+        if (block.type === 'text' && block.text?.trim()) out.push({ type: 'text', text: block.text })
+        else if (block.type === 'thinking' && block.thinking?.trim()) out.push({ type: 'thinking', text: block.thinking })
+        else if (block.type === 'tool_use') {
+          out.push({ type: 'tool', name: block.name, input: summarizeToolInput(block.name, block.input) })
+        }
+      }
+      break
+    case 'user':
+      for (const block of obj.message?.content ?? []) {
+        if (block.type === 'tool_result') {
+          out.push({ type: 'tool_result', output: clip(stringifyContent(block.content)), isError: !!block.is_error })
+        }
+      }
+      break
+    case 'result': {
+      state.finalText = typeof obj.result === 'string' ? obj.result : ''
+      state.structured = obj.structured_output ?? null
+      state.isError = !!obj.is_error
+      out.push({
+        type: 'usage',
+        inputTokens: obj.usage?.input_tokens,
+        outputTokens: obj.usage?.output_tokens,
+        costUsd: obj.total_cost_usd
+      })
+      out.push({ type: 'result', text: state.finalText, isError: state.isError })
+      break
+    }
+  }
+  return out
+}
+
+/** Codex wraps every command as `/bin/zsh -lc '<cmd>'`; show just the command. */
+export function unwrapShell(command: string): string {
+  const m = command.match(/^\/bin\/(?:ba|z)?sh -lc (['"])([\s\S]*)\1$/)
+  if (!m) return command
+  return m[1] === "'" ? m[2].replace(/'"'"'/g, "'") : m[2].replace(/\\(["\\$`])/g, '$1')
+}
+
+export interface CodexParseState {
+  sessionId: string | null
+  finalText: string
+  isError: boolean
+  errorMessage?: string
+}
+
+/** Maps one line of `codex exec --json` to normalized events. */
+export function parseCodexLine(obj: any, state: CodexParseState): AgentEvent[] {
+  const out: AgentEvent[] = []
+  const item = obj?.item
+  switch (obj?.type) {
+    case 'thread.started':
+      if (obj.thread_id) {
+        state.sessionId = obj.thread_id
+        out.push({ type: 'session', sessionId: obj.thread_id })
+      }
+      break
+    case 'item.started':
+      if (item?.type === 'command_execution') out.push({ type: 'tool', name: 'shell', input: clip(unwrapShell(item.command ?? ''), 400) })
+      else if (item?.type === 'mcp_tool_call') out.push({ type: 'tool', name: `${item.server}.${item.tool}`, input: '' })
+      break
+    case 'item.completed':
+      switch (item?.type) {
+        case 'agent_message':
+          if (item.text?.trim()) {
+            state.finalText = item.text
+            out.push({ type: 'text', text: item.text })
+          }
+          break
+        case 'reasoning':
+          if (item.text?.trim()) out.push({ type: 'thinking', text: item.text })
+          break
+        case 'command_execution':
+          out.push({
+            type: 'tool_result',
+            output: clip(item.aggregated_output ?? ''),
+            isError: typeof item.exit_code === 'number' && item.exit_code !== 0
+          })
+          break
+        case 'file_change':
+          out.push({
+            type: 'tool',
+            name: 'edit',
+            input: (item.changes ?? []).map((c: any) => `${c.kind} ${c.path}`).join(', ')
+          })
+          break
+        case 'web_search':
+          out.push({ type: 'tool', name: 'web_search', input: item.query ?? '' })
+          break
+        case 'todo_list':
+          out.push({
+            type: 'system',
+            text: (item.items ?? []).map((t: any) => `${t.completed ? '✓' : '○'} ${t.text}`).join('\n')
+          })
+          break
+        case 'error':
+          out.push({ type: 'stderr', text: item.message ?? 'error' })
+          break
+      }
+      break
+    case 'turn.completed':
+      out.push({
+        type: 'usage',
+        inputTokens: obj.usage?.input_tokens,
+        outputTokens: obj.usage?.output_tokens
+      })
+      break
+    case 'turn.failed':
+      state.isError = true
+      state.errorMessage = obj.error?.message ?? 'Turn failed'
+      out.push({ type: 'stderr', text: state.errorMessage! })
+      break
+    case 'error':
+      state.errorMessage = obj.message ?? 'error'
+      out.push({ type: 'stderr', text: state.errorMessage! })
+      break
+  }
+  return out
+}

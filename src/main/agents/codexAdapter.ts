@@ -1,0 +1,92 @@
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { parseCodexLine, type CodexParseState } from './parsers'
+import { spawnLines } from './process'
+import type { AgentAdapter } from './types'
+
+/** Lines in Codex stderr that are noise rather than errors. */
+const STDERR_NOISE = /^Reading (additional )?(input|prompt) from stdin/i
+
+/** Runs Codex headless. Uses the user's ChatGPT subscription login (no API key). */
+export const codexAdapter: AgentAdapter = {
+  provider: 'codex',
+  run(opts, onEvent) {
+    const sandbox = opts.readOnly ? 'read-only' : 'workspace-write'
+    let schemaDir: string | null = null
+    const args = ['exec']
+    if (opts.resumeSessionId) {
+      args.push('resume', opts.resumeSessionId)
+      args.push('-c', `sandbox_mode="${sandbox}"`)
+    } else {
+      args.push('--sandbox', sandbox, '-C', opts.cwd)
+    }
+    args.push('--json', '--skip-git-repo-check', '-m', opts.model)
+    if (opts.jsonSchema) {
+      schemaDir = mkdtempSync(join(tmpdir(), 'aide-schema-'))
+      const file = join(schemaDir, 'schema.json')
+      writeFileSync(file, JSON.stringify(opts.jsonSchema))
+      args.push('--output-schema', file)
+    }
+    args.push('-') // prompt from stdin
+
+    // Codex has no flag for an appended system prompt; prepend it to the prompt instead.
+    const prompt = opts.systemAppend
+      ? `<instructions>\n${opts.systemAppend}\n</instructions>\n\n${opts.prompt}`
+      : opts.prompt
+
+    const state: CodexParseState = { sessionId: opts.resumeSessionId ?? null, finalText: '', isError: false }
+    let stderr = ''
+    const proc = spawnLines(
+      'codex',
+      args,
+      { cwd: opts.cwd, stdin: prompt },
+      (line) => {
+        let obj: unknown
+        try {
+          obj = JSON.parse(line)
+        } catch {
+          onEvent({ type: 'system', text: line })
+          return
+        }
+        for (const ev of parseCodexLine(obj, state)) onEvent(ev)
+      },
+      (text) => {
+        const clean = text
+          .split('\n')
+          .filter((l) => l.trim() && !STDERR_NOISE.test(l.trim()))
+          .join('\n')
+        if (!clean) return
+        stderr += clean + '\n'
+        onEvent({ type: 'stderr', text: clean })
+      }
+    )
+
+    const result = proc.exit.then((exitCode) => {
+      if (schemaDir) rmSync(schemaDir, { recursive: true, force: true })
+      const cancelled = proc.wasKilled()
+      let structured: unknown = null
+      if (opts.jsonSchema && state.finalText) {
+        try {
+          structured = JSON.parse(state.finalText)
+        } catch {
+          structured = null
+        }
+      }
+      const isError = cancelled || exitCode !== 0 || state.isError
+      onEvent({ type: 'result', text: state.finalText, isError })
+      return {
+        exitCode,
+        sessionId: state.sessionId,
+        finalText: state.finalText,
+        structured,
+        isError,
+        cancelled,
+        errorMessage: isError
+          ? (state.errorMessage || stderr.trim() || `codex exited with ${exitCode}`)
+          : undefined
+      }
+    })
+    return { result, cancel: proc.kill }
+  }
+}

@@ -1,0 +1,165 @@
+import { basename } from 'node:path'
+import { BrowserWindow, dialog, ipcMain } from 'electron'
+import { IPC } from '@shared/api'
+import type { Column } from '@shared/types'
+import * as repo from '../repo'
+import { listModels } from '../agents/registry'
+import { loadProjectContext } from '../orchestration/context'
+import { cancelTask, isRunning, startTask } from '../orchestration/pipeline'
+import { applyToMain, diffSummary, fullDiff, git, mergeMainIntoWorktree, removeWorktree } from '../git/worktrees'
+import { ensureTerminal, killTerminal, resizeTerminal, writeTerminal } from '../terminal/ptyManager'
+
+export function registerIpc(): void {
+  const handle = (channel: string, fn: (...args: any[]) => unknown) =>
+    ipcMain.handle(channel, (_e, ...args) => fn(...args))
+
+  // ---------- projects ----------
+  handle(IPC.projectsList, () => repo.listProjects())
+  handle(IPC.projectsCreate, async () => {
+    const win = BrowserWindow.getFocusedWindow()
+    const res = win
+      ? await dialog.showOpenDialog(win, { properties: ['openDirectory', 'createDirectory'], title: 'Choose project folder' })
+      : await dialog.showOpenDialog({ properties: ['openDirectory', 'createDirectory'], title: 'Choose project folder' })
+    if (res.canceled || !res.filePaths[0]) return null
+    const path = res.filePaths[0]
+    const existing = repo.listProjects().find((p) => p.path === path)
+    return existing ?? repo.createProject(basename(path), path)
+  })
+  handle(IPC.projectsUpdate, (id: string, patch) => repo.updateProject(id, patch))
+  handle(IPC.projectsRemove, (id: string) => {
+    for (const t of repo.listTasks(id)) cancelTask(t.id)
+    killTerminal(`project:${id}`)
+    repo.removeProject(id)
+  })
+  handle(IPC.projectsContext, (id: string) => loadProjectContext(repo.getProject(id).path))
+  handle(IPC.projectsInitGit, async (id: string) => {
+    const { path } = repo.getProject(id)
+    await git(path, ['init'])
+    await git(path, ['add', '-A'])
+    const email = (await git(path, ['config', 'user.email']).catch(() => '')).trim()
+    const identity = email ? [] : ['-c', 'user.name=aide', '-c', 'user.email=aide@localhost']
+    await git(path, [...identity, 'commit', '--allow-empty', '-m', 'Initial commit'])
+  })
+  handle(IPC.models, () => listModels())
+
+  // ---------- tasks ----------
+  handle(IPC.tasksList, (projectId: string) => repo.listTasks(projectId))
+  handle(IPC.tasksCreate, (input) => repo.createTask(input))
+  handle(IPC.tasksUpdate, (id: string, patch) => repo.updateTask(id, patch))
+  handle(IPC.tasksRemove, async (id: string) => {
+    cancelTask(id)
+    const task = repo.getTask(id)
+    const project = repo.getProject(task.projectId)
+    await removeWorktree(project.path, task.worktreePath, task.branch, true).catch(() => {})
+    killTerminal(`worktree:${id}`)
+    repo.removeTask(id)
+  })
+
+  handle(IPC.tasksMove, (id: string, column: Column, orderedIds: string[]) => {
+    const before = repo.getTask(id)
+    repo.reorderColumn(column, orderedIds)
+    const running = isRunning(id)
+    if (column === before.column) return repo.getTask(id)
+
+    switch (column) {
+      case 'in_progress': {
+        const project = repo.getProject(before.projectId)
+        if (project.settings.autoStart && !running) {
+          startTask(id)
+          return repo.getTask(id)
+        }
+        return repo.updateTask(id, {})
+      }
+      case 'backlog':
+        if (running) cancelTask(id)
+        return repo.updateTask(id, { runState: 'idle', statusText: running ? 'Stopped' : before.statusText })
+      case 'review':
+        if (running) cancelTask(id)
+        return repo.updateTask(id, { runState: 'waiting', statusText: running ? 'Stopped, waiting for you' : before.statusText })
+      case 'done':
+        if (running) cancelTask(id)
+        return repo.updateTask(id, { runState: 'idle' })
+    }
+  })
+
+  handle(IPC.tasksStart, (id: string, opts?: { workerIndex?: number }) => startTask(id, opts))
+  handle(IPC.tasksCancel, (id: string) => cancelTask(id))
+  handle(IPC.tasksRequestChanges, (id: string, comment: string) => startTask(id, { feedback: comment }))
+
+  handle(IPC.tasksDiffSummary, async (id: string) => {
+    const task = repo.getTask(id)
+    if (!task.worktreePath) return { files: [], insertions: 0, deletions: 0, hasChanges: false }
+    return diffSummary(repo.getProject(task.projectId).path, task.worktreePath)
+  })
+  handle(IPC.tasksDiff, async (id: string) => {
+    const task = repo.getTask(id)
+    if (!task.worktreePath) return ''
+    return fullDiff(repo.getProject(task.projectId).path, task.worktreePath)
+  })
+
+  handle(IPC.tasksApply, async (id: string, opts?: { stash?: boolean }) => {
+    if (isRunning(id)) return { ok: false, reason: 'error', message: 'Agents are still working on this task. Stop them first.' }
+    const task = repo.getTask(id)
+    const project = repo.getProject(task.projectId)
+    if (!task.worktreePath || !task.branch) return { ok: false, reason: 'error', message: 'This task has no worktree.' }
+    const result = await applyToMain({
+      repo: project.path,
+      worktree: task.worktreePath,
+      branch: task.branch,
+      title: task.title,
+      taskId: task.id,
+      strategy: project.settings.applyStrategy,
+      stash: !!opts?.stash
+    })
+    if (result.ok) {
+      killTerminal(`worktree:${id}`)
+      await removeWorktree(project.path, task.worktreePath, task.branch, true)
+      repo.updateTask(id, {
+        column: 'done',
+        runState: 'idle',
+        appliedCommit: result.commit,
+        statusText: `Applied to main as ${result.commit}`,
+        worktreePath: null,
+        branch: null
+      })
+    } else if (result.reason === 'conflict') {
+      repo.updateTask(id, { runState: 'waiting', statusText: `Conflicts with main in ${result.files.length} file(s)` })
+    }
+    return result
+  })
+
+  handle(IPC.tasksResolveConflicts, async (id: string, mode: 'agent' | 'manual') => {
+    if (mode === 'agent') {
+      startTask(id, { resolveConflicts: true })
+      return { conflicts: [] }
+    }
+    const task = repo.getTask(id)
+    if (!task.worktreePath) return { conflicts: [] }
+    const conflicts = await mergeMainIntoWorktree(repo.getProject(task.projectId).path, task.worktreePath)
+    repo.updateTask(id, {
+      runState: 'waiting',
+      statusText: conflicts.length
+        ? `Resolve ${conflicts.length} conflict(s) in the worktree terminal, then Apply again`
+        : 'Main merged cleanly. Ready to apply.'
+    })
+    return { conflicts }
+  })
+
+  handle(IPC.tasksDiscard, async (id: string) => {
+    cancelTask(id)
+    const task = repo.getTask(id)
+    const project = repo.getProject(task.projectId)
+    killTerminal(`worktree:${id}`)
+    await removeWorktree(project.path, task.worktreePath, task.branch, true)
+    repo.updateTask(id, { worktreePath: null, branch: null, runState: 'idle', statusText: 'Changes discarded' })
+  })
+
+  handle(IPC.tasksRuns, (id: string) => repo.listRuns(id))
+  handle(IPC.tasksEvents, (runId: string) => repo.listRunEvents(runId))
+
+  // ---------- terminal ----------
+  handle(IPC.terminalEnsure, (id: string, cwd: string) => ensureTerminal(id, cwd))
+  ipcMain.on(IPC.terminalWrite, (_e, id: string, data: string) => writeTerminal(id, data))
+  ipcMain.on(IPC.terminalResize, (_e, id: string, cols: number, rows: number) => resizeTerminal(id, cols, rows))
+  handle(IPC.terminalKill, (id: string) => killTerminal(id))
+}

@@ -1,0 +1,348 @@
+import { useEffect, useState, type ReactNode } from 'react'
+import { AnimatePresence, motion } from 'motion/react'
+import { toast } from 'sonner'
+import { Bot, Eye, FileText, GitBranch, ImageIcon, Network, Plus, Trash2, X } from 'lucide-react'
+import { cn } from '@/lib/cn'
+import { Button, Input, Label, ProviderDot, Select } from '@/components/ui'
+import { useActiveProject, useStore } from '@/store/useStore'
+import {
+  DEFAULT_SETTINGS,
+  TIERS,
+  type AgentConfig,
+  type ModelOption,
+  type Project,
+  type ProjectContextFiles,
+  type Tier
+} from '@shared/types'
+
+export function ProjectSettings() {
+  const open = useStore((s) => s.settingsOpen)
+  const project = useActiveProject()
+  const set = useStore((s) => s.set)
+  return (
+    <AnimatePresence>
+      {open && project && (
+        <motion.div
+          className="fixed inset-0 z-40 flex justify-end bg-black/50 backdrop-blur-sm"
+          initial={{ opacity: 0 }}
+          animate={{ opacity: 1 }}
+          exit={{ opacity: 0 }}
+          onMouseDown={(e) => e.target === e.currentTarget && set({ settingsOpen: false })}
+        >
+          <motion.div
+            initial={{ x: 60, opacity: 0 }}
+            animate={{ x: 0, opacity: 1 }}
+            exit={{ x: 60, opacity: 0 }}
+            transition={{ type: 'spring', stiffness: 380, damping: 38 }}
+            className="glass m-3 flex w-[680px] max-w-[calc(100vw-24px)] flex-col overflow-hidden rounded-2xl bg-surface/95"
+          >
+            <SettingsBody key={project.id} project={project} onClose={() => set({ settingsOpen: false })} />
+          </motion.div>
+        </motion.div>
+      )}
+    </AnimatePresence>
+  )
+}
+
+function SettingsBody({ project, onClose }: { project: Project; onClose: () => void }) {
+  const models = useStore((s) => s.models)
+  const updateProject = useStore((s) => s.updateProject)
+  const removeProject = useStore((s) => s.removeProject)
+  const [draft, setDraft] = useState<Project>(() => structuredClone(project))
+  const [ctx, setCtx] = useState<ProjectContextFiles | null>(null)
+  const [preview, setPreview] = useState<'claudeMd' | 'agentsMd' | null>(null)
+  const dirty = JSON.stringify(draft) !== JSON.stringify(project)
+
+  const loadCtx = () => window.aide.projects.context(project.id).then(setCtx)
+  useEffect(() => {
+    void loadCtx()
+  }, [project.id])
+
+  const agents = draft.settings.agents
+  const setAgents = (patch: Partial<typeof agents>) =>
+    setDraft((d) => ({ ...d, settings: { ...d.settings, agents: { ...d.settings.agents, ...patch } } }))
+  const setSetting = <K extends keyof Project['settings']>(k: K, v: Project['settings'][K]) =>
+    setDraft((d) => ({ ...d, settings: { ...d.settings, [k]: v } }))
+
+  const save = async () => {
+    await updateProject(draft)
+    toast.success('Settings saved')
+  }
+
+  return (
+    <>
+      <header className="flex items-center gap-3 border-b border-line px-5 py-4">
+        <div>
+          <h2 className="text-[15px] font-semibold tracking-tight">Project settings</h2>
+          <p className="font-mono text-[11px] text-faint">{project.path}</p>
+        </div>
+        <Button variant="ghost" size="icon" className="ml-auto" onClick={onClose}>
+          <X size={15} />
+        </Button>
+      </header>
+
+      <div className="min-h-0 flex-1 space-y-7 overflow-y-auto px-5 py-5">
+        <Section title="General">
+          <Label>Name</Label>
+          <Input value={draft.name} onChange={(e) => setDraft({ ...draft, name: e.target.value })} />
+          {ctx && !ctx.isGitRepo && (
+            <div className="mt-3 flex items-center gap-3 rounded-xl border border-waiting/30 bg-waiting/[0.07] p-3 text-[12px]">
+              <GitBranch size={15} className="text-waiting" />
+              <span className="flex-1 text-muted">This folder is not a git repository. Tasks run in git worktrees, so git is required.</span>
+              <Button
+                size="sm"
+                onClick={async () => {
+                  await window.aide.projects.initGit(project.id)
+                  toast.success('Git repository initialized')
+                  void loadCtx()
+                }}
+              >
+                Initialize git
+              </Button>
+            </div>
+          )}
+        </Section>
+
+        <Section title="Agents" description="Who does what. Subscriptions are used through the Claude Code and Codex CLIs.">
+          <div className="space-y-2">
+            <RoleRow icon={<Network size={14} />} title="Orchestrator" hint="Plans tasks and picks a worker">
+              <ModelPicker models={models} value={agents.orchestrator} onChange={(a) => setAgents({ orchestrator: a })} />
+            </RoleRow>
+            <RoleRow icon={<Eye size={14} />} title="Reviewer" hint="Reviews every worker round">
+              <ModelPicker models={models} value={agents.reviewer} onChange={(a) => setAgents({ reviewer: a })} />
+            </RoleRow>
+            <RoleRow icon={<ImageIcon size={14} />} title="Image generator" hint="Coming later">
+              <ModelPicker models={models} value={agents.imageGenerator} onChange={(a) => setAgents({ imageGenerator: a })} />
+            </RoleRow>
+          </div>
+
+          <div className="mt-5 mb-2 flex items-center gap-2">
+            <Bot size={14} className="text-muted" />
+            <span className="text-[13px] font-medium">Workers</span>
+            <span className="text-[12px] text-faint">The orchestrator routes each task to a tier</span>
+            <Button
+              size="sm"
+              variant="ghost"
+              className="ml-auto"
+              onClick={() => setAgents({ workers: [...agents.workers, { provider: 'claude', model: 'claude-sonnet-5-5', label: 'Sonnet 5.5', tier: 'standard' }] })}
+            >
+              <Plus size={13} /> Add worker
+            </Button>
+          </div>
+          <div className="space-y-1.5">
+            {[...agents.workers]
+              .map((w, i) => ({ w, i }))
+              .sort((a, b) => tierRank(b.w.tier) - tierRank(a.w.tier))
+              .map(({ w, i }) => (
+                <div key={i} className="flex items-center gap-2 rounded-xl border border-line bg-white/[0.02] p-2">
+                  <TierPill tier={w.tier ?? 'standard'} />
+                  <ModelPicker
+                    models={models}
+                    value={w}
+                    onChange={(a) => setAgents({ workers: agents.workers.map((x, j) => (j === i ? { ...a, tier: x.tier } : x)) })}
+                  />
+                  <Select
+                    value={w.tier ?? 'standard'}
+                    onChange={(v) =>
+                      setAgents({ workers: agents.workers.map((x, j) => (j === i ? { ...x, tier: v as Tier } : x)) })
+                    }
+                    className="w-28"
+                  >
+                    {TIERS.map((t) => (
+                      <option key={t.id} value={t.id}>
+                        {t.title}
+                      </option>
+                    ))}
+                  </Select>
+                  <Button
+                    variant="ghost"
+                    size="icon"
+                    disabled={agents.workers.length <= 1}
+                    onClick={() => setAgents({ workers: agents.workers.filter((_, j) => j !== i) })}
+                  >
+                    <Trash2 size={13} />
+                  </Button>
+                </div>
+              ))}
+          </div>
+          <ul className="mt-3 grid grid-cols-2 gap-x-4 gap-y-1 text-[11px] text-faint">
+            {TIERS.map((t) => (
+              <li key={t.id}>
+                <span className="text-muted">{t.title}:</span> {t.hint}
+              </li>
+            ))}
+          </ul>
+        </Section>
+
+        <Section title="Pipeline">
+          <div className="grid grid-cols-2 gap-4">
+            <div>
+              <Label hint="after each review">Max fix rounds</Label>
+              <Select value={String(draft.settings.maxReviewRounds)} onChange={(v) => setSetting('maxReviewRounds', Number(v))} className="w-full">
+                {[0, 1, 2, 3, 5].map((n) => (
+                  <option key={n} value={n}>
+                    {n}
+                  </option>
+                ))}
+              </Select>
+            </div>
+            <div>
+              <Label>Apply to main as</Label>
+              <Select value={draft.settings.applyStrategy} onChange={(v) => setSetting('applyStrategy', v as 'squash' | 'merge')} className="w-full">
+                <option value="squash">Squash commit</option>
+                <option value="merge">Merge commit</option>
+              </Select>
+            </div>
+          </div>
+          <label className="mt-3 flex items-center gap-2 text-[12.5px] text-muted">
+            <input
+              type="checkbox"
+              className="accent-[#8b7bff]"
+              checked={draft.settings.autoStart}
+              onChange={(e) => setSetting('autoStart', e.target.checked)}
+            />
+            Start agents when a card is dropped into In Progress
+          </label>
+        </Section>
+
+        <Section title="Context files" description="Loaded from the project root and given to every agent.">
+          <div className="grid grid-cols-2 gap-2">
+            {(['claudeMd', 'agentsMd'] as const).map((k) => {
+              const body = ctx?.[k]
+              return (
+                <button
+                  key={k}
+                  disabled={!body}
+                  onClick={() => setPreview(preview === k ? null : k)}
+                  className={cn(
+                    'flex items-center gap-2 rounded-xl border border-line p-3 text-left transition-colors',
+                    body ? 'hover:border-line-strong hover:bg-white/[0.03]' : 'opacity-60',
+                    preview === k && 'border-accent/50 bg-accent/[0.05]'
+                  )}
+                >
+                  <FileText size={15} className={body ? 'text-accent' : 'text-faint'} />
+                  <span className="flex-1">
+                    <span className="block text-[13px] font-medium">{k === 'claudeMd' ? 'CLAUDE.md' : 'AGENTS.md'}</span>
+                    <span className="text-[11px] text-faint">{body ? `${body.split('\n').length} lines` : 'Not found'}</span>
+                  </span>
+                </button>
+              )
+            })}
+          </div>
+          {preview && ctx?.[preview] && (
+            <pre className="selectable mt-2 max-h-72 overflow-auto rounded-xl border border-line bg-black/40 p-3 font-mono text-[11px] leading-relaxed whitespace-pre-wrap text-muted">
+              {ctx[preview]}
+            </pre>
+          )}
+        </Section>
+
+        <Section title="Danger zone">
+          <div className="flex gap-2">
+            <Button
+              variant="secondary"
+              onClick={() => setDraft((d) => ({ ...d, settings: structuredClone(DEFAULT_SETTINGS) }))}
+            >
+              Reset agents to defaults
+            </Button>
+            <Button
+              variant="danger"
+              onClick={async () => {
+                if (!confirm(`Remove “${project.name}” from aide? Files on disk are not touched.`)) return
+                await removeProject(project.id)
+              }}
+            >
+              <Trash2 size={13} /> Remove project
+            </Button>
+          </div>
+        </Section>
+      </div>
+
+      <footer className="flex items-center justify-end gap-2 border-t border-line px-5 py-3">
+        {dirty && <span className="mr-auto text-[12px] text-waiting">Unsaved changes</span>}
+        <Button variant="ghost" onClick={onClose}>
+          Close
+        </Button>
+        <Button variant="gradient" disabled={!dirty} onClick={() => void save()}>
+          Save changes
+        </Button>
+      </footer>
+    </>
+  )
+}
+
+const tierRank = (t?: Tier) => TIERS.findIndex((x) => x.id === (t ?? 'standard'))
+
+function TierPill({ tier }: { tier: Tier }) {
+  const cls: Record<Tier, string> = {
+    hard: 'text-[#ff9ec1] border-[#ff9ec1]/30 bg-[#ff9ec1]/10',
+    standard: 'text-accent border-accent/30 bg-accent/10',
+    light: 'text-accent-2 border-accent-2/30 bg-accent-2/10',
+    trivial: 'text-muted border-line bg-white/[0.04]'
+  }
+  return (
+    <span className={cn('w-[68px] shrink-0 rounded-md border py-0.5 text-center text-[10.5px] font-semibold tracking-wide uppercase', cls[tier])}>
+      {tier}
+    </span>
+  )
+}
+
+function Section({ title, description, children }: { title: string; description?: string; children: ReactNode }) {
+  return (
+    <section>
+      <h3 className="text-[13px] font-semibold tracking-tight">{title}</h3>
+      {description && <p className="mt-0.5 text-[12px] text-faint">{description}</p>}
+      <div className="mt-3">{children}</div>
+    </section>
+  )
+}
+
+function RoleRow({ icon, title, hint, children }: { icon: ReactNode; title: string; hint: string; children: ReactNode }) {
+  return (
+    <div className="flex items-center gap-3 rounded-xl border border-line bg-white/[0.02] p-2 pl-3">
+      <span className="text-muted">{icon}</span>
+      <span className="w-32 shrink-0">
+        <span className="block text-[13px] font-medium">{title}</span>
+        <span className="block text-[11px] text-faint">{hint}</span>
+      </span>
+      {children}
+    </div>
+  )
+}
+
+function ModelPicker({ models, value, onChange }: { models: ModelOption[]; value: AgentConfig; onChange: (a: AgentConfig) => void }) {
+  const key = `${value.provider}:${value.model}`
+  const known = models.some((m) => `${m.provider}:${m.model}` === key)
+  return (
+    <div className="flex min-w-0 flex-1 items-center gap-2">
+      <ProviderDot provider={value.provider} />
+      <Select
+        value={key}
+        className="min-w-0 flex-1"
+        onChange={(v) => {
+          const m = models.find((x) => `${x.provider}:${x.model}` === v)
+          if (m) onChange({ ...value, provider: m.provider, model: m.model, label: m.label })
+        }}
+      >
+        {!known && <option value={key}>{value.label ?? value.model}</option>}
+        <optgroup label="Claude (Claude Code)">
+          {models
+            .filter((m) => m.provider === 'claude')
+            .map((m) => (
+              <option key={m.model} value={`claude:${m.model}`}>
+                {m.label}
+              </option>
+            ))}
+        </optgroup>
+        <optgroup label="ChatGPT (Codex)">
+          {models
+            .filter((m) => m.provider === 'codex')
+            .map((m) => (
+              <option key={m.model} value={`codex:${m.model}`}>
+                {m.label}
+              </option>
+            ))}
+        </optgroup>
+      </Select>
+    </div>
+  )
+}

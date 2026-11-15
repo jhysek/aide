@@ -1,0 +1,35 @@
+import type { AgentEvent, Provider } from '@shared/types'
+
+export interface AgentRunOptions {
+  cwd: string
+  model: string
+  prompt: string
+  /** Extra instructions (role prompt, cross-loaded CLAUDE.md / AGENTS.md). */
+  systemAppend?: string
+  /** Continue an earlier CLI session (worker fix-up rounds). */
+  resumeSessionId?: string | null
+  /** When set, the agent must answer with JSON matching this schema. */
+  jsonSchema?: Record<string, unknown>
+  /** Read-only roles (orchestrator, reviewer) cannot edit files. */
+  readOnly?: boolean
+}
+
+export interface AgentResult {
+  exitCode: number | null
+  sessionId: string | null
+  finalText: string
+  structured: unknown
+  isError: boolean
+  cancelled: boolean
+  errorMessage?: string
+}
+
+export interface AgentProcess {
+  result: Promise<AgentResult>
+  cancel(): void
+}
+
+export interface AgentAdapter {
+  provider: Provider
+  run(opts: AgentRunOptions, onEvent: (e: AgentEvent) => void): AgentProcess
+}

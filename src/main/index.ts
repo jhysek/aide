@@ -1,0 +1,67 @@
+import { join } from 'node:path'
+import { app, BrowserWindow, shell } from 'electron'
+import { initDb } from './db'
+import { loadShellPath } from './env'
+import { registerIpc } from './ipc'
+import { recoverStaleRuns } from './repo'
+import { cancelAll } from './orchestration/pipeline'
+import { killAllTerminals } from './terminal/ptyManager'
+
+function createWindow(): void {
+  const win = new BrowserWindow({
+    width: 1480,
+    height: 940,
+    minWidth: 1024,
+    minHeight: 640,
+    show: false,
+    backgroundColor: '#07070a',
+    titleBarStyle: 'hiddenInset',
+    trafficLightPosition: { x: 16, y: 16 },
+    vibrancy: 'under-window',
+    visualEffectState: 'active',
+    webPreferences: {
+      preload: join(__dirname, '../preload/index.js'),
+      sandbox: false,
+      contextIsolation: true
+    }
+  })
+
+  win.once('ready-to-show', () => win.show())
+  win.webContents.setWindowOpenHandler(({ url }) => {
+    void shell.openExternal(url)
+    return { action: 'deny' }
+  })
+
+  if (process.env.ELECTRON_RENDERER_URL) {
+    void win.loadURL(process.env.ELECTRON_RENDERER_URL)
+  } else {
+    void win.loadFile(join(__dirname, '../renderer/index.html'))
+  }
+}
+
+app.setName('aide')
+
+// Dev affordances: an isolated data dir and a DevTools port for automated checks.
+if (process.env.AIDE_USER_DATA) app.setPath('userData', process.env.AIDE_USER_DATA)
+if (process.env.AIDE_DEBUG_PORT) app.commandLine.appendSwitch('remote-debugging-port', process.env.AIDE_DEBUG_PORT)
+
+app.whenReady().then(() => {
+  loadShellPath()
+  initDb(app.getPath('userData'))
+  recoverStaleRuns()
+  registerIpc()
+  createWindow()
+
+  app.on('activate', () => {
+    if (BrowserWindow.getAllWindows().length === 0) createWindow()
+  })
+})
+
+app.on('before-quit', () => {
+  cancelAll()
+  killAllTerminals()
+})
+
+app.on('window-all-closed', () => {
+  if (process.platform !== 'darwin') app.quit()
+})

@@ -1,0 +1,228 @@
+import { create } from 'zustand'
+import { toast } from 'sonner'
+import type { Column, ModelOption, Project, Task } from '@shared/types'
+
+const api = window.aide
+
+function load<T>(key: string, fallback: T): T {
+  try {
+    const raw = localStorage.getItem(`aide:${key}`)
+    return raw ? (JSON.parse(raw) as T) : fallback
+  } catch {
+    return fallback
+  }
+}
+function save(key: string, value: unknown): void {
+  try {
+    localStorage.setItem(`aide:${key}`, JSON.stringify(value))
+  } catch {
+    // storage unavailable: preferences just are not remembered
+  }
+}
+
+export interface TerminalTab {
+  id: string
+  title: string
+  cwd: string
+  kind: 'project' | 'worktree'
+}
+
+/** A drag that needs confirmation before it is applied. */
+export interface PendingMove {
+  task: Task
+  column: Column
+  orderedIds: string[]
+  reason: 'running' | 'unapplied'
+}
+
+interface State {
+  ready: boolean
+  projects: Project[]
+  activeProjectId: string | null
+  tasks: Record<string, Task>
+  models: ModelOption[]
+  selectedTaskId: string | null
+  settingsOpen: boolean
+  newTaskOpen: boolean
+  paletteOpen: boolean
+  applyTaskId: string | null
+  pendingMove: PendingMove | null
+
+  terminalOpen: boolean
+  terminalHeight: number
+  /** Extra terminal tabs (worktrees) per project, in addition to the project root tab. */
+  extraTerminals: Record<string, TerminalTab[]>
+  activeTerminalId: Record<string, string>
+
+  init(): Promise<void>
+  setActiveProject(id: string): void
+  createProject(): Promise<void>
+  updateProject(p: Project): Promise<void>
+  removeProject(id: string): Promise<void>
+  selectTask(id: string | null): void
+  set(patch: Partial<State>): void
+  moveTask(id: string, column: Column, orderedIds: string[]): Promise<void>
+  toggleTerminal(open?: boolean): void
+  setTerminalHeight(h: number): void
+  openWorktreeTerminal(task: Task): void
+  closeTerminal(projectId: string, id: string): void
+}
+
+export const projectTerminalId = (projectId: string) => `project:${projectId}`
+export const worktreeTerminalId = (taskId: string) => `worktree:${taskId}`
+
+function notify(task: Task, title: string): void {
+  if (document.hasFocus()) return
+  try {
+    new Notification(title, { body: task.title, silent: false })
+  } catch {
+    // notifications not permitted
+  }
+}
+
+export const useStore = create<State>((set, get) => ({
+  ready: false,
+  projects: [],
+  activeProjectId: load<string | null>('activeProject', null),
+  tasks: {},
+  models: [],
+  selectedTaskId: null,
+  settingsOpen: false,
+  newTaskOpen: false,
+  paletteOpen: false,
+  applyTaskId: null,
+  pendingMove: null,
+  terminalOpen: load('terminalOpen', true),
+  terminalHeight: load('terminalHeight', 260),
+  extraTerminals: {},
+  activeTerminalId: {},
+
+  async init() {
+    const [projects, models] = await Promise.all([api.projects.list(), api.models()])
+    const lists = await Promise.all(projects.map((p) => api.tasks.list(p.id)))
+    const tasks: Record<string, Task> = {}
+    for (const t of lists.flat()) tasks[t.id] = t
+    let activeProjectId = get().activeProjectId
+    if (!projects.some((p) => p.id === activeProjectId)) activeProjectId = projects[0]?.id ?? null
+    set({ projects, models, tasks, activeProjectId, ready: true })
+
+    api.on.taskChanged((task) => {
+      const prev = get().tasks[task.id]
+      set((s) => ({ tasks: { ...s.tasks, [task.id]: task } }))
+      if (prev && prev.runState !== task.runState) {
+        if (task.runState === 'waiting' && prev.runState === 'running') {
+          toast(task.title, { description: task.statusText ?? 'Ready for your review' })
+          notify(task, 'Ready for review')
+        } else if (task.runState === 'failed') {
+          toast.error(task.title, { description: task.statusText ?? 'Failed' })
+          notify(task, 'Task failed')
+        }
+      }
+    })
+    api.on.taskRemoved(({ id }) =>
+      set((s) => {
+        const tasks = { ...s.tasks }
+        delete tasks[id]
+        return { tasks, selectedTaskId: s.selectedTaskId === id ? null : s.selectedTaskId }
+      })
+    )
+  },
+
+  setActiveProject(id) {
+    save('activeProject', id)
+    set({ activeProjectId: id, selectedTaskId: null, settingsOpen: false })
+  },
+
+  async createProject() {
+    const project = await api.projects.create()
+    if (!project) return
+    set((s) => ({
+      projects: s.projects.some((p) => p.id === project.id) ? s.projects : [...s.projects, project]
+    }))
+    get().setActiveProject(project.id)
+    const ctx = await api.projects.context(project.id)
+    if (!ctx.isGitRepo) toast.warning('Not a git repository', { description: 'Open project settings to initialize git. Tasks need it for worktrees.' })
+  },
+
+  async updateProject(p) {
+    const updated = await api.projects.update(p.id, { name: p.name, settings: p.settings })
+    set((s) => ({ projects: s.projects.map((x) => (x.id === updated.id ? updated : x)) }))
+  },
+
+  async removeProject(id) {
+    await api.projects.remove(id)
+    set((s) => {
+      const projects = s.projects.filter((p) => p.id !== id)
+      const tasks = Object.fromEntries(Object.entries(s.tasks).filter(([, t]) => t.projectId !== id))
+      return { projects, tasks, activeProjectId: projects[0]?.id ?? null, settingsOpen: false }
+    })
+  },
+
+  selectTask(id) {
+    set({ selectedTaskId: id })
+  },
+
+  set(patch) {
+    set(patch)
+  },
+
+  async moveTask(id, column, orderedIds) {
+    // Optimistic: reflect the new order immediately, the main process confirms via taskChanged.
+    set((s) => {
+      const tasks = { ...s.tasks }
+      orderedIds.forEach((tid, i) => {
+        if (tasks[tid]) tasks[tid] = { ...tasks[tid], column, order: i }
+      })
+      return { tasks }
+    })
+    try {
+      await api.tasks.move(id, column, orderedIds)
+    } catch (e) {
+      toast.error('Could not move task', { description: String(e) })
+    }
+  },
+
+  toggleTerminal(open) {
+    const next = open ?? !get().terminalOpen
+    save('terminalOpen', next)
+    set({ terminalOpen: next })
+  },
+
+  setTerminalHeight(h) {
+    const clamped = Math.round(Math.min(Math.max(h, 120), window.innerHeight - 220))
+    save('terminalHeight', clamped)
+    set({ terminalHeight: clamped })
+  },
+
+  openWorktreeTerminal(task) {
+    if (!task.worktreePath) return
+    const tab: TerminalTab = {
+      id: worktreeTerminalId(task.id),
+      title: task.branch ?? task.title,
+      cwd: task.worktreePath,
+      kind: 'worktree'
+    }
+    set((s) => {
+      const list = s.extraTerminals[task.projectId] ?? []
+      return {
+        terminalOpen: true,
+        extraTerminals: {
+          ...s.extraTerminals,
+          [task.projectId]: list.some((t) => t.id === tab.id) ? list : [...list, tab]
+        },
+        activeTerminalId: { ...s.activeTerminalId, [task.projectId]: tab.id }
+      }
+    })
+  },
+
+  closeTerminal(projectId, id) {
+    void api.terminal.kill(id)
+    set((s) => ({
+      extraTerminals: { ...s.extraTerminals, [projectId]: (s.extraTerminals[projectId] ?? []).filter((t) => t.id !== id) },
+      activeTerminalId: { ...s.activeTerminalId, [projectId]: projectTerminalId(projectId) }
+    }))
+  }
+}))
+
+export const useActiveProject = () =>
+  useStore((s) => s.projects.find((p) => p.id === s.activeProjectId) ?? null)

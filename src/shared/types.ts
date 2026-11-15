@@ -1,0 +1,148 @@
+export type Provider = 'claude' | 'codex'
+
+export type Column = 'backlog' | 'in_progress' | 'review' | 'done'
+export const COLUMNS: { id: Column; title: string }[] = [
+  { id: 'backlog', title: 'Backlog' },
+  { id: 'in_progress', title: 'In Progress' },
+  { id: 'review', title: 'Review' },
+  { id: 'done', title: 'Done' }
+]
+
+/** What the agents are doing right now, independent of the column. */
+export type RunState = 'idle' | 'running' | 'waiting' | 'failed'
+
+/** Task complexity tiers, from cheapest to most capable. */
+export type Tier = 'trivial' | 'light' | 'standard' | 'hard'
+export const TIERS: { id: Tier; title: string; hint: string }[] = [
+  { id: 'trivial', title: 'Trivial', hint: 'typos, renames, one-line config changes' },
+  { id: 'light', title: 'Light', hint: 'small, well-scoped changes in one or two files' },
+  { id: 'standard', title: 'Standard', hint: 'typical feature work or bug fix across several files' },
+  { id: 'hard', title: 'Hard', hint: 'architecture, tricky bugs, large refactors, unclear requirements' }
+]
+
+export type AgentRole = 'orchestrator' | 'worker' | 'reviewer' | 'imageGenerator'
+
+export interface AgentConfig {
+  provider: Provider
+  model: string
+  /** Workers only: which complexity tier the orchestrator should route here. */
+  tier?: Tier
+  label?: string
+}
+
+export interface ProjectSettings {
+  agents: {
+    orchestrator: AgentConfig
+    workers: AgentConfig[]
+    reviewer: AgentConfig
+    imageGenerator: AgentConfig
+  }
+  maxReviewRounds: number
+  applyStrategy: 'squash' | 'merge'
+  /** Start the pipeline automatically when a card is dropped into In Progress. */
+  autoStart: boolean
+}
+
+export const DEFAULT_SETTINGS: ProjectSettings = {
+  agents: {
+    orchestrator: { provider: 'claude', model: 'claude-opus-5-5', label: 'Opus 5.5' },
+    workers: [
+      { provider: 'codex', model: 'gpt-6.1-sol', tier: 'hard', label: 'Sol 6.1' },
+      { provider: 'claude', model: 'claude-sonnet-5-5', tier: 'standard', label: 'Sonnet 5.5' },
+      { provider: 'codex', model: 'gpt-6.1-terra', tier: 'light', label: 'Terra 6.1' },
+      { provider: 'claude', model: 'claude-haiku-5-5', tier: 'trivial', label: 'Haiku 5.5' },
+      { provider: 'codex', model: 'gpt-6-luna', tier: 'trivial', label: 'Luna 6' }
+    ],
+    reviewer: { provider: 'claude', model: 'claude-opus-5-5', label: 'Opus 5.5' },
+    imageGenerator: { provider: 'codex', model: 'gpt-6.1-sol', label: 'Sol 6.1' }
+  },
+  maxReviewRounds: 2,
+  applyStrategy: 'squash',
+  autoStart: true
+}
+
+export interface ModelOption {
+  provider: Provider
+  model: string
+  label: string
+  description?: string
+}
+
+export interface Project {
+  id: string
+  name: string
+  path: string
+  settings: ProjectSettings
+  createdAt: number
+}
+
+export interface Task {
+  id: string
+  projectId: string
+  title: string
+  description: string
+  column: Column
+  runState: RunState
+  /** Short human-readable status line, e.g. "Worker: Sonnet 5.5 is editing files". */
+  statusText: string | null
+  order: number
+  branch: string | null
+  worktreePath: string | null
+  /** Set once the worktree changes were applied to the main branch. */
+  appliedCommit: string | null
+  createdAt: number
+  updatedAt: number
+}
+
+export type RunStatus = 'running' | 'succeeded' | 'failed' | 'cancelled'
+
+export interface Run {
+  id: string
+  taskId: string
+  role: AgentRole
+  provider: Provider
+  model: string
+  cliSessionId: string | null
+  status: RunStatus
+  startedAt: number
+  endedAt: number | null
+  exitCode: number | null
+}
+
+/** Normalized event emitted by any agent adapter. */
+export type AgentEvent =
+  | { type: 'session'; sessionId: string }
+  | { type: 'text'; text: string }
+  | { type: 'thinking'; text: string }
+  | { type: 'tool'; name: string; input: string }
+  | { type: 'tool_result'; output: string; isError?: boolean }
+  | { type: 'usage'; inputTokens?: number; outputTokens?: number; costUsd?: number }
+  | { type: 'result'; text: string; isError: boolean }
+  | { type: 'stderr'; text: string }
+  | { type: 'system'; text: string }
+
+export interface RunEvent {
+  id: number
+  runId: string
+  ts: number
+  event: AgentEvent
+}
+
+export interface ProjectContextFiles {
+  claudeMd: string | null
+  agentsMd: string | null
+  isGitRepo: boolean
+}
+
+export interface DiffSummary {
+  files: { path: string; insertions: number; deletions: number }[]
+  insertions: number
+  deletions: number
+  hasChanges: boolean
+}
+
+export type ApplyResult =
+  | { ok: true; commit: string }
+  | { ok: false; reason: 'dirty'; files: string[] }
+  | { ok: false; reason: 'conflict'; files: string[] }
+  | { ok: false; reason: 'error'; message: string }
