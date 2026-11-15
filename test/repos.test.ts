@@ -1,9 +1,9 @@
 import { execFileSync } from 'node:child_process'
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
-import { nestedRepos, commit, fileDiff, push, repoStatus, scanRepos, stage, unstage } from '../src/main/git/repos'
+import { nestedRepos, commit, deploy, fileDiff, push, repoStatus, scanRepos, stage, unstage } from '../src/main/git/repos'
 
 const sh = (cwd: string, ...args: string[]) => execFileSync('git', args, { cwd, encoding: 'utf8' }).trim()
 const init = (dir: string) => {
@@ -121,5 +121,45 @@ describe('nested repos in the root repo', () => {
     expect((await repoStatus(tmp, '.', nested)).files.map((f) => f.path)).toEqual(['x.txt'])
     await stage(tmp, 'all', nested)
     expect(sh(tmp, 'diff', '--cached', '--name-only')).toBe('x.txt')
+  })
+})
+
+describe('deploy', () => {
+  it('runs quoted and compound commands in a repository path containing spaces and captures output', async () => {
+    const dir = join(tmp, 'repo with spaces')
+    init(dir)
+    const result = await deploy('project', 'repo with spaces', dir, `printf '%s\n' "$PWD"; VALUE='hello world'; printf '%s\n' "$VALUE"; printf 'warning\n' >&2`)
+    expect(result.ok).toBe(true)
+    expect(result.message).toContain(dir)
+    expect(result.message).toContain('hello world')
+    expect(result.message).toContain('warning')
+  })
+
+  it('reports failures, empty commands, and unavailable repositories', async () => {
+    init(tmp)
+    const failed = await deploy('project', '.', tmp, `printf 'out'; printf 'bad' >&2; exit 7`)
+    expect(failed.ok).toBe(false)
+    expect(failed.message).toContain('out')
+    expect(failed.message).toContain('bad')
+    expect(failed.message).toContain('7')
+    expect(await deploy('project', '.', tmp, '  ')).toMatchObject({ ok: false, message: expect.stringContaining('No deploy command') })
+    expect(await deploy('project', 'missing', join(tmp, 'missing'), 'pwd')).toMatchObject({ ok: false, message: expect.stringContaining('unavailable') })
+  })
+
+  it('finishes verbose deployments while retaining only bounded output', async () => {
+    init(tmp)
+    const result = await deploy('project', '.', tmp, `head -c 1200000 /dev/zero | tr '\\0' x; head -c 1200000 /dev/zero | tr '\\0' y >&2; printf 'finished' > completed; printf 'final output'`)
+    expect(result.ok).toBe(true)
+    expect(result.message).toContain('Earlier output truncated.')
+    expect(Buffer.byteLength(result.message!)).toBeLessThanOrEqual(1024 * 1024 + 100)
+    expect(readFileSync(join(tmp, 'completed'), 'utf8')).toBe('finished')
+  })
+
+  it('rejects concurrent deployments of the same repository and releases the guard', async () => {
+    init(tmp)
+    const first = deploy('project', '.', tmp, 'sleep 0.2')
+    expect(await deploy('project', '.', tmp, 'true')).toMatchObject({ ok: false, message: expect.stringContaining('already running') })
+    expect((await first).ok).toBe(true)
+    expect((await deploy('project', '.', tmp, 'true')).ok).toBe(true)
   })
 })

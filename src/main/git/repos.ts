@@ -2,6 +2,8 @@ import { existsSync, readdirSync } from 'node:fs'
 import { basename, join, resolve } from 'node:path'
 import type { RepoActionResult, RepoFile, RepoStatus } from '@shared/types'
 import { GitError, commitArgs, git } from './worktrees'
+import { terminalEnv } from '../env'
+import { spawn } from 'node:child_process'
 
 const SKIP_DIRS = new Set(['node_modules', '.aide', '.git', 'dist', 'build', 'out', 'vendor', 'Pods', '.venv'])
 const MAX_DEPTH = 3
@@ -170,5 +172,49 @@ export async function push(abs: string): Promise<RepoActionResult> {
     })
   } catch (e: any) {
     return { ok: false, message: e.message ?? String(e) }
+  }
+}
+
+const deployments = new Set<string>()
+
+export async function deploy(projectId: string, repoPath: string, abs: string, command: string): Promise<RepoActionResult> {
+  if (!command.trim()) return { ok: false, message: 'No deploy command configured.' }
+  const key = JSON.stringify([projectId, repoPath])
+  if (deployments.has(key)) return { ok: false, message: 'Deployment is already running for this repository.' }
+  deployments.add(key)
+  try {
+    if (!existsSync(join(abs, '.git'))) return { ok: false, message: 'Repository is unavailable or no longer a git repository.' }
+    return await new Promise<RepoActionResult>((resolve) => {
+      const child = spawn(process.env.SHELL || '/bin/zsh', ['-c', command], { cwd: abs, env: terminalEnv(), stdio: ['ignore', 'pipe', 'pipe'] })
+      const limit = 1024 * 1024
+      const chunks: Buffer[] = []
+      let size = 0
+      let truncated = false
+      let spawnError: Error | undefined
+      const retain = (chunk: Buffer) => {
+        chunks.push(chunk)
+        size += chunk.length
+        while (size > limit) {
+          const excess = size - limit
+          const first = chunks.shift()!
+          if (first.length > excess) chunks.unshift(first.subarray(excess))
+          size -= Math.min(first.length, excess)
+          truncated = true
+        }
+      }
+      child.stdout.on('data', retain)
+      child.stderr.on('data', retain)
+      child.on('error', (err) => { spawnError = err })
+      child.on('close', (code, signal) => {
+        const output = Buffer.concat(chunks).toString('utf8').trim()
+        const error = spawnError?.message ?? (signal ? `Deployment terminated by signal ${signal}.` : code !== 0 ? `Deployment exited with code ${code}.` : '')
+        const message = [truncated ? 'Earlier output truncated.' : '', output, error].filter(Boolean).join('\n') || 'Deployment completed.'
+        resolve({ ok: !spawnError && code === 0 && !signal, message })
+      })
+    })
+  } catch (e: any) {
+    return { ok: false, message: e.message ?? String(e) }
+  } finally {
+    deployments.delete(key)
   }
 }

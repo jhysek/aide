@@ -38,6 +38,7 @@ export interface AideApi {
     unstage(projectId: string, repoPath: string, files: string[] | 'all'): Promise<void>
     commit(projectId: string, repoPath: string, message: string): Promise<RepoActionResult>
     push(projectId: string, repoPath: string): Promise<RepoActionResult>
+    deploy(projectId: string, repoPath: string): Promise<RepoActionResult>
   }
   models(): Promise<ModelOption[]>
   usage(opts?: { force?: boolean }): Promise<SubscriptionUsage>
@@ -97,6 +98,7 @@ export const IPC = {
   reposUnstage: 'repos:unstage',
   reposCommit: 'repos:commit',
   reposPush: 'repos:push',
+  reposDeploy: 'repos:deploy',
   models: 'models:list',
   usage: 'usage:get',
   tasksList: 'tasks:list',

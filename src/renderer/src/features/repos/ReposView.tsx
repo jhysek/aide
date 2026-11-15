@@ -5,6 +5,7 @@ import { Button } from '@/components/ui'
 import { cn } from '@/lib/cn'
 import { useStore } from '@/store/useStore'
 import type { Project, RepoStatus } from '@shared/types'
+import { getDeployCommand } from '@shared/deployCommands'
 import { RepoDetail } from './RepoDetail'
 
 export const needsAttention = (r: RepoStatus) =>
@@ -14,6 +15,7 @@ export function ReposView({ project }: { project: Project }) {
   const [repos, setRepos] = useState<RepoStatus[] | null>(null)
   const [selected, setSelected] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
+  const [deploying, setDeploying] = useState<Set<string>>(() => new Set())
   const inFlight = useRef(false)
   const pending = useRef(false)
 
@@ -83,6 +85,20 @@ export function ReposView({ project }: { project: Project }) {
     }
   }
 
+  const deploy = async (r: RepoStatus) => {
+    setDeploying((current) => new Set(current).add(r.path))
+    try {
+      const result = await window.aide.repos.deploy(project.id, r.path)
+      if (result.ok) toast.success(`Deployed ${r.name}`, { description: result.message })
+      else toast.error(`Deployment failed for ${r.name}`, { description: result.message })
+    } catch (e) {
+      toast.error(`Deployment failed for ${r.name}`, { description: String(e) })
+    } finally {
+      setDeploying((current) => { const next = new Set(current); next.delete(r.path); return next })
+      void refresh({ silent: true })
+    }
+  }
+
   useEffect(() => {
     void refresh()
     const onFocus = () => void refresh({ silent: true })
@@ -134,7 +150,7 @@ export function ReposView({ project }: { project: Project }) {
             </div>
           )}
           {visibleRepos?.map((r) => (
-            <RepoCard key={r.path} repo={r} active={r.path === selected} onClick={() => setSelected(r.path === selected ? null : r.path)} onHide={() => void hide(r)} />
+            <RepoCard key={r.path} repo={r} active={r.path === selected} onClick={() => setSelected(r.path === selected ? null : r.path)} onHide={() => void hide(r)} canDeploy={!!getDeployCommand(project.settings.deployCommands, r.path).trim()} deploying={deploying.has(r.path)} onDeploy={() => void deploy(r)} />
           ))}
         </div>
       </div>
@@ -185,7 +201,7 @@ export function RepoBadges({ repo }: { repo: RepoStatus }) {
   )
 }
 
-function RepoCard({ repo, active, onClick, onHide }: { repo: RepoStatus; active: boolean; onClick: () => void; onHide: () => void }) {
+function RepoCard({ repo, active, onClick, onHide, canDeploy, deploying, onDeploy }: { repo: RepoStatus; active: boolean; onClick: () => void; onHide: () => void; canDeploy: boolean; deploying: boolean; onDeploy: () => void }) {
   return (
     <div
       role="button"
@@ -207,6 +223,11 @@ function RepoCard({ repo, active, onClick, onHide }: { repo: RepoStatus; active:
         {repo.upstream && <span className="truncate text-faint">→ {repo.upstream}</span>}
       </div>
       {repo.error ? <div className="text-[11px] text-failed">{repo.error}</div> : <RepoBadges repo={repo} />}
+      {canDeploy && (
+        <Button size="sm" className="mt-2" disabled={deploying || !!repo.error} onClick={(e) => { e.stopPropagation(); onDeploy() }}>
+          {deploying && <Loader2 size={12} className="animate-spin" />} {deploying ? 'Deploying…' : 'Deploy'}
+        </Button>
+      )}
       <button
         title="Hide this repository"
         onClick={(e) => {

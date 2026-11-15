@@ -3,6 +3,7 @@ import { fallbackTitle, generateTitle } from '../orchestration/titles'
 import { isBlankTitle } from '../orchestration/titleText'
 import { BrowserWindow, dialog, ipcMain } from 'electron'
 import { IPC } from '@shared/api'
+import { getDeployCommand } from '@shared/deployCommands'
 import type { Column } from '@shared/types'
 import * as repo from '../repo'
 import * as repos from '../git/repos'
@@ -60,6 +61,11 @@ export function registerIpc(): void {
   handle(IPC.reposUnstage, (projectId: string, p: string, files) => repos.unstage(resolveRepo(projectId, p).abs, files))
   handle(IPC.reposCommit, (projectId: string, p: string, message: string) => repos.commit(resolveRepo(projectId, p).abs, message))
   handle(IPC.reposPush, (projectId: string, p: string) => repos.push(resolveRepo(projectId, p).abs))
+  handle(IPC.reposDeploy, (projectId: string, p: string) => {
+    const r = resolveRepo(projectId, p)
+    const command = getDeployCommand(repo.getProject(projectId).settings.deployCommands, p)
+    return repos.deploy(projectId, p, r.abs, command)
+  })
 
   // ---------- projects ----------
   handle(IPC.projectsList, () => repo.listProjects())

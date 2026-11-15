@@ -45,6 +45,8 @@ export interface ProjectSettings {
   repos?: string[]
   /** Repos (relative paths) the user hid from the Repos tab. Still scanned, just not shown. */
   hiddenRepos?: string[]
+  /** Deploy commands keyed by repository path relative to the project. */
+  deployCommands?: Record<string, string>
 }
 
 export interface RepoFile {

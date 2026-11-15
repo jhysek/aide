@@ -31,7 +31,8 @@ const api: AideApi = {
     stage: invoke(IPC.reposStage) as AideApi['repos']['stage'],
     unstage: invoke(IPC.reposUnstage) as AideApi['repos']['unstage'],
     commit: invoke(IPC.reposCommit) as AideApi['repos']['commit'],
-    push: invoke(IPC.reposPush) as AideApi['repos']['push']
+    push: invoke(IPC.reposPush) as AideApi['repos']['push'],
+    deploy: invoke(IPC.reposDeploy) as AideApi['repos']['deploy']
   },
   models: invoke(IPC.models) as AideApi['models'],
   usage: invoke(IPC.usage) as AideApi['usage'],

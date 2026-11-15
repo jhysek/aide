@@ -5,6 +5,7 @@ import { Bot, Eye, FileText, EyeOff, GitBranch, ImageIcon, Network, Plus, Trash2
 import { cn } from '@/lib/cn'
 import { Button, Input, Label, ProviderDot, Select } from '@/components/ui'
 import { useActiveProject, useStore } from '@/store/useStore'
+import { getDeployCommand } from '@shared/deployCommands'
 import {
   DEFAULT_SETTINGS,
   TIERS,
@@ -101,7 +102,10 @@ function SettingsBody({ project, onClose }: { project: Project; onClose: () => v
     setDraft((d) => ({ ...d, settings: { ...d.settings, [k]: v } }))
 
   const save = async () => {
-    await updateProject(draft)
+    const commands = Object.fromEntries(Object.entries(draft.settings.deployCommands ?? {}).filter(([, command]) => typeof command === 'string' && command.trim()))
+    const saved = { ...draft, settings: { ...draft.settings, deployCommands: Object.keys(commands).length ? commands : undefined } }
+    await updateProject(saved)
+    setDraft(saved)
     toast.success('Settings saved')
   }
 
@@ -294,7 +298,7 @@ function SettingsBody({ project, onClose }: { project: Project; onClose: () => v
           <div className="flex gap-2">
             <Button
               variant="secondary"
-              onClick={() => setDraft((d) => ({ ...d, settings: { ...structuredClone(DEFAULT_SETTINGS), repos: d.settings.repos, hiddenRepos: d.settings.hiddenRepos } }))}
+              onClick={() => setDraft((d) => ({ ...d, settings: { ...structuredClone(DEFAULT_SETTINGS), repos: d.settings.repos, hiddenRepos: d.settings.hiddenRepos, deployCommands: d.settings.deployCommands } }))}
             >
               Reset agents to defaults
             </Button>
@@ -313,7 +317,7 @@ function SettingsBody({ project, onClose }: { project: Project; onClose: () => v
         )}
         {tab === 'repos' && (
           <>
-            <Section title="Repositories" description="Git repos found in the project folder. Hidden repos are not shown in the Repos tab, polled, or counted in its badge.">
+            <Section title="Repositories" description="Git repos found in the project folder. Hidden repos are not shown in the Repos tab, polled, or counted in its badge. Deploy commands run in their repository's directory; clear the input to remove a command.">
               {allRepos.length === 0 ? (
                 <p className="text-[12px] text-faint">No repositories found. Use Rescan in the Repos tab.</p>
               ) : (
@@ -322,20 +326,34 @@ function SettingsBody({ project, onClose }: { project: Project; onClose: () => v
                     const hidden = hiddenSet.has(r)
                     const missing = !foundSet.has(r)
                     return (
-                      <div key={r} className="flex items-center gap-2 rounded-xl border border-line bg-white/[0.02] py-1.5 pr-2 pl-3">
-                        <span className={cn('truncate font-mono text-[12px]', hidden && 'text-muted')}>{r === '.' ? '. (project root)' : r}</span>
-                        {missing && <span className="rounded-md bg-failed/10 px-1.5 py-0.5 text-[10.5px] text-failed">not found</span>}
-                        <span className="ml-auto" />
-                        {hidden && <span className="text-[11px] text-faint">hidden</span>}
-                        {missing ? (
-                          <Button size="sm" onClick={() => void setRepoHidden(r, false)}>
-                            <Trash2 size={12} /> Remove
-                          </Button>
-                        ) : (
-                          <Button size="sm" onClick={() => void setRepoHidden(r, !hidden)}>
-                            {hidden ? <Eye size={12} /> : <EyeOff size={12} />} {hidden ? 'Show' : 'Hide'}
-                          </Button>
-                        )}
+                      <div key={r} className="rounded-xl border border-line bg-white/[0.02] p-3">
+                        <div className="flex items-center gap-2">
+                          <span className={cn('truncate font-mono text-[12px]', hidden && 'text-muted')}>{r === '.' ? '. (project root)' : r}</span>
+                          {missing && <span className="rounded-md bg-failed/10 px-1.5 py-0.5 text-[10.5px] text-failed">not found</span>}
+                          <span className="ml-auto" />
+                          {hidden && <span className="text-[11px] text-faint">hidden</span>}
+                          {missing ? (
+                            <Button size="sm" onClick={() => void setRepoHidden(r, false)}>
+                              <Trash2 size={12} /> Remove
+                            </Button>
+                          ) : (
+                            <Button size="sm" onClick={() => void setRepoHidden(r, !hidden)}>
+                              {hidden ? <Eye size={12} /> : <EyeOff size={12} />} {hidden ? 'Show' : 'Hide'}
+                            </Button>
+                          )}
+                        </div>
+                        <label className="mt-2 block text-[12px] text-muted">
+                          Deploy command
+                          <Input
+                            className="mt-1 font-mono"
+                            value={getDeployCommand(draft.settings.deployCommands, r)}
+                            onChange={(e) => {
+                              const command = e.target.value
+                              setDraft((d) => ({ ...d, settings: { ...d.settings, deployCommands: { ...d.settings.deployCommands, [r]: command } } }))
+                            }}
+                            placeholder="e.g. npm run deploy"
+                          />
+                        </label>
                       </div>
                     )
                   })}
