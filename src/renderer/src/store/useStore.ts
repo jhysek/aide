@@ -42,6 +42,7 @@ interface State {
   tasks: Record<string, Task>
   models: ModelOption[]
   selectedTaskId: string | null
+  drawerExpanded: boolean
   settingsOpen: boolean
   newTaskOpen: boolean
   paletteOpen: boolean
@@ -60,6 +61,7 @@ interface State {
   updateProject(p: Project): Promise<void>
   removeProject(id: string): Promise<void>
   selectTask(id: string | null): void
+  toggleDrawerExpanded(expanded?: boolean): void
   set(patch: Partial<State>): void
   moveTask(id: string, column: Column, orderedIds: string[]): Promise<void>
   toggleTerminal(open?: boolean): void
@@ -87,6 +89,7 @@ export const useStore = create<State>((set, get) => ({
   tasks: {},
   models: [],
   selectedTaskId: null,
+  drawerExpanded: load('drawerExpanded', false),
   settingsOpen: false,
   newTaskOpen: false,
   paletteOpen: false,
@@ -160,6 +163,12 @@ export const useStore = create<State>((set, get) => ({
 
   selectTask(id) {
     set({ selectedTaskId: id })
+  },
+
+  toggleDrawerExpanded(expanded) {
+    const next = expanded ?? !get().drawerExpanded
+    save('drawerExpanded', next)
+    set({ drawerExpanded: next })
   },
 
   set(patch) {

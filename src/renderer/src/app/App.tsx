@@ -25,6 +25,9 @@ function useShortcuts() {
       } else if (e.ctrlKey && e.key === '`') {
         e.preventDefault()
         s.toggleTerminal()
+      } else if (meta && e.shiftKey && e.key.toLowerCase() === 'e' && s.selectedTaskId) {
+        e.preventDefault()
+        s.toggleDrawerExpanded()
       } else if (meta && e.key.toLowerCase() === 'n' && s.activeProjectId) {
         e.preventDefault()
         s.set({ newTaskOpen: true })
@@ -64,7 +67,7 @@ export function App() {
       <div className="flex min-h-0 flex-1">
         <Sidebar />
         <main className="flex min-w-0 flex-1 flex-col">
-          <div className="flex min-h-0 flex-1">
+          <div className="relative flex min-h-0 flex-1">
             <div className="min-w-0 flex-1 pb-0">
               <ErrorBoundary label="Board">{ready && (project ? <Board /> : <Welcome />)}</ErrorBoundary>
             </div>

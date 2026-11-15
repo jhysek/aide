@@ -5,7 +5,9 @@ import {
   ArrowUpRight,
   ChevronDown,
   GitBranch,
+  Maximize2,
   MessageSquareReply,
+  Minimize2,
   Play,
   RotateCcw,
   Square,
@@ -25,6 +27,7 @@ const COLUMN_LABEL = { backlog: 'Backlog', in_progress: 'In Progress', review: '
 
 export function TaskDrawer() {
   const task = useStore((s) => (s.selectedTaskId ? s.tasks[s.selectedTaskId] : null))
+  const expanded = useStore((s) => s.drawerExpanded)
   return (
     <AnimatePresence>
       {task && (
@@ -34,17 +37,23 @@ export function TaskDrawer() {
           animate={{ x: 0, opacity: 1 }}
           exit={{ x: 40, opacity: 0 }}
           transition={{ type: 'spring', stiffness: 380, damping: 36 }}
-          className="glass mr-3 mb-3 flex w-[460px] shrink-0 flex-col overflow-hidden rounded-2xl bg-surface/80"
+          className={cn(
+            'glass flex flex-col overflow-hidden rounded-2xl',
+            expanded
+              ? 'absolute inset-0 z-20 mx-3 mb-3 bg-surface/95'
+              : 'mr-3 mb-3 w-[460px] shrink-0 bg-surface/80'
+          )}
         >
-          <DrawerContent task={task} />
+          <DrawerContent task={task} expanded={expanded} />
         </motion.aside>
       )}
     </AnimatePresence>
   )
 }
 
-function DrawerContent({ task }: { task: Task }) {
+function DrawerContent({ task, expanded }: { task: Task; expanded: boolean }) {
   const selectTask = useStore((s) => s.selectTask)
+  const toggleDrawerExpanded = useStore((s) => s.toggleDrawerExpanded)
   const set = useStore((s) => s.set)
   const openWorktreeTerminal = useStore((s) => s.openWorktreeTerminal)
   const project = useStore((s) => s.projects.find((p) => p.id === task.projectId))
@@ -111,171 +120,204 @@ function DrawerContent({ task }: { task: Task }) {
     <>
       {/* header */}
       <div className="border-b border-line p-4 pb-3">
-        <div className="flex items-center gap-2 text-[11px] text-muted">
-          <span className="rounded-md border border-line px-1.5 py-0.5">{COLUMN_LABEL[task.column]}</span>
-          {task.runState !== 'idle' && <RunStateBadge state={task.runState} />}
-          {task.branch && (
-            <span className="flex min-w-0 items-center gap-1 truncate font-mono text-faint">
-              <GitBranch size={11} />
-              {task.branch}
-            </span>
-          )}
-          <Button variant="ghost" size="icon" className="ml-auto" onClick={() => selectTask(null)}>
-            <X size={15} />
-          </Button>
-        </div>
-        <input
-          value={title}
-          onChange={(e) => setTitle(e.target.value)}
-          onBlur={saveText}
-          onKeyDown={(e) => e.key === 'Enter' && (e.target as HTMLInputElement).blur()}
-          className="mt-2 w-full bg-transparent text-[16px] font-semibold tracking-tight text-fg outline-none"
-        />
-        <Textarea
-          value={description}
-          onChange={(e) => setDescription(e.target.value)}
-          onBlur={saveText}
-          placeholder="Add a description…"
-          rows={Math.min(6, Math.max(2, description.split('\n').length))}
-          className="mt-1 border-transparent bg-transparent px-0 text-muted focus:border-transparent focus:bg-transparent"
-        />
-        {task.statusText && (
-          <p
-            title={task.statusText}
-            className={cn(
-              'selectable mt-1 line-clamp-3 font-mono text-[11px] leading-relaxed',
-              running ? 'text-[#b9b0ff]' : task.runState === 'failed' ? 'text-failed' : 'text-muted'
-            )}
-          >
-            {task.statusText}
-          </p>
-        )}
-
-        {!running && !done && <ConflictPanel task={task} conflicts={conflicts} />}
-
-        {/* actions */}
-        <div className="mt-3 flex flex-wrap items-center gap-1.5">
-          {!done && hasChanges && !running && (
-            <Button variant="gradient" onClick={() => set({ applyTaskId: task.id })}>
-              <ArrowUpRight size={14} /> Apply to main
-              <span className="ml-1 font-mono text-[11px] text-white/75">
-                +{summary!.insertions} −{summary!.deletions}
+        <div className={cn(expanded && 'mx-auto w-full max-w-5xl')}>
+          <div className="flex items-center gap-2 text-[11px] text-muted">
+            <span className="rounded-md border border-line px-1.5 py-0.5">{COLUMN_LABEL[task.column]}</span>
+            {task.runState !== 'idle' && <RunStateBadge state={task.runState} />}
+            {task.branch && (
+              <span className="flex min-w-0 items-center gap-1 truncate font-mono text-faint">
+                <GitBranch size={11} />
+                {task.branch}
               </span>
-            </Button>
-          )}
-          {running ? (
-            <Button variant="danger" onClick={() => void window.aide.tasks.cancel(task.id)}>
-              <Square size={12} /> Stop
-            </Button>
-          ) : !done && (
-            <div className="relative flex">
-              <Button
-                variant={hasChanges ? 'secondary' : 'primary'}
-                className="rounded-r-none"
-                onClick={() => void window.aide.tasks.start(task.id)}
-              >
-                {task.worktreePath ? <RotateCcw size={13} /> : <Play size={13} />}
-                {task.worktreePath ? 'Run again' : 'Run'}
-              </Button>
-              <Button
-                variant={hasChanges ? 'secondary' : 'primary'}
-                className="rounded-l-none border-l border-l-black/20 px-1.5"
-                onClick={() => setWorkerMenu(!workerMenu)}
-                title="Run with a specific worker"
-              >
-                <ChevronDown size={13} />
-              </Button>
-              {workerMenu && (
-                <WorkerMenu
-                  onClose={() => setWorkerMenu(false)}
-                  workers={workers}
-                  onPick={(i) => {
-                    setWorkerMenu(false)
-                    void window.aide.tasks.start(task.id, { workerIndex: i })
-                  }}
-                />
-              )}
-            </div>
-          )}
-          {!done && task.worktreePath && (
-            <Button variant="ghost" size="icon" onClick={() => openWorktreeTerminal(task)} title="Open a terminal in this task's worktree">
-              <TerminalSquare size={14} />
-            </Button>
-          )}
-          <div className="ml-auto flex gap-1">
-            {!done && task.worktreePath && !running && (
-              <Button
-                variant="ghost"
-                size="icon"
-                title="Discard worktree and changes"
-                onClick={async () => {
-                  if (!confirm('Discard this task’s worktree and all its changes?')) return
-                  await window.aide.tasks.discard(task.id)
-                  toast('Changes discarded')
-                }}
-              >
-                <RotateCcw size={14} className="text-failed/80" />
-              </Button>
             )}
             <Button
               variant="ghost"
               size="icon"
-              title="Delete task"
-              onClick={async () => {
-                if (!confirm('Delete this task? Its worktree and branch are removed too.')) return
-                await window.aide.tasks.remove(task.id)
-              }}
+              className="ml-auto"
+              title={expanded ? 'Collapse to sidebar (⌘⇧E)' : 'Expand (⌘⇧E)'}
+              onClick={() => toggleDrawerExpanded()}
             >
-              <Trash2 size={14} />
+              {expanded ? <Minimize2 size={15} /> : <Maximize2 size={15} />}
             </Button>
+            <Button variant="ghost" size="icon" onClick={() => selectTask(null)} title="Close task details">
+              <X size={15} />
+            </Button>
+          </div>
+          <input
+            value={title}
+            onChange={(e) => setTitle(e.target.value)}
+            onBlur={saveText}
+            onKeyDown={(e) => e.key === 'Enter' && (e.target as HTMLInputElement).blur()}
+            className={cn('mt-2 w-full bg-transparent font-semibold tracking-tight text-fg outline-none', expanded ? 'text-[20px]' : 'text-[16px]')}
+          />
+          <Textarea
+            value={description}
+            onChange={(e) => setDescription(e.target.value)}
+            onBlur={saveText}
+            placeholder="Add a description…"
+            rows={Math.min(expanded ? 12 : 6, Math.max(2, description.split('\n').length))}
+            className="mt-1 border-transparent bg-transparent px-0 text-muted focus:border-transparent focus:bg-transparent"
+          />
+          {task.statusText && (
+            <p
+              title={task.statusText}
+              className={cn(
+                'selectable mt-1 font-mono text-[11px] leading-relaxed',
+                expanded ? 'max-h-32 overflow-y-auto' : 'line-clamp-3',
+                running ? 'text-[#b9b0ff]' : task.runState === 'failed' ? 'text-failed' : 'text-muted'
+              )}
+            >
+              {task.statusText}
+            </p>
+          )}
+
+          {!running && !done && <ConflictPanel task={task} conflicts={conflicts} />}
+
+          {/* actions */}
+          <div className="mt-3 flex flex-wrap items-center gap-1.5">
+            {!done && hasChanges && !running && (
+              <Button variant="gradient" onClick={() => set({ applyTaskId: task.id })}>
+                <ArrowUpRight size={14} /> Apply to main
+                <span className="ml-1 font-mono text-[11px] text-white/75">
+                  +{summary!.insertions} −{summary!.deletions}
+                </span>
+              </Button>
+            )}
+            {running ? (
+              <Button variant="danger" onClick={() => void window.aide.tasks.cancel(task.id)}>
+                <Square size={12} /> Stop
+              </Button>
+            ) : !done && (
+              <div className="relative flex">
+                <Button
+                  variant={hasChanges ? 'secondary' : 'primary'}
+                  className="rounded-r-none"
+                  onClick={() => void window.aide.tasks.start(task.id)}
+                >
+                  {task.worktreePath ? <RotateCcw size={13} /> : <Play size={13} />}
+                  {task.worktreePath ? 'Run again' : 'Run'}
+                </Button>
+                <Button
+                  variant={hasChanges ? 'secondary' : 'primary'}
+                  className="rounded-l-none border-l border-l-black/20 px-1.5"
+                  onClick={() => setWorkerMenu(!workerMenu)}
+                  title="Run with a specific worker"
+                >
+                  <ChevronDown size={13} />
+                </Button>
+                {workerMenu && (
+                  <WorkerMenu
+                    onClose={() => setWorkerMenu(false)}
+                    workers={workers}
+                    onPick={(i) => {
+                      setWorkerMenu(false)
+                      void window.aide.tasks.start(task.id, { workerIndex: i })
+                    }}
+                  />
+                )}
+              </div>
+            )}
+            {!done && task.worktreePath && (
+              <Button variant="ghost" size="icon" onClick={() => openWorktreeTerminal(task)} title="Open a terminal in this task's worktree">
+                <TerminalSquare size={14} />
+              </Button>
+            )}
+            <div className="ml-auto flex gap-1">
+              {!done && task.worktreePath && !running && (
+                <Button
+                  variant="ghost"
+                  size="icon"
+                  title="Discard worktree and changes"
+                  onClick={async () => {
+                    if (!confirm('Discard this task’s worktree and all its changes?')) return
+                    await window.aide.tasks.discard(task.id)
+                    toast('Changes discarded')
+                  }}
+                >
+                  <RotateCcw size={14} className="text-failed/80" />
+                </Button>
+              )}
+              <Button
+                variant="ghost"
+                size="icon"
+                title="Delete task"
+                onClick={async () => {
+                  if (!confirm('Delete this task? Its worktree and branch are removed too.')) return
+                  await window.aide.tasks.remove(task.id)
+                }}
+              >
+                <Trash2 size={14} />
+              </Button>
+            </div>
+          </div>
+
+          {!running && (task.column !== 'backlog' || !!task.worktreePath || !!task.appliedCommit) && (
+            <div className="mt-3 flex gap-1.5">
+              <Textarea
+                value={feedback}
+                onChange={(e) => setFeedback(e.target.value)}
+                rows={1}
+                placeholder={
+                  task.column === 'done'
+                    ? 'Something wrong? Tell the agent what to fix…'
+                    : 'Tell the agent what to change…'
+                }
+                className="min-h-8 py-1.5"
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) sendFeedback()
+                }}
+              />
+              <Button disabled={!feedback.trim()} onClick={sendFeedback} title="Send to the agent (⌘↵)">
+                <MessageSquareReply size={14} />
+              </Button>
+            </div>
+          )}
+        </div>
+      </div>
+
+      {expanded ? (
+        <div className="flex min-h-0 flex-1">
+          <div className="flex min-h-0 w-[42%] min-w-0 flex-col border-r border-line">
+            <div className="px-4 pt-3 pb-2 text-[12px] font-medium text-muted">Activity</div>
+            <div className="min-h-0 flex-1">
+              <Timeline taskId={task.id} />
+            </div>
+          </div>
+          <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+            <div className="px-4 pt-3 pb-2 text-[12px] font-medium text-muted">
+              Changes
+              {summary?.hasChanges && <span className="ml-1.5 font-mono text-[10px] text-muted">{summary.files.length}</span>}
+            </div>
+            <div className="min-h-0 flex-1">
+              <DiffView task={task} />
+            </div>
           </div>
         </div>
-
-        {!running && (task.column !== 'backlog' || !!task.worktreePath || !!task.appliedCommit) && (
-          <div className="mt-3 flex gap-1.5">
-            <Textarea
-              value={feedback}
-              onChange={(e) => setFeedback(e.target.value)}
-              rows={1}
-              placeholder={
-                task.column === 'done'
-                  ? 'Something wrong? Tell the agent what to fix…'
-                  : 'Tell the agent what to change…'
-              }
-              className="min-h-8 py-1.5"
-              onKeyDown={(e) => {
-                if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) sendFeedback()
-              }}
-            />
-            <Button disabled={!feedback.trim()} onClick={sendFeedback} title="Send to the agent (⌘↵)">
-              <MessageSquareReply size={14} />
-            </Button>
+      ) : (
+        <>
+          <div className="flex gap-1 px-4 pt-3 pb-2">
+            {(['activity', 'changes'] as const).map((t) => (
+              <button
+                key={t}
+                onClick={() => setTab(t)}
+                className={cn(
+                  'relative rounded-md px-2.5 py-1 text-[12px] font-medium capitalize transition-colors',
+                  tab === t ? 'text-fg' : 'text-muted hover:text-fg'
+                )}
+              >
+                {tab === t && <motion.span layoutId="drawer-tab" className="absolute inset-0 rounded-md bg-white/[0.07]" />}
+                <span className="relative">
+                  {t}
+                  {t === 'changes' && summary?.hasChanges && (
+                    <span className="ml-1.5 font-mono text-[10px] text-muted">{summary.files.length}</span>
+                  )}
+                </span>
+              </button>
+            ))}
           </div>
-        )}
-      </div>
-
-      {/* tabs */}
-      <div className="flex gap-1 px-4 pt-3 pb-2">
-        {(['activity', 'changes'] as const).map((t) => (
-          <button
-            key={t}
-            onClick={() => setTab(t)}
-            className={cn(
-              'relative rounded-md px-2.5 py-1 text-[12px] font-medium capitalize transition-colors',
-              tab === t ? 'text-fg' : 'text-muted hover:text-fg'
-            )}
-          >
-            {tab === t && <motion.span layoutId="drawer-tab" className="absolute inset-0 rounded-md bg-white/[0.07]" />}
-            <span className="relative">
-              {t}
-              {t === 'changes' && summary?.hasChanges && (
-                <span className="ml-1.5 font-mono text-[10px] text-muted">{summary.files.length}</span>
-              )}
-            </span>
-          </button>
-        ))}
-      </div>
-      <div className="min-h-0 flex-1">{tab === 'activity' ? <Timeline taskId={task.id} /> : <DiffView task={task} />}</div>
+          <div className="min-h-0 flex-1">{tab === 'activity' ? <Timeline taskId={task.id} /> : <DiffView task={task} />}</div>
+        </>
+      )}
     </>
   )
 }
