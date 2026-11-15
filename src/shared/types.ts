@@ -147,6 +147,11 @@ export type ApplyResult =
   | { ok: false; reason: 'conflict'; files: string[] }
   | { ok: false; reason: 'error'; message: string }
 
+export type CopyResult =
+  | { ok: true; conflicts: string[]; warning?: string }
+  | { ok: false; reason: 'dirty'; files: string[] }
+  | { ok: false; reason: 'error'; message: string }
+
 export interface UsageWindow {
   usedPercent: number
   /** epoch ms */

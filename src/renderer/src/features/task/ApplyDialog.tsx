@@ -1,8 +1,9 @@
 import { useEffect, useState } from 'react'
 import { toast } from 'sonner'
-import { AlertTriangle, ArrowUpRight, Bot, FileDiff, Loader2, TerminalSquare } from 'lucide-react'
+import { AlertTriangle, ArrowUpRight, Bot, ClipboardCopy, FileDiff, Loader2, TerminalSquare } from 'lucide-react'
 import { Button, Dialog } from '@/components/ui'
 import { useStore } from '@/store/useStore'
+import { useConflictActions } from './ConflictPanel'
 import type { ApplyResult, DiffSummary } from '@shared/types'
 
 export function ApplyDialog() {
@@ -10,20 +11,35 @@ export function ApplyDialog() {
   const task = useStore((s) => (s.applyTaskId ? s.tasks[s.applyTaskId] : null))
   const project = useStore((s) => s.projects.find((p) => p.id === task?.projectId))
   const set = useStore((s) => s.set)
-  const selectTask = useStore((s) => s.selectTask)
-  const openWorktreeTerminal = useStore((s) => s.openWorktreeTerminal)
 
   const [summary, setSummary] = useState<DiffSummary | null>(null)
   const [busy, setBusy] = useState(false)
   const [result, setResult] = useState<ApplyResult | null>(null)
+  const [existing, setExisting] = useState<string[]>([])
+  const [inWorktree, setInWorktree] = useState(false)
 
   useEffect(() => {
     setSummary(null)
     setResult(null)
-    if (taskId) window.aide.tasks.diffSummary(taskId).then(setSummary, () => setSummary(null))
+    setExisting([])
+    setInWorktree(false)
+    if (!taskId) return
+    window.aide.tasks.diffSummary(taskId).then(setSummary, () => setSummary(null))
+    window.aide.tasks.conflicts(taskId).then(
+      (c) => {
+        setInWorktree(c.inWorktree.length > 0)
+        setExisting(c.inWorktree.length ? c.inWorktree : c.withMain)
+      },
+      () => {}
+    )
   }, [taskId])
 
   const close = () => set({ applyTaskId: null })
+  const { busy: cBusy, resolveWithAi, resolveInTerminal, copyToMain } = useConflictActions(task, close)
+  const conflictFiles = result && !result.ok && result.reason === 'conflict' ? result.files : existing
+  const hasConflict = conflictFiles.length > 0
+  // The prediction ignores uncommitted worktree changes, so applying may still work.
+  const predictedOnly = !inWorktree && !(result && !result.ok && result.reason === 'conflict')
 
   const apply = async (stash = false) => {
     if (!taskId || !task) return
@@ -69,15 +85,29 @@ export function ApplyDialog() {
             </ul>
           </div>
 
-          {result && !result.ok && (
+          {hasConflict && !(result && !result.ok && result.reason === 'dirty') && (
+            <div className="mt-3 rounded-xl border border-waiting/30 bg-waiting/[0.07] p-3 text-[12px]">
+              <div className="flex items-center gap-2 font-medium text-waiting">
+                <AlertTriangle size={14} />
+                Conflicts with the main branch
+              </div>
+              <ul className="mt-2 max-h-28 overflow-y-auto font-mono text-[11px] text-muted">
+                {conflictFiles.map((f) => (
+                  <li key={f}>{f}</li>
+                ))}
+              </ul>
+              <p className="mt-2 text-muted">Main is left untouched until you pick an option below.</p>
+            </div>
+          )}
+
+          {result && !result.ok && !(result.reason === 'conflict') && (
             <div className="mt-3 rounded-xl border border-waiting/30 bg-waiting/[0.07] p-3 text-[12px]">
               <div className="flex items-center gap-2 font-medium text-waiting">
                 <AlertTriangle size={14} />
                 {result.reason === 'dirty' && 'Main checkout has uncommitted changes'}
-                {result.reason === 'conflict' && 'Conflicts with the main branch'}
                 {result.reason === 'error' && 'Could not apply'}
               </div>
-              {(result.reason === 'dirty' || result.reason === 'conflict') && (
+              {result.reason === 'dirty' && (
                 <ul className="mt-2 max-h-28 overflow-y-auto font-mono text-[11px] text-muted">
                   {result.files.map((f) => (
                     <li key={f}>{f}</li>
@@ -85,9 +115,6 @@ export function ApplyDialog() {
                 </ul>
               )}
               {result.reason === 'error' && <p className="selectable mt-1.5 font-mono text-[11px] whitespace-pre-wrap text-muted">{result.message}</p>}
-              {result.reason === 'conflict' && (
-                <p className="mt-2 text-muted">Main was left untouched. Resolve the conflicts in the task's worktree, then apply again.</p>
-              )}
             </div>
           )}
 
@@ -98,31 +125,24 @@ export function ApplyDialog() {
                 <Button variant="gradient" disabled={busy} onClick={() => void apply(true)}>
                   {busy ? <Loader2 size={14} className="animate-spin" /> : <ArrowUpRight size={14} />} Stash my changes & apply
                 </Button>
-              ) : result && !result.ok && result.reason === 'conflict' ? (
+              ) : hasConflict ? (
                 <>
-                  <Button
-                    variant="secondary"
-                    onClick={async () => {
-                      if (!task) return
-                      await window.aide.tasks.resolveConflicts(task.id, 'manual')
-                      openWorktreeTerminal(task)
-                      selectTask(task.id)
-                      close()
-                    }}
-                  >
+                  {!inWorktree && (
+                    <Button variant="secondary" disabled={!!cBusy} onClick={() => void copyToMain()}>
+                      {cBusy === 'copy' ? <Loader2 size={14} className="animate-spin" /> : <ClipboardCopy size={14} />} Copy to main (uncommitted)
+                    </Button>
+                  )}
+                  <Button variant="secondary" disabled={!!cBusy} onClick={() => void resolveInTerminal()}>
                     <TerminalSquare size={14} /> Resolve in terminal
                   </Button>
-                  <Button
-                    variant="gradient"
-                    onClick={async () => {
-                      if (!task) return
-                      await window.aide.tasks.resolveConflicts(task.id, 'agent')
-                      toast('Worker is resolving conflicts', { description: task.title })
-                      close()
-                    }}
-                  >
-                    <Bot size={14} /> Let the worker resolve
+                  <Button variant={predictedOnly ? 'secondary' : 'gradient'} disabled={!!cBusy} onClick={() => void resolveWithAi()}>
+                    <Bot size={14} /> {inWorktree ? 'Let AI finish' : 'Resolve with AI'}
                   </Button>
+                  {predictedOnly && (
+                    <Button variant="gradient" disabled={busy || !!cBusy} onClick={() => void apply(false)}>
+                      {busy ? <Loader2 size={14} className="animate-spin" /> : <ArrowUpRight size={14} />} Apply anyway
+                    </Button>
+                  )}
                 </>
               ) : (
                 <Button variant="gradient" disabled={busy} onClick={() => void apply(false)} className="h-9 px-4">

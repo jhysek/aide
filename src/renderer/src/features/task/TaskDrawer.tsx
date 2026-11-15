@@ -19,6 +19,7 @@ import { useStore } from '@/store/useStore'
 import type { DiffSummary, Task } from '@shared/types'
 import { Timeline } from './Timeline'
 import { DiffView } from './DiffView'
+import { ConflictPanel } from './ConflictPanel'
 
 const COLUMN_LABEL = { backlog: 'Backlog', in_progress: 'In Progress', review: 'Review', done: 'Done' } as const
 
@@ -49,6 +50,7 @@ function DrawerContent({ task }: { task: Task }) {
   const project = useStore((s) => s.projects.find((p) => p.id === task.projectId))
   const [tab, setTab] = useState<'activity' | 'changes'>('activity')
   const [summary, setSummary] = useState<DiffSummary | null>(null)
+  const [conflicts, setConflicts] = useState({ withMain: [] as string[], inWorktree: [] as string[] })
   const [feedback, setFeedback] = useState('')
   const [title, setTitle] = useState(task.title)
   const [description, setDescription] = useState(task.description)
@@ -82,6 +84,19 @@ function DrawerContent({ task }: { task: Task }) {
     if (!task.worktreePath) return setSummary(null)
     window.aide.tasks.diffSummary(task.id).then(setSummary, () => setSummary(null))
   }, [task.id, task.worktreePath, task.runState, task.column])
+
+  useEffect(() => {
+    const empty = { withMain: [], inWorktree: [] }
+    if (!task.worktreePath || running || done) return setConflicts(empty)
+    let live = true
+    window.aide.tasks.conflicts(task.id).then(
+      (c) => live && setConflicts(c),
+      () => live && setConflicts(empty)
+    )
+    return () => {
+      live = false
+    }
+  }, [task.id, task.worktreePath, task.runState, task.column, task.statusText, running, done])
 
   const saveText = () => {
     if (title.trim() && (title !== task.title || description !== task.description)) {
@@ -135,6 +150,8 @@ function DrawerContent({ task }: { task: Task }) {
             {task.statusText}
           </p>
         )}
+
+        {!running && !done && <ConflictPanel task={task} conflicts={conflicts} />}
 
         {/* actions */}
         <div className="mt-3 flex flex-wrap items-center gap-1.5">

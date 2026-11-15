@@ -5,6 +5,8 @@ import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import {
   applyToMain,
+  checkConflicts,
+  copyToMain,
   commitAll,
   createWorktree,
   diffSummary,
@@ -92,6 +94,103 @@ describe('worktrees', () => {
     const res2 = await apply(wt)
     expect(res2.ok).toBe(true)
     expect(readFileSync(join(repo, 'a.txt'), 'utf8')).toBe('one\nMAIN and TASK\nthree\n')
+  })
+
+  const conflictSetup = async () => {
+    const wt = await createWorktree(repo, 'task1', 'Edit a')
+    writeFileSync(join(wt.path, 'a.txt'), 'one\nTASK\nthree\n')
+    await commitAll(wt.path, 'task edit')
+    writeFileSync(join(repo, 'a.txt'), 'one\nMAIN\nthree\n')
+    sh(repo, 'commit', '-qam', 'main edit')
+    return wt
+  }
+  const copy = (wt: { path: string; branch: string }, stash = false) =>
+    copyToMain({ repo, worktree: wt.path, branch: wt.branch, title: 'Edit a', stash })
+  const commitCount = () => sh(repo, 'rev-list', '--count', 'HEAD')
+
+  it('checkConflicts detects conflicts without touching main', async () => {
+    const wt = await conflictSetup()
+    expect(await checkConflicts(repo, wt.path, wt.branch)).toEqual({ withMain: ['a.txt'], inWorktree: [] })
+    expect(sh(repo, 'status', '--porcelain')).toBe('')
+
+    const clean = await createWorktree(repo, 'task2', 'Add b')
+    writeFileSync(join(clean.path, 'b.txt'), 'b\n')
+    await commitAll(clean.path, 'add b')
+    expect(await checkConflicts(repo, clean.path, clean.branch)).toEqual({ withMain: [], inWorktree: [] })
+  })
+
+  it('reports unresolved worktree merges and refuses to apply them', async () => {
+    const wt = await conflictSetup()
+    await mergeMainIntoWorktree(repo, wt.path)
+    expect((await checkConflicts(repo, wt.path, wt.branch)).inWorktree).toEqual(['a.txt'])
+    const before = sh(wt.path, 'rev-parse', 'HEAD')
+    expect(await apply(wt)).toEqual({ ok: false, reason: 'conflict', files: ['a.txt'] })
+    expect(sh(wt.path, 'rev-parse', 'HEAD')).toBe(before)
+    const res = await copy(wt)
+    expect(res.ok).toBe(false)
+  })
+
+  it('mergeMainIntoWorktree does not commit an unfinished merge', async () => {
+    const wt = await conflictSetup()
+    await mergeMainIntoWorktree(repo, wt.path)
+    const head = sh(wt.path, 'rev-parse', 'HEAD')
+    expect(await mergeMainIntoWorktree(repo, wt.path)).toEqual(['a.txt'])
+    expect(sh(wt.path, 'rev-parse', 'HEAD')).toBe(head)
+  })
+
+  it('checkConflicts reports nothing once the merge is resolved but uncommitted', async () => {
+    const wt = await conflictSetup()
+    await mergeMainIntoWorktree(repo, wt.path)
+    writeFileSync(join(wt.path, 'a.txt'), 'one\nBOTH\nthree\n')
+    sh(wt.path, 'add', 'a.txt')
+    expect(await checkConflicts(repo, wt.path, wt.branch)).toEqual({ withMain: [], inWorktree: [] })
+    expect((await apply(wt)).ok).toBe(true)
+  })
+
+  it('diffSummary does not mark unfinished merge conflicts as resolved', async () => {
+    const wt = await conflictSetup()
+    await mergeMainIntoWorktree(repo, wt.path)
+    await diffSummary(repo, wt.path)
+    expect((await checkConflicts(repo, wt.path, wt.branch)).inWorktree).toEqual(['a.txt'])
+    expect(await apply(wt)).toEqual({ ok: false, reason: 'conflict', files: ['a.txt'] })
+  })
+
+  it('refuses to apply or copy files with leftover conflict markers even when staged', async () => {
+    const wt = await conflictSetup()
+    await mergeMainIntoWorktree(repo, wt.path)
+    sh(wt.path, 'add', 'a.txt')
+    const count = commitCount()
+    expect(await apply(wt)).toEqual({ ok: false, reason: 'conflict', files: ['a.txt'] })
+    expect((await copy(wt)).ok).toBe(false)
+    expect(commitCount()).toBe(count)
+  })
+
+  it('copyToMain leaves conflict markers uncommitted in main', async () => {
+    const wt = await conflictSetup()
+    const count = commitCount()
+    expect(await copy(wt)).toEqual({ ok: true, conflicts: ['a.txt'], warning: undefined })
+    expect(readFileSync(join(repo, 'a.txt'), 'utf8')).toContain('<<<<<<<')
+    expect(commitCount()).toBe(count)
+    expect(existsSync(join(repo, '.git', 'MERGE_HEAD'))).toBe(false)
+  })
+
+  it('copyToMain stages clean changes without committing', async () => {
+    const wt = await createWorktree(repo, 'task2', 'Add b')
+    writeFileSync(join(wt.path, 'b.txt'), 'b\n')
+    const count = commitCount()
+    const res = await copy(wt)
+    expect(res).toMatchObject({ ok: true, conflicts: [] })
+    expect(sh(repo, 'diff', '--cached', '--name-only')).toBe('b.txt')
+    expect(commitCount()).toBe(count)
+  })
+
+  it('copyToMain refuses a dirty main checkout unless stashing', async () => {
+    const wt = await createWorktree(repo, 'task2', 'Add b')
+    writeFileSync(join(wt.path, 'b.txt'), 'b\n')
+    writeFileSync(join(repo, 'local.txt'), 'mine\n')
+    expect(await copy(wt)).toEqual({ ok: false, reason: 'dirty', files: ['local.txt'] })
+    expect(await copy(wt, true)).toMatchObject({ ok: true, conflicts: [] })
+    expect(readFileSync(join(repo, 'local.txt'), 'utf8')).toBe('mine\n')
   })
 
   it('explains missing git or commits', async () => {

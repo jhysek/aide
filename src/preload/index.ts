@@ -36,6 +36,8 @@ const api: AideApi = {
     diffSummary: invoke(IPC.tasksDiffSummary) as AideApi['tasks']['diffSummary'],
     diff: invoke(IPC.tasksDiff) as AideApi['tasks']['diff'],
     apply: invoke(IPC.tasksApply) as AideApi['tasks']['apply'],
+    conflicts: invoke(IPC.tasksConflicts) as AideApi['tasks']['conflicts'],
+    copyToMain: invoke(IPC.tasksCopyToMain) as AideApi['tasks']['copyToMain'],
     resolveConflicts: invoke(IPC.tasksResolveConflicts) as AideApi['tasks']['resolveConflicts'],
     discard: invoke(IPC.tasksDiscard) as AideApi['tasks']['discard'],
     runs: invoke(IPC.tasksRuns) as AideApi['tasks']['runs'],

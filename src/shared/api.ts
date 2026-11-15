@@ -1,5 +1,6 @@
 import type {
   ApplyResult,
+  CopyResult,
   Column,
   ModelOption,
   DiffSummary,
@@ -41,6 +42,8 @@ export interface AideApi {
     diffSummary(id: string): Promise<DiffSummary>
     diff(id: string): Promise<string>
     apply(id: string, opts?: { stash?: boolean }): Promise<ApplyResult>
+    conflicts(id: string): Promise<{ withMain: string[]; inWorktree: string[] }>
+    copyToMain(id: string, opts?: { stash?: boolean }): Promise<CopyResult>
     /** Merges main into the worktree; 'agent' lets the last worker resolve conflicts. */
     resolveConflicts(id: string, mode: 'agent' | 'manual'): Promise<{ conflicts: string[] }>
     discard(id: string): Promise<void>
@@ -84,6 +87,8 @@ export const IPC = {
   tasksDiffSummary: 'tasks:diffSummary',
   tasksDiff: 'tasks:diff',
   tasksApply: 'tasks:apply',
+  tasksConflicts: 'tasks:conflicts',
+  tasksCopyToMain: 'tasks:copyToMain',
   tasksResolveConflicts: 'tasks:resolveConflicts',
   tasksDiscard: 'tasks:discard',
   tasksRuns: 'tasks:runs',

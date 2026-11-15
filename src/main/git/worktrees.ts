@@ -1,8 +1,8 @@
 import { execFile } from 'node:child_process'
-import { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs'
+import { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
-import type { ApplyResult, DiffSummary } from '@shared/types'
+import type { ApplyResult, CopyResult, DiffSummary } from '@shared/types'
 
 const exec = promisify(execFile)
 
@@ -99,13 +99,23 @@ async function mergeBase(worktree: string, mainBranch: string): Promise<string> 
   return (await git(worktree, ['merge-base', 'HEAD', mainBranch])).trim()
 }
 
+/**
+ * Stages everything for diffing, unless a merge is unfinished: `add -A` would mark conflicted
+ * files as resolved with their markers still inside. Returns the args to diff against the base.
+ */
+async function stageForDiff(worktree: string): Promise<string[]> {
+  if ((await unmergedFiles(worktree)).length) return []
+  await git(worktree, ['add', '-A'])
+  return ['--cached']
+}
+
 export async function diffSummary(repo: string, worktree: string): Promise<DiffSummary> {
   const empty: DiffSummary = { files: [], insertions: 0, deletions: 0, hasChanges: false }
   if (!existsSync(worktree)) return empty
-  await git(worktree, ['add', '-A'])
+  const staged = await stageForDiff(worktree)
   const base = await mergeBase(worktree, await currentBranch(repo))
   // --cached against the base covers both committed and pending changes.
-  const out = await git(worktree, ['diff', '--cached', '--numstat', base])
+  const out = await git(worktree, ['diff', ...staged, '--numstat', base])
   const files = out
     .split('\n')
     .filter(Boolean)
@@ -123,9 +133,9 @@ export async function diffSummary(repo: string, worktree: string): Promise<DiffS
 
 export async function fullDiff(repo: string, worktree: string): Promise<string> {
   if (!existsSync(worktree)) return ''
-  await git(worktree, ['add', '-A'])
+  const staged = await stageForDiff(worktree)
   const base = await mergeBase(worktree, await currentBranch(repo))
-  return git(worktree, ['diff', '--cached', base])
+  return git(worktree, ['diff', ...staged, base])
 }
 
 /** Uncommitted changes in the main checkout, ignoring aide's own folder. */
@@ -136,6 +146,108 @@ async function dirtyFiles(repo: string): Promise<string[]> {
     .filter(Boolean)
     .map((l) => l.slice(3))
     .filter((f) => !f.startsWith('.aide/'))
+}
+
+async function unmergedFiles(cwd: string): Promise<string[]> {
+  return (await git(cwd, ['diff', '--name-only', '--diff-filter=U']).catch(() => '')).split('\n').filter(Boolean)
+}
+
+/** Changed files in the worktree (vs. main's merge base) that still contain conflict markers. */
+async function filesWithMarkers(repo: string, worktree: string): Promise<string[]> {
+  const base = await mergeBase(worktree, await currentBranch(repo))
+  const changed = (await git(worktree, ['diff', '--name-only', base])).split('\n')
+  const untracked = (await git(worktree, ['ls-files', '-o', '--exclude-standard'])).split('\n')
+  const found: string[] = []
+  for (const f of new Set([...changed, ...untracked])) {
+    if (!f) continue
+    const path = join(worktree, f)
+    try {
+      if (!existsSync(path) || statSync(path).size > 2_000_000) continue
+      const text = readFileSync(path, 'utf8')
+      if (/^<<<<<<< /m.test(text) && /^>>>>>>> /m.test(text)) found.push(f)
+    } catch {
+      // unreadable or a directory: ignore
+    }
+  }
+  return found
+}
+
+/**
+ * Reports conflicts without touching the main checkout or the worktree.
+ * `withMain` is computed from the committed branch only (merge-tree), so uncommitted
+ * worktree changes are not considered.
+ */
+export async function checkConflicts(
+  repo: string,
+  worktree: string,
+  branch: string
+): Promise<{ withMain: string[]; inWorktree: string[] }> {
+  const result = { withMain: [] as string[], inWorktree: [] as string[] }
+  if (!worktree || !existsSync(worktree)) return result
+  result.inWorktree = await unmergedFiles(worktree)
+  // Merge of main is in progress and fully resolved (just needs committing): nothing left to predict.
+  if (!result.inWorktree.length) {
+    const gitDir = (await git(worktree, ['rev-parse', '--absolute-git-dir']).catch(() => '')).trim()
+    if (gitDir && existsSync(join(gitDir, 'MERGE_HEAD'))) return result
+  }
+  try {
+    const main = await currentBranch(repo)
+    await git(repo, ['merge-tree', '--write-tree', '--name-only', '--no-messages', main, branch])
+  } catch (e) {
+    if (!(e instanceof GitError)) return result
+    const text = `${e.stderr} ${e.message}`
+    if (/unknown option|usage:/i.test(text) || !e.stdout.trim()) return result
+    result.withMain = e.stdout.split('\n').slice(1).map((l) => l.trim()).filter(Boolean)
+  }
+  return result
+}
+
+/** Squash-merges the task branch into the main checkout and leaves it uncommitted. */
+export async function copyToMain(opts: {
+  repo: string
+  worktree: string
+  branch: string
+  title: string
+  stash: boolean
+}): Promise<CopyResult> {
+  const { repo, worktree, branch, title } = opts
+  try {
+    if ((await unmergedFiles(worktree)).length) {
+      return { ok: false, reason: 'error', message: 'Finish resolving the merge in the task worktree first.' }
+    }
+    const marked = await filesWithMarkers(repo, worktree)
+    if (marked.length) {
+      return { ok: false, reason: 'error', message: `Conflict markers remain in: ${marked.join(', ')}. Resolve them in the task worktree first.` }
+    }
+    await commitAll(worktree, `aide: ${title}`)
+    const dirty = await dirtyFiles(repo)
+    let stashed = false
+    if (dirty.length) {
+      if (!opts.stash) return { ok: false, reason: 'dirty', files: dirty }
+      await git(repo, ['stash', 'push', '-u', '-m', `aide: before copying ${branch}`])
+      stashed = true
+    }
+    let conflicts: string[] = []
+    try {
+      await git(repo, ['merge', '--squash', branch])
+    } catch (e: any) {
+      conflicts = await unmergedFiles(repo)
+      if (!conflicts.length) {
+        await git(repo, ['reset', '--merge']).catch(() => {})
+        if (stashed) await git(repo, ['stash', 'pop']).catch(() => {})
+        return { ok: false, reason: 'error', message: e.message ?? String(e) }
+      }
+    }
+    let warning: string | undefined
+    if (stashed) {
+      await git(repo, ['stash', 'pop']).catch(() => {
+        warning = 'Could not restore your stashed changes. They are still in the stash; run `git stash pop` manually.'
+      })
+    }
+    return { ok: true, conflicts, warning }
+  } catch (e: any) {
+    return { ok: false, reason: 'error', message: e.message ?? String(e) }
+  }
 }
 
 /**
@@ -153,6 +265,10 @@ export async function applyToMain(opts: {
 }): Promise<ApplyResult> {
   const { repo, worktree, branch, title, taskId, strategy } = opts
   try {
+    const unresolved = await unmergedFiles(worktree)
+    if (unresolved.length) return { ok: false, reason: 'conflict', files: unresolved }
+    const marked = await filesWithMarkers(repo, worktree)
+    if (marked.length) return { ok: false, reason: 'conflict', files: marked }
     await commitAll(worktree, `aide: ${title}`)
     const dirty = await dirtyFiles(repo)
     let stashed = false
@@ -200,6 +316,9 @@ export async function applyToMain(opts: {
  * so a worker (or the user) can resolve them there.
  */
 export async function mergeMainIntoWorktree(repo: string, worktree: string): Promise<string[]> {
+  // An unfinished merge must not be committed (git add -A would stage the markers as resolved).
+  const unresolved = await unmergedFiles(worktree)
+  if (unresolved.length) return unresolved
   await commitAll(worktree, 'aide: work in progress')
   const main = await currentBranch(repo)
   try {

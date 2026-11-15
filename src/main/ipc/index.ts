@@ -9,7 +9,7 @@ import { getSubscriptionUsage } from '../usage'
 import { listModels } from '../agents/registry'
 import { loadProjectContext } from '../orchestration/context'
 import { cancelTask, isRunning, startTask } from '../orchestration/pipeline'
-import { applyToMain, diffSummary, fullDiff, git, mergeMainIntoWorktree, removeWorktree } from '../git/worktrees'
+import { applyToMain, checkConflicts, copyToMain, diffSummary, fullDiff, git, mergeMainIntoWorktree, removeWorktree } from '../git/worktrees'
 import { ensureTerminal, killTerminal, resizeTerminal, writeTerminal } from '../terminal/ptyManager'
 
 export function registerIpc(): void {
@@ -145,6 +145,41 @@ export function registerIpc(): void {
     return result
   })
 
+  handle(IPC.tasksConflicts, async (id: string) => {
+    const empty = { withMain: [] as string[], inWorktree: [] as string[] }
+    try {
+      const task = repo.getTask(id)
+      if (!task.worktreePath || !task.branch) return empty
+      return await checkConflicts(repo.getProject(task.projectId).path, task.worktreePath, task.branch)
+    } catch {
+      return empty
+    }
+  })
+
+  handle(IPC.tasksCopyToMain, async (id: string, opts?: { stash?: boolean }) => {
+    if (isRunning(id)) return { ok: false, reason: 'error', message: 'Agents are still working on this task. Stop them first.' }
+    const task = repo.getTask(id)
+    const project = repo.getProject(task.projectId)
+    if (!task.worktreePath || !task.branch) return { ok: false, reason: 'error', message: 'This task has no worktree.' }
+    const result = await copyToMain({
+      repo: project.path,
+      worktree: task.worktreePath,
+      branch: task.branch,
+      title: task.title,
+      stash: !!opts?.stash
+    })
+    if (result.ok) {
+      const n = result.conflicts.length
+      repo.updateTask(id, {
+        runState: 'waiting',
+        statusText: n
+          ? `Copied to main checkout (uncommitted) with ${n} conflict(s) — resolve and commit in your main repo`
+          : 'Copied to main checkout (uncommitted) — review and commit in your main repo'
+      })
+    }
+    return result
+  })
+
   handle(IPC.tasksResolveConflicts, async (id: string, mode: 'agent' | 'manual') => {
     if (mode === 'agent') {
       startTask(id, { resolveConflicts: true })
@@ -156,7 +191,7 @@ export function registerIpc(): void {
     repo.updateTask(id, {
       runState: 'waiting',
       statusText: conflicts.length
-        ? `Resolve ${conflicts.length} conflict(s) in the worktree terminal, then Apply again`
+        ? `Resolve ${conflicts.length} conflict(s) in the worktree terminal, run \`git add\` on the resolved files, then Apply again`
         : 'Main merged cleanly. Ready to apply.'
     })
     return { conflicts }
