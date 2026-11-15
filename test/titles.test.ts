@@ -1,5 +1,15 @@
 import { describe, expect, it } from 'vitest'
-import { fallbackTitle, sanitizeTitle } from '../src/main/orchestration/titleText'
+import { fallbackTitle, isBlankTitle, sanitizeTitle } from '../src/main/orchestration/titleText'
+
+describe('isBlankTitle', () => {
+  it('recognizes empty and whitespace-only titles', () => {
+    expect(isBlankTitle('')).toBe(true)
+    expect(isBlankTitle('   ')).toBe(true)
+    expect(isBlankTitle(null)).toBe(true)
+    expect(isBlankTitle(undefined)).toBe(true)
+    expect(isBlankTitle('Fix bug')).toBe(false)
+  })
+})
 
 describe('fallbackTitle', () => {
   it('uses the first non-empty line', () => {

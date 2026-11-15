@@ -1,7 +1,7 @@
 import { getAdapter } from '../agents/registry'
 import * as repo from '../repo'
 import { pickWorker } from './routing'
-import { fallbackTitle, sanitizeTitle, TITLE_SCHEMA, titlePrompt } from './titleText'
+import { fallbackTitle, isBlankTitle, sanitizeTitle, TITLE_SCHEMA, titlePrompt } from './titleText'
 
 export { fallbackTitle }
 
@@ -47,7 +47,7 @@ async function run(taskId: string): Promise<void> {
     const title = extractTitle(res.structured, res.finalText)
     if (!title) return
     const current = repo.getTask(taskId)
-    if (current.title === fallbackTitle(task.description)) repo.updateTask(taskId, { title })
+    if (isBlankTitle(current.title) || current.title === fallbackTitle(task.description)) repo.updateTask(taskId, { title })
   } catch (err) {
     console.warn('[aide] title generation failed:', err)
   }
@@ -55,10 +55,29 @@ async function run(taskId: string): Promise<void> {
 
 /** Fire-and-forget: replaces the provisional title with an AI-written one. */
 export function generateTitle(taskId: string): void {
+  if (pending.has(taskId)) return
   const p = run(taskId).finally(() => pending.delete(taskId))
   pending.set(taskId, p)
 }
 
 export async function awaitTitle(taskId: string): Promise<void> {
   await pending.get(taskId)
+}
+
+export async function ensureTitle(taskId: string): Promise<void> {
+  try {
+    if (isTitlePending(taskId)) {
+      await awaitTitle(taskId)
+      return
+    }
+    const task = repo.getTask(taskId)
+    if (!isBlankTitle(task.title)) return
+    repo.updateTask(taskId, { title: fallbackTitle(task.description) })
+    if (task.description.trim()) {
+      generateTitle(taskId)
+      await awaitTitle(taskId)
+    }
+  } catch (err) {
+    console.warn('[aide] ensuring title failed:', err)
+  }
 }

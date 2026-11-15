@@ -1,5 +1,6 @@
 import { basename } from 'node:path'
 import { fallbackTitle, generateTitle } from '../orchestration/titles'
+import { isBlankTitle } from '../orchestration/titleText'
 import { BrowserWindow, dialog, ipcMain } from 'electron'
 import { IPC } from '@shared/api'
 import type { Column } from '@shared/types'
@@ -54,7 +55,14 @@ export function registerIpc(): void {
     generateTitle(task.id)
     return task
   })
-  handle(IPC.tasksUpdate, (id: string, patch) => repo.updateTask(id, patch))
+  handle(IPC.tasksUpdate, (id: string, patch) => {
+    const updatedPatch = { ...patch }
+    if (typeof updatedPatch.title === 'string') {
+      updatedPatch.title = updatedPatch.title.trim()
+      if (isBlankTitle(updatedPatch.title)) delete updatedPatch.title
+    }
+    return repo.updateTask(id, updatedPatch)
+  })
   handle(IPC.tasksRemove, async (id: string) => {
     cancelTask(id)
     const task = repo.getTask(id)
@@ -115,7 +123,7 @@ export function registerIpc(): void {
       repo: project.path,
       worktree: task.worktreePath,
       branch: task.branch,
-      title: task.title,
+      title: isBlankTitle(task.title) ? fallbackTitle(task.description) : task.title,
       taskId: task.id,
       strategy: project.settings.applyStrategy,
       stash: !!opts?.stash

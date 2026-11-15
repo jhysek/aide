@@ -2,6 +2,10 @@
 
 const MAX_FALLBACK = 60
 
+export function isBlankTitle(title: string | null | undefined): boolean {
+  return !title || !title.trim()
+}
+
 /** Provisional title derived from the first meaningful line of a description. */
 export function fallbackTitle(description: string): string {
   const line = description.split('\n').map((l) => l.replace(/^[#\-*>\s]+/, '').replace(/\s+/g, ' ').trim()).find(Boolean)
