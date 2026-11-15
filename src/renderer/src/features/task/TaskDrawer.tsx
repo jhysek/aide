@@ -55,6 +55,7 @@ function DrawerContent({ task }: { task: Task }) {
   const syncedTitle = useRef(task.title)
   const [workerMenu, setWorkerMenu] = useState(false)
   const running = task.runState === 'running'
+  const done = task.column === 'done'
 
   useEffect(() => {
     setTitle(task.title)
@@ -130,7 +131,7 @@ function DrawerContent({ task }: { task: Task }) {
 
         {/* actions */}
         <div className="mt-3 flex flex-wrap items-center gap-1.5">
-          {hasChanges && !running && (
+          {!done && hasChanges && !running && (
             <Button variant="gradient" onClick={() => set({ applyTaskId: task.id })}>
               <ArrowUpRight size={14} /> Apply to main
               <span className="ml-1 font-mono text-[11px] text-white/75">
@@ -142,7 +143,7 @@ function DrawerContent({ task }: { task: Task }) {
             <Button variant="danger" onClick={() => void window.aide.tasks.cancel(task.id)}>
               <Square size={12} /> Stop
             </Button>
-          ) : (
+          ) : !done && (
             <div className="relative flex">
               <Button
                 variant={hasChanges ? 'secondary' : 'primary'}
@@ -172,13 +173,13 @@ function DrawerContent({ task }: { task: Task }) {
               )}
             </div>
           )}
-          {task.worktreePath && (
+          {!done && task.worktreePath && (
             <Button variant="ghost" size="icon" onClick={() => openWorktreeTerminal(task)} title="Open a terminal in this task's worktree">
               <TerminalSquare size={14} />
             </Button>
           )}
           <div className="ml-auto flex gap-1">
-            {task.worktreePath && !running && (
+            {!done && task.worktreePath && !running && (
               <Button
                 variant="ghost"
                 size="icon"
