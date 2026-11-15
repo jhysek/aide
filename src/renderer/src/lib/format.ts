@@ -17,3 +17,13 @@ export function duration(start: number, end: number | null): string {
 
 export const isMac = navigator.platform.toLowerCase().includes('mac')
 export const mod = isMac ? '⌘' : 'Ctrl'
+
+/** "in 42m", "in 2h 13m", "in 3d 4h"; "now" when already past. */
+export function resetIn(ts: number): string {
+  const m = Math.floor((ts - Date.now()) / 60000)
+  if (m <= 0) return 'now'
+  if (m < 60) return `in ${m}m`
+  const h = Math.floor(m / 60)
+  if (h < 24) return `in ${h}h ${m % 60}m`
+  return `in ${Math.floor(h / 24)}d ${h % 24}h`
+}

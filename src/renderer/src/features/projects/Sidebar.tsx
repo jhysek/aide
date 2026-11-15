@@ -3,6 +3,7 @@ import { motion } from 'motion/react'
 import { cn } from '@/lib/cn'
 import { Button } from '@/components/ui'
 import { useStore } from '@/store/useStore'
+import { UsagePanel } from './UsagePanel'
 
 function initials(name: string): string {
   const parts = name.replace(/[-_.]/g, ' ').split(/\s+/).filter(Boolean)
@@ -98,6 +99,8 @@ export function Sidebar() {
           </button>
         )}
       </nav>
+
+      <UsagePanel />
 
       {activeId && (
         <Button variant="ghost" className="mt-2 justify-start" onClick={() => set({ settingsOpen: true })}>

@@ -8,6 +8,7 @@ import type {
   ProjectSettings,
   Run,
   RunEvent,
+  SubscriptionUsage,
   Task
 } from './types'
 
@@ -24,6 +25,7 @@ export interface AideApi {
     initGit(id: string): Promise<void>
   }
   models(): Promise<ModelOption[]>
+  usage(opts?: { force?: boolean }): Promise<SubscriptionUsage>
   tasks: {
     list(projectId: string): Promise<Task[]>
     /** `title` may be empty; an AI then generates it from the description. */
@@ -70,6 +72,7 @@ export const IPC = {
   projectsContext: 'projects:context',
   projectsInitGit: 'projects:initGit',
   models: 'models:list',
+  usage: 'usage:get',
   tasksList: 'tasks:list',
   tasksCreate: 'tasks:create',
   tasksUpdate: 'tasks:update',

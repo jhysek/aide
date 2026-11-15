@@ -23,6 +23,7 @@ const api: AideApi = {
     initGit: invoke(IPC.projectsInitGit) as AideApi['projects']['initGit']
   },
   models: invoke(IPC.models) as AideApi['models'],
+  usage: invoke(IPC.usage) as AideApi['usage'],
   tasks: {
     list: invoke(IPC.tasksList) as AideApi['tasks']['list'],
     create: invoke(IPC.tasksCreate) as AideApi['tasks']['create'],

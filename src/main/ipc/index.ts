@@ -4,6 +4,7 @@ import { BrowserWindow, dialog, ipcMain } from 'electron'
 import { IPC } from '@shared/api'
 import type { Column } from '@shared/types'
 import * as repo from '../repo'
+import { getSubscriptionUsage } from '../usage'
 import { listModels } from '../agents/registry'
 import { loadProjectContext } from '../orchestration/context'
 import { cancelTask, isRunning, startTask } from '../orchestration/pipeline'
@@ -42,6 +43,7 @@ export function registerIpc(): void {
     await git(path, [...identity, 'commit', '--allow-empty', '-m', 'Initial commit'])
   })
   handle(IPC.models, () => listModels())
+  handle(IPC.usage, (opts?: { force?: boolean }) => getSubscriptionUsage(opts))
 
   // ---------- tasks ----------
   handle(IPC.tasksList, (projectId: string) => repo.listTasks(projectId))

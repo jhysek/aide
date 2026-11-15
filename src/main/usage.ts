@@ -1,0 +1,250 @@
+import { execFile } from 'node:child_process'
+import { existsSync } from 'node:fs'
+import { open, readdir, readFile, stat } from 'node:fs/promises'
+import { homedir } from 'node:os'
+import { join } from 'node:path'
+import type { ProviderUsage, SubscriptionUsage, UsageWindow } from '@shared/types'
+
+type Windows = { fiveHour: UsageWindow | null; weekly: UsageWindow | null; plan?: string }
+
+const num = (v: unknown): number | null => {
+  const n = typeof v === 'string' && v.trim() !== '' ? Number(v) : v
+  return typeof n === 'number' && Number.isFinite(n) ? n : null
+}
+const obj = (v: unknown): Record<string, any> | null =>
+  v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, any>) : null
+const clamp = (n: number) => Math.min(100, Math.max(0, n))
+
+// ---------- Claude ----------
+
+function claudeWindow(v: unknown): UsageWindow | null {
+  const o = obj(v)
+  const used = o && num(o.utilization)
+  if (!o || used === null) return null
+  const t = typeof o.resets_at === 'string' ? Date.parse(o.resets_at) : NaN
+  return { usedPercent: clamp(used), resetsAt: Number.isNaN(t) ? null : t }
+}
+
+export function normalizeClaudeUsage(json: unknown): Windows {
+  const o = obj(json)
+  return { fiveHour: claudeWindow(o?.five_hour), weekly: claudeWindow(o?.seven_day) }
+}
+
+// ---------- Codex ----------
+
+function codexWindow(w: unknown, now: number): { win: UsageWindow; minutes: number | null } | null {
+  const o = obj(w)
+  const used = o && num(o.used_percent)
+  if (!o || used === null) return null
+  const secs = num(o.limit_window_seconds)
+  const minutes = num(o.window_minutes) ?? (secs !== null ? secs / 60 : null)
+  const at = num(o.reset_at)
+  const after = num(o.reset_after_seconds)
+  const resetsAt = at !== null ? at * 1000 : after !== null ? now + after * 1000 : null
+  const win: UsageWindow = { usedPercent: clamp(used), resetsAt }
+  if (minutes !== null) win.windowMinutes = minutes
+  return { win, minutes }
+}
+
+function assign(primary: ReturnType<typeof codexWindow>, secondary: ReturnType<typeof codexWindow>): Windows {
+  const out: Windows = { fiveHour: null, weekly: null }
+  const list = [
+    { w: primary, fallback: 'fiveHour' as const },
+    { w: secondary, fallback: 'weekly' as const }
+  ]
+  for (const { w, fallback } of list) {
+    if (!w) continue
+    const key = w.minutes === null ? fallback : w.minutes <= 24 * 60 ? 'fiveHour' : 'weekly'
+    if (!out[key]) out[key] = w.win
+  }
+  return out
+}
+
+export function normalizeCodexApiUsage(json: unknown, now = Date.now()): Windows {
+  const o = obj(json)
+  const rl = obj(o?.rate_limit)
+  const out = assign(codexWindow(rl?.primary_window, now), codexWindow(rl?.secondary_window, now))
+  if (typeof o?.plan_type === 'string') out.plan = o.plan_type
+  return out
+}
+
+/** `eventTs` is the session-log line timestamp; relative resets are anchored to it. */
+export function normalizeCodexRateLimits(rateLimits: unknown, eventTs: number, now = Date.now()): Windows {
+  const o = obj(rateLimits)
+  const conv = (w: unknown) => {
+    const x = obj(w)
+    if (!x) return null
+    const rel = num(x.resets_in_seconds)
+    const r = codexWindow({ ...x, reset_after_seconds: undefined, reset_at: x.resets_at }, eventTs)
+    if (!r) return null
+    if (r.win.resetsAt === null && rel !== null) r.win.resetsAt = eventTs + rel * 1000
+    if (r.win.resetsAt !== null && r.win.resetsAt <= now) r.win = { ...r.win, usedPercent: 0, resetsAt: null }
+    return r
+  }
+  return assign(conv(o?.primary), conv(o?.secondary))
+}
+
+// ---------- IO ----------
+
+const run = (cmd: string, args: string[]) =>
+  new Promise<string>((resolve, reject) =>
+    execFile(cmd, args, { timeout: 5000 }, (err, stdout) => (err ? reject(err) : resolve(stdout)))
+  )
+
+async function claudeCreds(): Promise<Record<string, any> | null> {
+  if (process.platform === 'darwin') {
+    try {
+      const o = obj(JSON.parse(await run('security', ['find-generic-password', '-s', 'Claude Code-credentials', '-w'])))
+      if (obj(o?.claudeAiOauth)?.accessToken) return o!.claudeAiOauth
+    } catch {
+      /* fall through */
+    }
+  }
+  try {
+    const o = obj(JSON.parse(await readFile(join(homedir(), '.claude', '.credentials.json'), 'utf8')))
+    return obj(o?.claudeAiOauth)
+  } catch {
+    return null
+  }
+}
+
+const base = (provider: 'claude' | 'codex'): ProviderUsage => ({
+  provider,
+  status: 'unavailable',
+  fiveHour: null,
+  weekly: null,
+  fetchedAt: Date.now()
+})
+
+async function fetchClaude(): Promise<ProviderUsage> {
+  const out = base('claude')
+  const creds = await claudeCreds()
+  const token = creds && typeof creds.accessToken === 'string' ? creds.accessToken : null
+  if (!token) return { ...out, message: 'Not logged in — run `claude`' }
+  const exp = num(creds!.expiresAt)
+  if (exp !== null && exp < Date.now()) return { ...out, message: 'Login expired — run `claude` to refresh' }
+  const plan = typeof creds!.subscriptionType === 'string' ? creds!.subscriptionType : undefined
+  try {
+    const res = await fetch('https://api.anthropic.com/api/oauth/usage', {
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'anthropic-beta': 'oauth-2025-04-20',
+        'Content-Type': 'application/json',
+        'User-Agent': 'aide'
+      },
+      signal: AbortSignal.timeout(8000)
+    })
+    if (res.status === 401 || res.status === 403) return { ...out, message: 'Login expired — run `claude`' }
+    if (!res.ok) return { ...out, status: 'error', message: `HTTP ${res.status}` }
+    const w = normalizeClaudeUsage(await res.json())
+    return { ...out, status: 'ok', ...w, plan, source: 'api' }
+  } catch (e) {
+    return { ...out, status: 'error', message: e instanceof Error && e.name === 'TimeoutError' ? 'Timed out' : 'Request failed' }
+  }
+}
+
+async function codexFromApi(): Promise<ProviderUsage | null> {
+  try {
+    const auth = obj(JSON.parse(await readFile(join(homedir(), '.codex', 'auth.json'), 'utf8')))
+    const t = obj(auth?.tokens)
+    if (!t || typeof t.access_token !== 'string') return null
+    const headers: Record<string, string> = { Authorization: `Bearer ${t.access_token}`, 'User-Agent': 'aide' }
+    if (typeof t.account_id === 'string' && t.account_id) headers['ChatGPT-Account-Id'] = t.account_id
+    const res = await fetch('https://chatgpt.com/backend-api/wham/usage', { headers, signal: AbortSignal.timeout(8000) })
+    if (!res.ok) return null
+    const w = normalizeCodexApiUsage(await res.json())
+    if (!w.fiveHour && !w.weekly) return null
+    return { ...base('codex'), status: 'ok', ...w, source: 'api' }
+  } catch {
+    return null
+  }
+}
+
+async function newestRollout(dir: string, depth = 0): Promise<string | null> {
+  let names: string[]
+  try {
+    names = (await readdir(dir)).sort().reverse()
+  } catch {
+    return null
+  }
+  for (const n of names) {
+    const p = join(dir, n)
+    if (depth === 3) {
+      if (n.startsWith('rollout-') && n.endsWith('.jsonl')) return p
+    } else if (/^\d+$/.test(n)) {
+      const r = await newestRollout(p, depth + 1)
+      if (r) return r
+    }
+  }
+  return null
+}
+
+async function readTail(path: string, max = 4 * 1024 * 1024): Promise<string> {
+  const size = (await stat(path)).size
+  if (size <= max) return readFile(path, 'utf8')
+  const fh = await open(path, 'r')
+  try {
+    const buf = Buffer.alloc(max)
+    await fh.read(buf, 0, max, size - max)
+    return buf.toString('utf8')
+  } finally {
+    await fh.close()
+  }
+}
+
+async function codexFromLog(): Promise<ProviderUsage | null> {
+  try {
+    const root = join(homedir(), '.codex', 'sessions')
+    if (!existsSync(root)) return null
+    const file = await newestRollout(root)
+    if (!file) return null
+    const lines = (await readTail(file)).split('\n')
+    for (let i = lines.length - 1; i >= 0; i--) {
+      if (!lines[i].includes('token_count')) continue
+      let o: Record<string, any> | null
+      try {
+        o = obj(JSON.parse(lines[i]))
+      } catch {
+        continue
+      }
+      const p = obj(o?.payload)
+      if (p?.type !== 'token_count' || !p.rate_limits) continue
+      const ts = typeof o!.timestamp === 'string' ? Date.parse(o!.timestamp) : NaN
+      const w = normalizeCodexRateLimits(p.rate_limits, Number.isNaN(ts) ? Date.now() : ts)
+      if (!w.fiveHour && !w.weekly) continue
+      return { ...base('codex'), status: 'ok', ...w, source: 'session-log' }
+    }
+  } catch {
+    /* ignore */
+  }
+  return null
+}
+
+async function fetchCodex(): Promise<ProviderUsage> {
+  return (
+    (await codexFromApi()) ??
+    (await codexFromLog()) ?? { ...base('codex'), message: 'No Codex usage data — run `codex` once' }
+  )
+}
+
+// ---------- cache ----------
+
+const TTL = 60_000
+let cache: { at: number; value: SubscriptionUsage } | null = null
+const inflight: { claude?: Promise<ProviderUsage>; codex?: Promise<ProviderUsage> } = {}
+
+function once(key: 'claude' | 'codex', fn: () => Promise<ProviderUsage>): Promise<ProviderUsage> {
+  return (inflight[key] ??= fn()
+    .catch((): ProviderUsage => ({ ...base(key), status: 'error', message: 'Unexpected error' }))
+    .finally(() => {
+      inflight[key] = undefined
+    }))
+}
+
+export async function getSubscriptionUsage(opts?: { force?: boolean }): Promise<SubscriptionUsage> {
+  if (!opts?.force && cache && Date.now() - cache.at < TTL) return cache.value
+  const [claude, codex] = await Promise.all([once('claude', fetchClaude), once('codex', fetchCodex)])
+  const value = { claude, codex }
+  cache = { at: Date.now(), value }
+  return value
+}

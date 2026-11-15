@@ -146,3 +146,26 @@ export type ApplyResult =
   | { ok: false; reason: 'dirty'; files: string[] }
   | { ok: false; reason: 'conflict'; files: string[] }
   | { ok: false; reason: 'error'; message: string }
+
+export interface UsageWindow {
+  usedPercent: number
+  /** epoch ms */
+  resetsAt: number | null
+  windowMinutes?: number
+}
+
+export interface ProviderUsage {
+  provider: 'claude' | 'codex'
+  status: 'ok' | 'unavailable' | 'error'
+  fiveHour: UsageWindow | null
+  weekly: UsageWindow | null
+  plan?: string
+  message?: string
+  source?: 'api' | 'session-log'
+  fetchedAt: number
+}
+
+export interface SubscriptionUsage {
+  claude: ProviderUsage
+  codex: ProviderUsage
+}
