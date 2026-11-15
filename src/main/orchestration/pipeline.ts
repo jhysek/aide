@@ -57,10 +57,12 @@ async function runAgent(
   task: Task,
   role: AgentRole,
   agent: AgentConfig,
-  opts: Omit<AgentRunOptions, 'model'>
+  opts: Omit<AgentRunOptions, 'model'> & { note?: string }
 ): Promise<AgentResult> {
   if (ctl.cancelled) throw new CancelledError()
   const run = repo.createRun({ taskId: task.id, role, provider: agent.provider, model: agent.model })
+  const { note, ...agentOpts } = opts
+  if (note) repo.addRunEvent(run.id, task.id, { type: 'system', text: note })
   const who = `${roleTitle(role)} · ${label(agent)}`
   let lastStatusAt = 0
   const prefixes = [opts.cwd + '/', opts.cwd.replace(/^\/private\//, '/') + '/']
@@ -76,7 +78,7 @@ async function runAgent(
     }
   }
   setStatus(task.id, `${who} is ${role === 'reviewer' ? 'reviewing' : role === 'orchestrator' ? 'planning' : 'working'}…`)
-  const proc = getAdapter(agent.provider).run({ ...opts, model: agent.model }, onEvent)
+  const proc = getAdapter(agent.provider).run({ ...agentOpts, model: agent.model }, onEvent)
   ctl.current = proc
   const res = await proc.result
   ctl.current = null
@@ -130,6 +132,8 @@ async function runPipeline(ctl: Control, taskId: string, opts: StartOptions): Pr
   const project = repo.getProject(task.projectId)
   const { agents, maxReviewRounds } = project.settings
 
+  const wasApplied = !!task.appliedCommit && !task.worktreePath
+
   try {
     task = repo.updateTask(taskId, {
       column: 'in_progress',
@@ -171,14 +175,14 @@ async function runPipeline(ctl: Control, taskId: string, opts: StartOptions): Pr
     } else if (opts.feedback && previous) {
       worker = previous.worker
       sessionId = previous.sessionId
-      prompt = humanFeedbackPrompt(opts.feedback)
+      prompt = humanFeedbackPrompt(task, opts.feedback, { applied: wasApplied, resumed: !!previous.sessionId })
     } else if (opts.workerIndex !== undefined && agents.workers[opts.workerIndex]) {
       worker = agents.workers[opts.workerIndex]
-      prompt = workerPrompt(task, null)
+      prompt = workerPrompt(task, null, opts.feedback)
     } else {
       const res = await runAgent(ctl, task, 'orchestrator', agents.orchestrator, {
         cwd,
-        prompt: orchestratorPrompt(task, agents.workers),
+        prompt: orchestratorPrompt(task, agents.workers, opts.feedback),
         systemAppend: instructionsFor(agents.orchestrator),
         jsonSchema: ORCHESTRATOR_SCHEMA as unknown as Record<string, unknown>,
         readOnly: true
@@ -190,7 +194,7 @@ async function runPipeline(ctl: Control, taskId: string, opts: StartOptions): Pr
         type: 'system',
         text: `Plan: ${plan.summary}\nTier: ${plan.tier} → ${label(worker)}`
       })
-      prompt = workerPrompt(task, plan)
+      prompt = workerPrompt(task, plan, opts.feedback)
     }
 
     let fixes = 0
@@ -199,7 +203,8 @@ async function runPipeline(ctl: Control, taskId: string, opts: StartOptions): Pr
         cwd,
         prompt,
         systemAppend: instructionsFor(worker),
-        resumeSessionId: sessionId
+        resumeSessionId: sessionId,
+        note: opts.feedback && fixes === 0 ? `You: ${opts.feedback}` : undefined
       })
       sessionId = res.sessionId ?? sessionId
       await commitAll(cwd, `aide: ${task.title}${fixes ? ` (fix ${fixes})` : ''}`)
@@ -214,7 +219,7 @@ async function runPipeline(ctl: Control, taskId: string, opts: StartOptions): Pr
       const review = parseReview(
         await runAgent(ctl, task, 'reviewer', agents.reviewer, {
           cwd,
-          prompt: reviewerPrompt(task, await fullDiff(project.path, cwd), res.finalText),
+          prompt: reviewerPrompt(task, await fullDiff(project.path, cwd), res.finalText, opts.feedback, wasApplied),
           systemAppend: instructionsFor(agents.reviewer),
           jsonSchema: REVIEW_SCHEMA as unknown as Record<string, unknown>,
           readOnly: true

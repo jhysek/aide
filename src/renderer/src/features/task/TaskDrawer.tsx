@@ -55,6 +55,13 @@ function DrawerContent({ task }: { task: Task }) {
   const syncedTitle = useRef(task.title)
   const [workerMenu, setWorkerMenu] = useState(false)
   const running = task.runState === 'running'
+  const sendFeedback = (): void => {
+    const text = feedback.trim()
+    if (!text) return
+    void window.aide.tasks.requestChanges(task.id, text)
+    setFeedback('')
+    setTab('activity')
+  }
   const done = task.column === 'done'
 
   useEffect(() => {
@@ -207,29 +214,23 @@ function DrawerContent({ task }: { task: Task }) {
           </div>
         </div>
 
-        {task.column === 'review' && task.worktreePath && !running && (
+        {!running && (task.column !== 'backlog' || !!task.worktreePath || !!task.appliedCommit) && (
           <div className="mt-3 flex gap-1.5">
             <Textarea
               value={feedback}
               onChange={(e) => setFeedback(e.target.value)}
               rows={1}
-              placeholder="Request changes from the worker…"
+              placeholder={
+                task.column === 'done'
+                  ? 'Something wrong? Tell the agent what to fix…'
+                  : 'Tell the agent what to change…'
+              }
               className="min-h-8 py-1.5"
               onKeyDown={(e) => {
-                if (e.key === 'Enter' && (e.metaKey || e.ctrlKey) && feedback.trim()) {
-                  void window.aide.tasks.requestChanges(task.id, feedback.trim())
-                  setFeedback('')
-                }
+                if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) sendFeedback()
               }}
             />
-            <Button
-              disabled={!feedback.trim()}
-              onClick={() => {
-                void window.aide.tasks.requestChanges(task.id, feedback.trim())
-                setFeedback('')
-              }}
-              title="Send back to the worker (⌘↵)"
-            >
+            <Button disabled={!feedback.trim()} onClick={sendFeedback} title="Send to the agent (⌘↵)">
               <MessageSquareReply size={14} />
             </Button>
           </div>
