@@ -6,6 +6,7 @@ import { commitAll, createWorktree, diffSummary, fullDiff, mergeMainIntoWorktree
 import * as repo from '../repo'
 import { loadProjectContext, projectInstructions } from './context'
 import { pickWorker } from './routing'
+import { awaitTitle, isTitlePending } from './titles'
 import {
   conflictPrompt,
   fixPrompt,
@@ -134,6 +135,12 @@ async function runPipeline(ctl: Control, taskId: string, opts: StartOptions): Pr
       runState: 'running',
       statusText: 'Preparing worktree…'
     })
+
+    if (isTitlePending(taskId)) {
+      setStatus(taskId, 'Generating title…')
+      await awaitTitle(taskId)
+      task = repo.getTask(taskId)
+    }
 
     if (!task.worktreePath || !existsSync(task.worktreePath)) {
       const wt = await createWorktree(project.path, task.id, task.title)

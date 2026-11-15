@@ -26,6 +26,7 @@ export interface AideApi {
   models(): Promise<ModelOption[]>
   tasks: {
     list(projectId: string): Promise<Task[]>
+    /** `title` may be empty; an AI then generates it from the description. */
     create(input: { projectId: string; title: string; description: string }): Promise<Task>
     update(id: string, patch: { title?: string; description?: string }): Promise<Task>
     remove(id: string): Promise<void>

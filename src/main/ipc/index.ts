@@ -1,4 +1,5 @@
 import { basename } from 'node:path'
+import { fallbackTitle, generateTitle } from '../orchestration/titles'
 import { BrowserWindow, dialog, ipcMain } from 'electron'
 import { IPC } from '@shared/api'
 import type { Column } from '@shared/types'
@@ -44,7 +45,13 @@ export function registerIpc(): void {
 
   // ---------- tasks ----------
   handle(IPC.tasksList, (projectId: string) => repo.listTasks(projectId))
-  handle(IPC.tasksCreate, (input) => repo.createTask(input))
+  handle(IPC.tasksCreate, (input) => {
+    if (input.title?.trim()) return repo.createTask(input)
+    if (!input.description?.trim()) throw new Error('A task needs a title or a description')
+    const task = repo.createTask({ ...input, title: fallbackTitle(input.description) })
+    generateTitle(task.id)
+    return task
+  })
   handle(IPC.tasksUpdate, (id: string, patch) => repo.updateTask(id, patch))
   handle(IPC.tasksRemove, async (id: string) => {
     cancelTask(id)

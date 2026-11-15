@@ -52,14 +52,23 @@ function DrawerContent({ task }: { task: Task }) {
   const [feedback, setFeedback] = useState('')
   const [title, setTitle] = useState(task.title)
   const [description, setDescription] = useState(task.description)
+  const syncedTitle = useRef(task.title)
   const [workerMenu, setWorkerMenu] = useState(false)
   const running = task.runState === 'running'
 
   useEffect(() => {
     setTitle(task.title)
+    syncedTitle.current = task.title
     setDescription(task.description)
     setFeedback('')
   }, [task.id])
+
+  useEffect(() => {
+    // Follow external title changes unless the user has typed something different.
+    if (title === syncedTitle.current) setTitle(task.title)
+    syncedTitle.current = task.title
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [task.title])
 
   useEffect(() => {
     if (!task.worktreePath) return setSummary(null)
