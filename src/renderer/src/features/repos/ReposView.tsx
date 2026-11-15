@@ -222,12 +222,16 @@ function RepoCard({ repo, active, onClick, onHide, canDeploy, deploying, onDeplo
         <span className="truncate">{repo.detached ? '(detached HEAD)' : repo.branch ?? '—'}</span>
         {repo.upstream && <span className="truncate text-faint">→ {repo.upstream}</span>}
       </div>
-      {repo.error ? <div className="text-[11px] text-failed">{repo.error}</div> : <RepoBadges repo={repo} />}
-      {canDeploy && (
-        <Button size="sm" className="mt-2" disabled={deploying || !!repo.error} onClick={(e) => { e.stopPropagation(); onDeploy() }}>
-          {deploying && <Loader2 size={12} className="animate-spin" />} {deploying ? 'Deploying…' : 'Deploy'}
-        </Button>
-      )}
+      <div className="flex items-center gap-2">
+        <div className="min-w-0 flex-1">
+          {repo.error ? <div className="text-[11px] text-failed">{repo.error}</div> : <RepoBadges repo={repo} />}
+        </div>
+        {canDeploy && (
+          <Button size="sm" disabled={deploying || !!repo.error} onClick={(e) => { e.stopPropagation(); onDeploy() }}>
+            {deploying && <Loader2 size={12} className="animate-spin" />} {deploying ? 'Deploying…' : 'Deploy'}
+          </Button>
+        )}
+      </div>
       <button
         title="Hide this repository"
         onClick={(e) => {
