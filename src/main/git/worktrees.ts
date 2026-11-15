@@ -26,7 +26,7 @@ export async function git(cwd: string, args: string[]): Promise<string> {
 }
 
 /** Fallback identity so commits work even when the user has no global git config. */
-async function commitArgs(cwd: string): Promise<string[]> {
+export async function commitArgs(cwd: string): Promise<string[]> {
   const email = await git(cwd, ['config', 'user.email']).catch(() => '')
   return email.trim() ? [] : ['-c', 'user.name=aide', '-c', 'user.email=aide@localhost']
 }

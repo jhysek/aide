@@ -1,0 +1,189 @@
+import { useCallback, useEffect, useRef, useState } from 'react'
+import { ArrowDown, ArrowUp, Check, GitBranch, Loader2, RefreshCw, Search } from 'lucide-react'
+import { toast } from 'sonner'
+import { Button } from '@/components/ui'
+import { cn } from '@/lib/cn'
+import { useStore } from '@/store/useStore'
+import type { Project, RepoStatus } from '@shared/types'
+import { RepoDetail } from './RepoDetail'
+
+export const needsAttention = (r: RepoStatus) =>
+  !r.error && (r.files.length > 0 || r.ahead > 0 || (!r.upstream && r.hasCommits && !r.detached && r.hasOrigin))
+
+export function ReposView({ project }: { project: Project }) {
+  const [repos, setRepos] = useState<RepoStatus[] | null>(null)
+  const [selected, setSelected] = useState<string | null>(null)
+  const [busy, setBusy] = useState(false)
+  const inFlight = useRef(false)
+  const pending = useRef(false)
+
+  const apply = useCallback(
+    (list: RepoStatus[]) => {
+      setRepos(list)
+      useStore.getState().set({
+        repoAttention: { ...useStore.getState().repoAttention, [project.id]: list.filter(needsAttention).length }
+      })
+    },
+    [project.id]
+  )
+
+  const refresh = useCallback(
+    async (opts?: { silent?: boolean }) => {
+      if (inFlight.current) {
+        // A running refresh may predate the caller's change: run once more when it finishes.
+        pending.current = true
+        return
+      }
+      inFlight.current = true
+      if (!opts?.silent) setBusy(true)
+      try {
+        apply(await window.aide.repos.list(project.id))
+      } catch (e) {
+        if (!opts?.silent) toast.error('Could not read repositories', { description: String(e) })
+      } finally {
+        inFlight.current = false
+        setBusy(false)
+        if (pending.current) {
+          pending.current = false
+          void refresh({ silent: true })
+        }
+      }
+    },
+    [project.id, apply]
+  )
+
+  const rescan = async () => {
+    setBusy(true)
+    try {
+      apply(await window.aide.repos.rescan(project.id))
+    } catch (e) {
+      toast.error('Rescan failed', { description: String(e) })
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  useEffect(() => {
+    void refresh()
+    const onFocus = () => void refresh({ silent: true })
+    window.addEventListener('focus', onFocus)
+    const t = setInterval(() => {
+      if (!document.hidden) void refresh({ silent: true })
+    }, 10_000)
+    return () => {
+      window.removeEventListener('focus', onFocus)
+      clearInterval(t)
+    }
+  }, [refresh])
+
+  const current = repos?.find((r) => r.path === selected) ?? null
+  useEffect(() => {
+    if (repos && selected && !current) setSelected(null)
+    if (repos && !selected && repos.length === 1) setSelected(repos[0].path)
+  }, [repos, selected, current])
+
+  return (
+    <div className="flex h-full min-h-0">
+      <div className={cn('flex min-h-0 flex-col border-r border-line', current ? 'w-[320px] shrink-0' : 'flex-1')}>
+        <div className="flex items-center justify-between px-4 py-3">
+          <h2 className="text-[13px] font-semibold tracking-tight">Repositories</h2>
+          <div className="flex gap-1.5">
+            <Button size="sm" variant="ghost" onClick={() => void refresh()} disabled={busy} title="Refresh status">
+              <RefreshCw size={12} className={cn(busy && 'animate-spin')} /> Refresh
+            </Button>
+            <Button size="sm" variant="ghost" onClick={() => void rescan()} disabled={busy} title="Scan the project folder for git repos">
+              <Search size={12} /> Rescan
+            </Button>
+          </div>
+        </div>
+        <div className="min-h-0 flex-1 space-y-2 overflow-y-auto px-3 pb-4">
+          {repos === null && (
+            <div className="flex h-24 items-center justify-center text-muted">
+              <Loader2 size={16} className="animate-spin" />
+            </div>
+          )}
+          {repos?.length === 0 && (
+            <div className="rounded-xl border border-line bg-white/[0.02] p-5 text-[12.5px] leading-relaxed text-muted">
+              No git repositories were found in <span className="font-mono text-fg">{project.path}</span> (looked up to 3 levels deep).
+              If the project folder itself should be a repo, initialize git from project settings, then press Rescan.
+              <div className="mt-3">
+                <Button size="sm" onClick={() => void rescan()}>
+                  <Search size={12} /> Rescan
+                </Button>
+              </div>
+            </div>
+          )}
+          {repos?.map((r) => (
+            <RepoCard key={r.path} repo={r} active={r.path === selected} onClick={() => setSelected(r.path === selected ? null : r.path)} />
+          ))}
+        </div>
+      </div>
+      {current && (
+        <div className="min-w-0 flex-1">
+          <RepoDetail key={current.path} projectId={project.id} repo={current} onChanged={refresh} />
+        </div>
+      )}
+    </div>
+  )
+}
+
+export function RepoBadges({ repo }: { repo: RepoStatus }) {
+  if (repo.error) return <span className="rounded-md bg-failed/10 px-1.5 py-0.5 text-[10.5px] text-failed">error</span>
+  const chip = 'inline-flex items-center gap-0.5 rounded-md px-1.5 py-0.5 text-[10.5px] font-medium'
+  const clean = !repo.files.length && !repo.ahead && !repo.behind
+  const staged = repo.files.filter((f) => f.staged).length
+  return (
+    <div className="flex flex-wrap gap-1">
+      {repo.files.length > 0 && (
+        <span className={cn(chip, 'bg-waiting/15 text-waiting')} title={`${staged} staged, ${repo.files.filter((f) => f.unstaged).length} not staged`}>
+          {repo.files.length} uncommitted
+        </span>
+      )}
+      {repo.ahead > 0 && (
+        <span className={cn(chip, 'bg-accent/15 text-accent')}>
+          <ArrowUp size={10} />
+          {repo.ahead} unpushed
+        </span>
+      )}
+      {repo.behind > 0 && (
+        <span className={cn(chip, 'bg-white/[0.06] text-muted')}>
+          <ArrowDown size={10} />
+          {repo.behind}
+        </span>
+      )}
+      {!repo.upstream && repo.hasCommits && !repo.detached && (
+        <span className={cn(chip, 'bg-white/[0.06] text-muted')}>{repo.hasOrigin ? 'no upstream' : 'no remote'}</span>
+      )}
+      {!repo.hasCommits && <span className={cn(chip, 'bg-white/[0.06] text-muted')}>no commits</span>}
+      {repo.detached && <span className={cn(chip, 'bg-white/[0.06] text-muted')}>detached</span>}
+      {clean && (
+        <span className={cn(chip, 'bg-success/15 text-success')}>
+          clean <Check size={10} />
+        </span>
+      )}
+    </div>
+  )
+}
+
+function RepoCard({ repo, active, onClick }: { repo: RepoStatus; active: boolean; onClick: () => void }) {
+  return (
+    <button
+      onClick={onClick}
+      className={cn(
+        'w-full rounded-xl border bg-white/[0.02] p-3 text-left transition-colors hover:bg-white/[0.05]',
+        active ? 'border-accent/60 bg-white/[0.05]' : 'border-line'
+      )}
+    >
+      <div className="flex items-baseline justify-between gap-2">
+        <span className="truncate text-[13px] font-semibold">{repo.name}</span>
+        <span className="truncate font-mono text-[10.5px] text-faint">{repo.path}</span>
+      </div>
+      <div className="mt-1 mb-2 flex items-center gap-1 text-[11.5px] text-muted">
+        <GitBranch size={11} />
+        <span className="truncate">{repo.detached ? '(detached HEAD)' : repo.branch ?? '—'}</span>
+        {repo.upstream && <span className="truncate text-faint">→ {repo.upstream}</span>}
+      </div>
+      {repo.error ? <div className="text-[11px] text-failed">{repo.error}</div> : <RepoBadges repo={repo} />}
+    </button>
+  )
+}

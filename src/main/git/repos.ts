@@ -1,0 +1,174 @@
+import { existsSync, readdirSync } from 'node:fs'
+import { basename, join, resolve } from 'node:path'
+import type { RepoActionResult, RepoFile, RepoStatus } from '@shared/types'
+import { GitError, commitArgs, git } from './worktrees'
+
+const SKIP_DIRS = new Set(['node_modules', '.aide', '.git', 'dist', 'build', 'out', 'vendor', 'Pods', '.venv'])
+const MAX_DEPTH = 3
+
+/** Finds git repos under `root`. Returns relative paths ('.' = root itself), root first. */
+export function scanRepos(root: string): string[] {
+  const found: string[] = []
+  const walk = (rel: string, depth: number): void => {
+    const abs = rel === '.' ? root : join(root, rel)
+    const isRepo = existsSync(join(abs, '.git'))
+    if (isRepo) found.push(rel)
+    // Below a repo we stop, except under the root repo where nested repos are common.
+    if (isRepo && rel !== '.') return
+    if (depth >= MAX_DEPTH) return
+    let entries
+    try {
+      entries = readdirSync(abs, { withFileTypes: true })
+    } catch {
+      return
+    }
+    for (const e of entries) {
+      if (!e.isDirectory() || e.isSymbolicLink()) continue
+      if (SKIP_DIRS.has(e.name) || e.name.startsWith('.')) continue
+      walk(rel === '.' ? e.name : `${rel}/${e.name}`, depth + 1)
+    }
+  }
+  walk('.', 0)
+  return found.sort((a, b) => (a === '.' ? -1 : b === '.' ? 1 : a.localeCompare(b)))
+}
+
+/** Repos strictly inside `repoPath` (relative to it), which the parent repo must not track. */
+export function nestedRepos(repoPath: string, all: string[]): string[] {
+  const prefix = repoPath === '.' ? '' : `${repoPath}/`
+  return all.filter((r) => r !== repoPath && r !== '.' && r.startsWith(prefix)).map((r) => r.slice(prefix.length))
+}
+
+export async function repoStatus(absPath: string, relPath = '.', exclude: string[] = []): Promise<RepoStatus> {
+  const base: RepoStatus = {
+    path: relPath,
+    absPath,
+    name: relPath === '.' ? basename(resolve(absPath)) : basename(relPath),
+    branch: null,
+    detached: false,
+    upstream: null,
+    ahead: 0,
+    behind: 0,
+    hasCommits: false,
+    hasOrigin: false,
+    files: []
+  }
+  if (!existsSync(join(absPath, '.git'))) return { ...base, error: 'Not a git repository (anymore).' }
+  try {
+    const out = await git(absPath, ['--no-optional-locks', 'status', '--porcelain=v2', '--branch', '-z', '-uall'])
+    const parts = out.split('\0')
+    const files: RepoFile[] = []
+    for (let i = 0; i < parts.length; i++) {
+      const l = parts[i]
+      if (!l) continue
+      if (l.startsWith('# branch.oid ')) base.hasCommits = l.slice(13) !== '(initial)'
+      else if (l.startsWith('# branch.head ')) {
+        const h = l.slice(14)
+        if (h === '(detached)') base.detached = true
+        else base.branch = h
+      } else if (l.startsWith('# branch.upstream ')) base.upstream = l.slice(18)
+      else if (l.startsWith('# branch.ab ')) {
+        const m = l.match(/\+(\d+) -(\d+)/)
+        if (m) {
+          base.ahead = Number(m[1])
+          base.behind = Number(m[2])
+        }
+      } else if (l.startsWith('1 ') || l.startsWith('2 ') || l.startsWith('u ')) {
+        const kind = l[0]
+        const fields = l.split(' ')
+        const xy = fields[1]
+        const path = fields.slice(kind === '1' ? 8 : kind === 'u' ? 10 : 9).join(' ')
+        if (kind === '2') i++ // skip original path
+        if (path.startsWith('.aide/')) continue
+        const conflicted = kind === 'u'
+        files.push({
+          path,
+          index: xy[0],
+          worktree: xy[1],
+          staged: !conflicted && xy[0] !== '.',
+          unstaged: conflicted || xy[1] !== '.',
+          untracked: false,
+          conflicted
+        })
+      } else if (l.startsWith('? ')) {
+        const path = l.slice(2)
+        if (path.startsWith('.aide/') || isNested(path, exclude)) continue
+        files.push({ path, index: '.', worktree: '?', staged: false, unstaged: true, untracked: true, conflicted: false })
+      }
+    }
+    base.files = files
+    if (!base.hasCommits) base.ahead = 0
+    base.hasOrigin = (await git(absPath, ['--no-optional-locks', 'remote'])).split('\n').includes('origin')
+    return base
+  } catch (e: any) {
+    return { ...base, error: e.message ?? String(e) }
+  }
+}
+
+const isNested = (path: string, nested: string[]) => nested.some((n) => path === n || path === `${n}/` || path.startsWith(`${n}/`))
+
+const all = (files: string[] | 'all') => files === 'all'
+
+export async function stage(abs: string, files: string[] | 'all', exclude: string[] = []): Promise<void> {
+  // Nested repos must never be added as embedded gitlinks.
+  if (all(files)) await git(abs, ['add', '-A', '--', '.', ...exclude.map((n) => `:(exclude)${n}`)])
+  else if (files.length) await git(abs, ['add', '-A', '--', ...files])
+}
+
+export async function unstage(abs: string, files: string[] | 'all'): Promise<void> {
+  const paths = all(files) ? ['.'] : files
+  if (!paths.length) return
+  const hasCommits = await git(abs, ['rev-parse', '--verify', 'HEAD']).then(() => true, () => false)
+  if (hasCommits) await git(abs, ['restore', '--staged', '--', ...paths])
+  else await git(abs, ['rm', '--cached', '-r', '-q', '--', ...paths])
+}
+
+export async function fileDiff(abs: string, opts: { file?: string; staged?: boolean; untracked?: boolean } = {}): Promise<string> {
+  const tail = opts.file ? ['--', opts.file] : []
+  if (opts.untracked && opts.file) {
+    try {
+      return await git(abs, ['diff', '--no-index', '--', '/dev/null', opts.file])
+    } catch (e) {
+      if (e instanceof GitError && e.stdout) return e.stdout
+      throw e
+    }
+  }
+  return git(abs, ['--no-optional-locks', 'diff', ...(opts.staged ? ['--cached'] : []), ...tail])
+}
+
+export async function commit(abs: string, message: string): Promise<RepoActionResult> {
+  if (!message.trim()) return { ok: false, message: 'Commit message is empty.' }
+  const staged = await git(abs, ['diff', '--cached', '--name-only'])
+  if (!staged.trim()) return { ok: false, message: 'Nothing is staged.' }
+  try {
+    // No --no-verify: these are the user's own commits, their hooks should run.
+    const out = await git(abs, [...(await commitArgs(abs)), 'commit', '-m', message])
+    return { ok: true, message: out.split('\n')[0] }
+  } catch (e: any) {
+    return { ok: false, message: [e.stdout, e.message].filter(Boolean).join('\n').trim() }
+  }
+}
+
+export async function push(abs: string): Promise<RepoActionResult> {
+  const st = await repoStatus(abs)
+  if (st.error) return { ok: false, message: st.error }
+  if (!st.hasCommits) return { ok: false, message: 'Nothing to push: no commits yet.' }
+  try {
+    let args: string[]
+    if (st.upstream) args = ['push']
+    else {
+      if (!st.hasOrigin) return { ok: false, message: 'No "origin" remote configured. Add one with `git remote add origin <url>`.' }
+      if (!st.branch) return { ok: false, message: 'Detached HEAD: check out a branch before pushing.' }
+      args = ['push', '-u', 'origin', st.branch]
+    }
+    // git writes push progress to stderr, so run it by hand to capture both.
+    const { execFile } = await import('node:child_process')
+    return await new Promise<RepoActionResult>((res) => {
+      execFile('git', args, { cwd: abs, env: { ...process.env, GIT_TERMINAL_PROMPT: '0' }, maxBuffer: 16 * 1024 * 1024 }, (err, stdout, stderr) => {
+        const message = `${stdout}${stderr}`.trim()
+        res({ ok: !err, message: message || (err ? String(err.message) : 'Pushed.') })
+      })
+    })
+  } catch (e: any) {
+    return { ok: false, message: e.message ?? String(e) }
+  }
+}

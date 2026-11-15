@@ -1,10 +1,11 @@
-import { basename } from 'node:path'
+import { basename, isAbsolute, join, relative } from 'node:path'
 import { fallbackTitle, generateTitle } from '../orchestration/titles'
 import { isBlankTitle } from '../orchestration/titleText'
 import { BrowserWindow, dialog, ipcMain } from 'electron'
 import { IPC } from '@shared/api'
 import type { Column } from '@shared/types'
 import * as repo from '../repo'
+import * as repos from '../git/repos'
 import { getSubscriptionUsage } from '../usage'
 import { listModels } from '../agents/registry'
 import { loadProjectContext } from '../orchestration/context'
@@ -16,6 +17,43 @@ export function registerIpc(): void {
   const handle = (channel: string, fn: (...args: any[]) => unknown) =>
     ipcMain.handle(channel, (_e, ...args) => fn(...args))
 
+  // ---------- repos ----------
+  /** Resolves a repo path from the renderer; it must be one of the project's known repos. */
+  const resolveRepo = (projectId: string, repoPath: string) => {
+    const project = repo.getProject(projectId)
+    const abs = join(project.path, repoPath)
+    const rel = relative(project.path, abs)
+    if (rel.startsWith('..') || isAbsolute(rel)) throw new Error('Repository is outside the project folder.')
+    if (!(project.settings.repos ?? []).includes(repoPath)) throw new Error('Unknown repository.')
+    return { abs, repoPath, nested: repos.nestedRepos(repoPath, project.settings.repos ?? []) }
+  }
+  const statusAll = (projectId: string) => {
+    const project = repo.getProject(projectId)
+    return Promise.all((project.settings.repos ?? []).map((r) => repos.repoStatus(join(project.path, r), r, repos.nestedRepos(r, project.settings.repos ?? []))))
+  }
+  const rescan = (projectId: string) => {
+    const project = repo.getProject(projectId)
+    repo.updateProject(projectId, { settings: { ...project.settings, repos: repos.scanRepos(project.path) } })
+    return statusAll(projectId)
+  }
+  handle(IPC.reposList, (projectId: string) => {
+    if (repo.getProject(projectId).settings.repos === undefined) return rescan(projectId)
+    return statusAll(projectId)
+  })
+  handle(IPC.reposRescan, (projectId: string) => rescan(projectId))
+  handle(IPC.reposStatus, (projectId: string, p: string) => {
+    const r = resolveRepo(projectId, p)
+    return repos.repoStatus(r.abs, p, r.nested)
+  })
+  handle(IPC.reposDiff, (projectId: string, p: string, opts) => repos.fileDiff(resolveRepo(projectId, p).abs, opts ?? {}))
+  handle(IPC.reposStage, (projectId: string, p: string, files) => {
+    const r = resolveRepo(projectId, p)
+    return repos.stage(r.abs, files, r.nested)
+  })
+  handle(IPC.reposUnstage, (projectId: string, p: string, files) => repos.unstage(resolveRepo(projectId, p).abs, files))
+  handle(IPC.reposCommit, (projectId: string, p: string, message: string) => repos.commit(resolveRepo(projectId, p).abs, message))
+  handle(IPC.reposPush, (projectId: string, p: string) => repos.push(resolveRepo(projectId, p).abs))
+
   // ---------- projects ----------
   handle(IPC.projectsList, () => repo.listProjects())
   handle(IPC.projectsCreate, async () => {
@@ -26,9 +64,15 @@ export function registerIpc(): void {
     if (res.canceled || !res.filePaths[0]) return null
     const path = res.filePaths[0]
     const existing = repo.listProjects().find((p) => p.path === path)
-    return existing ?? repo.createProject(basename(path), path)
+    if (existing) return existing
+    const created = repo.createProject(basename(path), path)
+    return repo.updateProject(created.id, { settings: { ...created.settings, repos: repos.scanRepos(path) } })
   })
-  handle(IPC.projectsUpdate, (id: string, patch) => repo.updateProject(id, patch))
+  handle(IPC.projectsUpdate, (id: string, patch) => {
+    // The repo list is owned by the main process; a stale renderer copy must not overwrite it.
+    if (patch.settings) patch = { ...patch, settings: { ...patch.settings, repos: repo.getProject(id).settings.repos } }
+    return repo.updateProject(id, patch)
+  })
   handle(IPC.projectsRemove, (id: string) => {
     for (const t of repo.listTasks(id)) cancelTask(t.id)
     killTerminal(`project:${id}`)

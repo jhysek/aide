@@ -41,6 +41,40 @@ export interface ProjectSettings {
   applyStrategy: 'squash' | 'merge'
   /** Start the pipeline automatically when a card is dropped into In Progress. */
   autoStart: boolean
+  /** Git repos inside the project folder (relative paths, '.' = root). Undefined = never scanned. */
+  repos?: string[]
+}
+
+export interface RepoFile {
+  path: string
+  /** Porcelain status letters for the index / worktree side ('.' = unchanged). */
+  index: string
+  worktree: string
+  staged: boolean
+  unstaged: boolean
+  untracked: boolean
+  conflicted: boolean
+}
+
+export interface RepoStatus {
+  /** Relative to the project folder; '.' is the project itself. */
+  path: string
+  absPath: string
+  name: string
+  branch: string | null
+  detached: boolean
+  upstream: string | null
+  ahead: number
+  behind: number
+  hasCommits: boolean
+  hasOrigin: boolean
+  files: RepoFile[]
+  error?: string
+}
+
+export interface RepoActionResult {
+  ok: boolean
+  message?: string
 }
 
 export const DEFAULT_SETTINGS: ProjectSettings = {

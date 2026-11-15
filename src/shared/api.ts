@@ -5,6 +5,8 @@ import type {
   ModelOption,
   DiffSummary,
   Project,
+  RepoActionResult,
+  RepoStatus,
   ProjectContextFiles,
   ProjectSettings,
   Run,
@@ -24,6 +26,16 @@ export interface AideApi {
     context(id: string): Promise<ProjectContextFiles>
     /** Initializes a git repo with a first commit in the project folder. */
     initGit(id: string): Promise<void>
+  }
+  repos: {
+    list(projectId: string): Promise<RepoStatus[]>
+    rescan(projectId: string): Promise<RepoStatus[]>
+    status(projectId: string, repoPath: string): Promise<RepoStatus>
+    diff(projectId: string, repoPath: string, opts: { file?: string; staged?: boolean; untracked?: boolean }): Promise<string>
+    stage(projectId: string, repoPath: string, files: string[] | 'all'): Promise<void>
+    unstage(projectId: string, repoPath: string, files: string[] | 'all'): Promise<void>
+    commit(projectId: string, repoPath: string, message: string): Promise<RepoActionResult>
+    push(projectId: string, repoPath: string): Promise<RepoActionResult>
   }
   models(): Promise<ModelOption[]>
   usage(opts?: { force?: boolean }): Promise<SubscriptionUsage>
@@ -74,6 +86,14 @@ export const IPC = {
   projectsRemove: 'projects:remove',
   projectsContext: 'projects:context',
   projectsInitGit: 'projects:initGit',
+  reposList: 'repos:list',
+  reposRescan: 'repos:rescan',
+  reposStatus: 'repos:status',
+  reposDiff: 'repos:diff',
+  reposStage: 'repos:stage',
+  reposUnstage: 'repos:unstage',
+  reposCommit: 'repos:commit',
+  reposPush: 'repos:push',
   models: 'models:list',
   usage: 'usage:get',
   tasksList: 'tasks:list',

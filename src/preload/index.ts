@@ -22,6 +22,16 @@ const api: AideApi = {
     context: invoke(IPC.projectsContext) as AideApi['projects']['context'],
     initGit: invoke(IPC.projectsInitGit) as AideApi['projects']['initGit']
   },
+  repos: {
+    list: invoke(IPC.reposList) as AideApi['repos']['list'],
+    rescan: invoke(IPC.reposRescan) as AideApi['repos']['rescan'],
+    status: invoke(IPC.reposStatus) as AideApi['repos']['status'],
+    diff: invoke(IPC.reposDiff) as AideApi['repos']['diff'],
+    stage: invoke(IPC.reposStage) as AideApi['repos']['stage'],
+    unstage: invoke(IPC.reposUnstage) as AideApi['repos']['unstage'],
+    commit: invoke(IPC.reposCommit) as AideApi['repos']['commit'],
+    push: invoke(IPC.reposPush) as AideApi['repos']['push']
+  },
   models: invoke(IPC.models) as AideApi['models'],
   usage: invoke(IPC.usage) as AideApi['usage'],
   tasks: {

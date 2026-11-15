@@ -1,6 +1,7 @@
 import { useEffect } from 'react'
 import { Toaster } from 'sonner'
-import { FolderPlus } from 'lucide-react'
+import { FolderPlus, GitBranch, KanbanSquare } from 'lucide-react'
+import { cn } from '@/lib/cn'
 import { Button } from '@/components/ui'
 import { ErrorBoundary } from '@/components/ErrorBoundary'
 import { useActiveProject, useStore } from '@/store/useStore'
@@ -8,6 +9,7 @@ import { Board } from '@/features/board/Board'
 import { NewTaskDialog, PendingMoveDialog } from '@/features/board/Dialogs'
 import { Sidebar } from '@/features/projects/Sidebar'
 import { ProjectSettings } from '@/features/projects/ProjectSettings'
+import { ReposView, needsAttention } from '@/features/repos/ReposView'
 import { TaskDrawer } from '@/features/task/TaskDrawer'
 import { ApplyDialog } from '@/features/task/ApplyDialog'
 import { TerminalPanel } from '@/features/terminal/TerminalPanel'
@@ -54,6 +56,7 @@ export function App() {
   const ready = useStore((s) => s.ready)
   const init = useStore((s) => s.init)
   const project = useActiveProject()
+  const tab = useStore((s) => (project ? s.projectTab[project.id] ?? 'tasks' : 'tasks'))
   useShortcuts()
 
   useEffect(() => {
@@ -68,12 +71,19 @@ export function App() {
         <Sidebar />
         <main className="flex min-w-0 flex-1 flex-col">
           <div className="relative flex min-h-0 flex-1">
-            <div className="min-w-0 flex-1 pb-0">
-              <ErrorBoundary label="Board">{ready && (project ? <Board /> : <Welcome />)}</ErrorBoundary>
+            <div className="flex min-w-0 flex-1 flex-col pb-0">
+              {ready && project && <ProjectTabs projectId={project.id} tab={tab} />}
+              <div className="min-h-0 flex-1">
+                <ErrorBoundary label={tab === 'repos' ? 'Repos' : 'Board'}>
+                  {ready && (project ? tab === 'repos' ? <ReposView key={project.id} project={project} /> : <Board /> : <Welcome />)}
+                </ErrorBoundary>
+              </div>
             </div>
-            <ErrorBoundary label="Task details">
-              <TaskDrawer />
-            </ErrorBoundary>
+            {tab === 'tasks' && (
+              <ErrorBoundary label="Task details">
+                <TaskDrawer />
+              </ErrorBoundary>
+            )}
           </div>
           <ErrorBoundary label="Terminal">
             <TerminalPanel />
@@ -99,6 +109,46 @@ export function App() {
           }
         }}
       />
+    </div>
+  )
+}
+
+function ProjectTabs({ projectId, tab }: { projectId: string; tab: 'tasks' | 'repos' }) {
+  const setProjectTab = useStore((s) => s.setProjectTab)
+  const attention = useStore((s) => s.repoAttention[projectId] ?? 0)
+  useEffect(() => {
+    // Keeps the badge fresh while the Tasks tab is shown (the Repos tab does its own refresh).
+    if (tab === 'repos') return
+    const poll = () =>
+      window.aide.repos.list(projectId).then(
+        (list) => useStore.getState().set({ repoAttention: { ...useStore.getState().repoAttention, [projectId]: list.filter(needsAttention).length } }),
+        () => {}
+      )
+    void poll()
+    const t = setInterval(poll, 30_000)
+    return () => clearInterval(t)
+  }, [projectId, tab])
+  const items = [
+    { id: 'tasks' as const, label: 'Tasks', icon: KanbanSquare },
+    { id: 'repos' as const, label: 'Repos', icon: GitBranch }
+  ]
+  return (
+    <div className="flex shrink-0 items-center gap-1 border-b border-line px-4 pt-1.5">
+      {items.map(({ id, label, icon: Icon }) => (
+        <button
+          key={id}
+          onClick={() => setProjectTab(projectId, id)}
+          className={cn(
+            '-mb-px flex items-center gap-1.5 border-b-2 px-3 py-1.5 text-[12.5px] font-medium transition-colors',
+            tab === id ? 'border-accent text-fg' : 'border-transparent text-muted hover:text-fg'
+          )}
+        >
+          <Icon size={13} /> {label}
+          {id === 'repos' && attention > 0 && (
+            <span className="rounded-full bg-waiting/20 px-1.5 text-[10px] leading-4 text-waiting">{attention}</span>
+          )}
+        </button>
+      ))}
     </div>
   )
 }

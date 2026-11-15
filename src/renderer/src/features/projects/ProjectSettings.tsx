@@ -240,7 +240,7 @@ function SettingsBody({ project, onClose }: { project: Project; onClose: () => v
           <div className="flex gap-2">
             <Button
               variant="secondary"
-              onClick={() => setDraft((d) => ({ ...d, settings: structuredClone(DEFAULT_SETTINGS) }))}
+              onClick={() => setDraft((d) => ({ ...d, settings: { ...structuredClone(DEFAULT_SETTINGS), repos: d.settings.repos } }))}
             >
               Reset agents to defaults
             </Button>

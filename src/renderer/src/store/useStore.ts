@@ -35,6 +35,8 @@ export interface PendingMove {
   reason: 'running' | 'unapplied'
 }
 
+export type ProjectTab = 'tasks' | 'repos'
+
 interface State {
   ready: boolean
   projects: Project[]
@@ -49,6 +51,10 @@ interface State {
   applyTaskId: string | null
   pendingMove: PendingMove | null
 
+  projectTab: Record<string, ProjectTab>
+  /** Repos needing attention (dirty or unpushed) per project, for the tab badge. */
+  repoAttention: Record<string, number>
+
   terminalOpen: boolean
   terminalHeight: number
   /** Extra terminal tabs (worktrees) per project, in addition to the project root tab. */
@@ -57,6 +63,7 @@ interface State {
 
   init(): Promise<void>
   setActiveProject(id: string): void
+  setProjectTab(projectId: string, tab: ProjectTab): void
   createProject(): Promise<void>
   updateProject(p: Project): Promise<void>
   removeProject(id: string): Promise<void>
@@ -95,6 +102,8 @@ export const useStore = create<State>((set, get) => ({
   paletteOpen: false,
   applyTaskId: null,
   pendingMove: null,
+  projectTab: load<Record<string, ProjectTab>>('projectTab', {}),
+  repoAttention: {},
   terminalOpen: load('terminalOpen', true),
   terminalHeight: load('terminalHeight', 260),
   extraTerminals: {},
@@ -134,6 +143,12 @@ export const useStore = create<State>((set, get) => ({
   setActiveProject(id) {
     save('activeProject', id)
     set({ activeProjectId: id, selectedTaskId: null, settingsOpen: false })
+  },
+
+  setProjectTab(projectId, tab) {
+    const next = { ...get().projectTab, [projectId]: tab }
+    save('projectTab', next)
+    set({ projectTab: next })
   },
 
   async createProject() {
