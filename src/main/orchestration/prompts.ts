@@ -1,4 +1,7 @@
+import { existsSync, readdirSync } from 'node:fs'
+import { join } from 'node:path'
 import { TIERS, type AgentConfig, type Task, type Tier } from '@shared/types'
+import type { RepoOverview } from '../git/repos'
 
 export const ORCHESTRATOR_SCHEMA = {
   type: 'object',
@@ -67,6 +70,24 @@ function taskBlock(task: Task): string {
   return `<task>\nTitle: ${task.title}\n\n${task.description.trim() || '(no description)'}\n</task>${imagesBlock((task.attachments ?? []).map((a) => a.path))}`
 }
 
+/** Where a task's work goes, for workers and reviewers. */
+export interface RepoContext {
+  repo: string
+  branch: string | null
+  /** The other visible repositories of the project. */
+  others: string[]
+  /** The repository was created for this task and is empty. */
+  isNew?: boolean
+}
+
+function repoBlock(ctx?: RepoContext | null): string {
+  if (!ctx || !ctx.repo || ctx.repo === '.') return ''
+  const others = ctx.others.filter((o) => o !== ctx.repo)
+  return `\n<repository>
+You work only in repository \`${ctx.repo}\` (a subfolder of the project folder). Your worktree is a checkout of that repository on branch \`${ctx.branch ?? 'unknown'}\`; everything you change is committed there and later merged into that repository's main branch. ${others.length ? `Other repositories in this project (${others.join(', ')}) are changed in separate tasks or not at all` : 'There are no other repositories in this project to change'} — do not try to edit them or reach outside your worktree.${ctx.isNew ? '\nThis repository was just created for this task and is empty (one initial commit, no remote). Set up the whole project structure yourself.' : ''}
+</repository>\n`
+}
+
 function followup(feedback?: string, images?: string[]): string {
   const imgs = imagesBlock(images ?? [], FOLLOWUP_IMAGES_LABEL)
   if (!feedback && !imgs) return ''
@@ -98,11 +119,11 @@ and how to verify the result (tests or commands to run).
 ${ORCHESTRATOR_ASK}`
 }
 
-export function workerPrompt(task: Task, plan: OrchestratorPlan | null, feedback?: string, feedbackImages?: string[]): string {
+export function workerPrompt(task: Task, plan: OrchestratorPlan | null, feedback?: string, feedbackImages?: string[], repoCtx?: RepoContext | null): string {
   return `You are a coding agent working in a dedicated git worktree for this task.
 Make the changes directly in the files. Do not commit, do not switch branches, and do not
 push. Your changes are committed automatically and then reviewed.
-
+${repoBlock(repoCtx)}
 ${taskBlock(task)}${followup(feedback, feedbackImages)}
 ${plan ? `\n<plan from="orchestrator">\n${plan.instructions}\n</plan>\n` : ''}
 ${WORKER_ASK}
@@ -111,8 +132,8 @@ When you are done, reply with a short summary of what you changed and how you ve
 }
 
 /** Prefixes a prompt with task context for a worker that switched provider and has no session to resume. */
-export function switchedProviderPrompt(task: Task, prompt: string): string {
-  return `${workerPrompt(task, null)}
+export function switchedProviderPrompt(task: Task, prompt: string, repoCtx?: RepoContext | null): string {
+  return `${workerPrompt(task, null, undefined, undefined, repoCtx)}
 
 Note: a different agent already started on this task. Its work is committed in this worktree; check \`git log\` and \`git diff\` to see what exists before continuing.
 
@@ -136,7 +157,8 @@ export function humanFeedbackPrompt(
   task: Task,
   comment: string,
   ctx: { applied: boolean; resumed: boolean },
-  images?: string[]
+  images?: string[],
+  repoCtx?: RepoContext | null
 ): string {
   const notes = [
     ctx.applied
@@ -147,7 +169,7 @@ export function humanFeedbackPrompt(
   return `The user followed up on the task below and asks for the following:
 
 ${taskBlock(task)}
-${notes.length ? `\n${notes.join('\n')}\n` : ''}
+${repoBlock(repoCtx)}${notes.length ? `\n${notes.join('\n')}\n` : ''}
 ${comment}${imagesBlock(images ?? [], FOLLOWUP_IMAGES_LABEL)}
 
 ${WORKER_ASK}
@@ -187,12 +209,13 @@ export function reviewerPrompt(
   workerSummary: string,
   feedback?: string,
   applied?: boolean,
-  feedbackImages?: string[]
+  feedbackImages?: string[],
+  repoCtx?: RepoContext | null
 ): string {
   const clipped = diff.length > MAX_DIFF ? `${diff.slice(0, MAX_DIFF)}\n… (diff truncated; read the files for the rest)` : diff
   return `You are a senior code reviewer. Review the changes a worker made for the task below.
 You can read files in the repository (this is the task's worktree) for context.
-
+${repoBlock(repoCtx)}
 ${taskBlock(task)}${followup(feedback, feedbackImages)}
 ${applied ? '\nThe original task is already on main; this diff only contains the follow-up changes. Review it against the follow-up request.\n' : ''}
 <worker_summary>
@@ -212,7 +235,7 @@ preferences. Each comment must be specific and actionable (file, problem, fix).`
 // ---------- multi-repo dispatch ----------
 
 /** Structured output of the orchestrator when the project folder holds several repos. */
-export function dispatchSchema(repos: string[]) {
+export function dispatchSchema() {
   return {
     type: 'object',
     properties: {
@@ -223,14 +246,15 @@ export function dispatchSchema(repos: string[]) {
         items: {
           type: 'object',
           properties: {
-            repo: { type: 'string', enum: repos },
+            repo: { type: 'string', description: 'Path of an existing repository from the list, or of the new repository to create.' },
+            newRepo: { type: 'boolean', description: 'true only when this assignment creates a new repository.' },
             title: { type: 'string', description: 'Short task title for this repository (max ~8 words).' },
             tier: { type: 'string', enum: TIERS.map((t) => t.id) },
             workerIndex: { type: 'integer', minimum: 0 },
             summary: { type: 'string', description: 'One sentence: what changes in this repository.' },
             instructions: { type: 'string', description: 'Self-contained step-by-step instructions for the worker in this repository.' }
           },
-          required: ['repo', 'title', 'tier', 'workerIndex', 'summary', 'instructions'],
+          required: ['repo', 'newRepo', 'title', 'tier', 'workerIndex', 'summary', 'instructions'],
           additionalProperties: false
         }
       },
@@ -243,6 +267,8 @@ export function dispatchSchema(repos: string[]) {
 
 export interface RepoAssignment {
   repo: string
+  /** The repository does not exist yet and is created before the task starts. */
+  newRepo: boolean
   title: string
   tier: Tier
   workerIndex: number
@@ -259,7 +285,7 @@ export interface DispatchPlan {
 
 export function dispatchPrompt(
   task: Task,
-  repos: string[],
+  repos: RepoOverview[],
   workers: AgentConfig[],
   feedback?: string,
   feedbackImages?: string[]
@@ -271,7 +297,10 @@ export function dispatchPrompt(
   return `You are the orchestrator of a team of coding agents. You do not write code yourself.
 The current directory is a project folder that is not itself a git repository. It contains
 these git repositories (paths relative to the current directory):
-${repos.map((r) => `  - ${r}`).join('\n')}
+<repositories>
+${repos.length ? repos.map(overviewLine).join('\n') : '(none: the project folder contains no repository yet)'}
+</repositories>
+Hidden repositories are deliberately left out of this list and must not be changed.
 
 Find out which of them this task needs to change. Use the project instructions (AGENTS.md /
 CLAUDE.md) when they describe the structure; otherwise look at each repository's README,
@@ -297,7 +326,23 @@ When repositories depend on each other (API and its clients, shared types, event
 versions), spell out the shared contract (endpoints, payload shapes, field names) identically
 in every assignment that depends on it.
 
+Creating a new repository: only when the task clearly needs a new codebase that does not
+belong in any existing repository (e.g. a new mobile app or a new service), add an assignment
+with "newRepo": true and "repo" set to a short kebab-case folder name directly in the project
+folder (e.g. "mobile-app"). It is created as a local git repository with one empty initial
+commit on "main" and no remote, so its instructions must include the scaffolding (README,
+manifest, .gitignore, basic structure). Spell out the contracts shared with other repositories
+as above. For existing repositories "newRepo" must be false. If it is unclear whether a new
+repository is wanted or what it should be called, ask via "question" instead.
+
 ${ORCHESTRATOR_ASK}`
+}
+
+function overviewLine(r: RepoOverview): string {
+  const parts = [`branch ${r.branch ?? 'unknown'}`, r.origin ? `origin ${r.origin}` : 'no origin']
+  if (!r.hasCommits) parts.push('no commits yet')
+  if (r.manifests.length) parts.push(`manifests: ${r.manifests.join(', ')}`)
+  return `- ${r.path} — ${parts.join(', ')}${r.description ? ` — "${r.description}"` : ''}`
 }
 
 /** The description of a task split off from a multi-repo task. */
@@ -305,24 +350,60 @@ export function repoTaskDescription(parent: Task, a: RepoAssignment, others: str
   return `${a.instructions.trim()}
 
 ---
-Part of "${parent.title}" (repository: ${a.repo}).${others.length ? ` Other repositories (${others.join(', ')}) are changed in separate tasks.` : ''}
+Part of "${parent.title}" (repository: ${a.repo}${a.newRepo ? ', new' : ''}).${others.length ? ` Other repositories (${others.join(', ')}) are changed in separate tasks.` : ''}
 
 Original request:
 ${parent.description.trim() || parent.title}`
 }
 
-/** Keeps assignments for known repos only, one per repo (the first wins). */
-export function parseDispatch(res: { structured: unknown; finalText: string }, repos: string[]): DispatchPlan {
+const NEW_REPO_PATH = /^[A-Za-z0-9][A-Za-z0-9._-]*(\/[A-Za-z0-9][A-Za-z0-9._-]*)*$/
+
+function validNewRepo(path: string, repos: string[], opts: { projectPath?: string; hidden?: string[] }): boolean {
+  if (!NEW_REPO_PATH.test(path) || path.split('/').some((p) => p === '..' || p === '.git')) return false
+  if ((opts.hidden ?? []).includes(path)) return false
+  const known = [...repos, ...(opts.hidden ?? [])]
+  if (known.some((r) => path === r || path.startsWith(`${r}/`) || r.startsWith(`${path}/`))) return false
+  if (opts.projectPath) {
+    const abs = join(opts.projectPath, path)
+    if (existsSync(abs)) {
+      try {
+        if (readdirSync(abs).length) return false
+      } catch {
+        return false
+      }
+    }
+    // A parent folder that is already inside some repo cannot host a new one.
+    let parent = path
+    while (parent.includes('/')) {
+      parent = parent.slice(0, parent.lastIndexOf('/'))
+      if (existsSync(join(opts.projectPath, parent, '.git'))) return false
+    }
+  }
+  return true
+}
+
+/**
+ * Keeps assignments for known repos, or for valid new repos, one per repo (the first wins).
+ * `repos` are the visible repos; hidden ones are never accepted.
+ */
+export function parseDispatch(
+  res: { structured: unknown; finalText: string },
+  repos: string[],
+  opts: { projectPath?: string; hidden?: string[] } = {}
+): DispatchPlan {
   const s = (res.structured ?? extractJson(res.finalText)) as Partial<DispatchPlan> | null
   const seen = new Set<string>()
   const assignments: DispatchPlan['assignments'] = []
   for (const raw of Array.isArray(s?.assignments) ? s.assignments : []) {
     const a = (raw ?? {}) as Partial<DispatchPlan['assignments'][number]>
-    const repoPath = typeof a.repo === 'string' ? a.repo.trim().replace(/^\.\//, '').replace(/\/+$/, '') : ''
-    if (!repos.includes(repoPath) || seen.has(repoPath) || typeof a.instructions !== 'string' || !a.instructions.trim()) continue
+    const repoPath = typeof a.repo === 'string' ? a.repo.trim().replace(/^(\.\/)+/, '').replace(/\/+$/, '') : ''
+    if (seen.has(repoPath) || typeof a.instructions !== 'string' || !a.instructions.trim()) continue
+    const existing = repos.includes(repoPath)
+    if (!existing && !(a.newRepo === true && validNewRepo(repoPath, repos, opts))) continue
     seen.add(repoPath)
     assignments.push({
       repo: repoPath,
+      newRepo: !existing,
       title: typeof a.title === 'string' ? a.title : '',
       tier: TIERS.some((t) => t.id === a.tier) ? (a.tier as Tier) : 'standard',
       workerIndex: Number(a.workerIndex ?? -1),

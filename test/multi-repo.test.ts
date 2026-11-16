@@ -13,10 +13,10 @@ import { initDb, getDb } from '../src/main/db'
 import * as repo from '../src/main/repo'
 import { getAdapter } from '../src/main/agents/registry'
 import { initAttachments } from '../src/main/attachments'
-import { repoRoot, taskTargets } from '../src/main/git/repos'
+import { describeRepos, repoRoot, taskTargets } from '../src/main/git/repos'
 import { projectInstructions } from '../src/main/orchestration/context'
 import { isRunning, startTask } from '../src/main/orchestration/pipeline'
-import { parseDispatch } from '../src/main/orchestration/prompts'
+import { dispatchPrompt, parseDispatch } from '../src/main/orchestration/prompts'
 
 const sh = (cwd: string, ...args: string[]) => execFileSync('git', args, { cwd, encoding: 'utf8' }).trim()
 const initRepo = (dir: string) => {
@@ -90,19 +90,22 @@ describe('task targets', () => {
     initRepo(join(dir, 'single'))
     expect(await taskTargets(join(dir, 'single'))).toEqual({ kind: 'single', repo: '.' })
   })
-  it('lists repos of a plain folder, uses a lone repo directly, and reports none', async () => {
+  it('lists repos of a plain folder, also a lone repo or none, for the orchestrator to decide', async () => {
     expect(await taskTargets(root)).toEqual({ kind: 'multi', repos: ['api', 'web'] })
     mkdirSync(join(dir, 'one'))
     initRepo(join(dir, 'one', 'svc'))
-    expect(await taskTargets(join(dir, 'one'))).toEqual({ kind: 'single', repo: 'svc' })
+    expect(await taskTargets(join(dir, 'one'))).toEqual({ kind: 'multi', repos: ['svc'] })
     mkdirSync(join(dir, 'empty'))
-    expect(await taskTargets(join(dir, 'empty'))).toEqual({ kind: 'none' })
+    expect(await taskTargets(join(dir, 'empty'))).toEqual({ kind: 'multi', repos: [] })
+  })
+  it('excludes hidden repos', async () => {
+    expect(await taskTargets(root, { hidden: ['web'] })).toEqual({ kind: 'multi', repos: ['api'] })
   })
   it('ignores repos nested inside other repos as task targets', async () => {
     mkdirSync(join(dir, 'nested'))
     initRepo(join(dir, 'nested', 'api'))
     initRepo(join(dir, 'nested', 'api', 'sub'))
-    expect(await taskTargets(join(dir, 'nested'))).toEqual({ kind: 'single', repo: 'api' })
+    expect(await taskTargets(join(dir, 'nested'))).toEqual({ kind: 'multi', repos: ['api'] })
   })
   it('resolves repo roots', () => {
     expect(repoRoot('/p', null)).toBe('/p')
@@ -133,6 +136,44 @@ describe('parseDispatch', () => {
   })
 })
 
+describe('parseDispatch new repositories', () => {
+  const parse = (repoPath: string, extra: Record<string, unknown> = {}, opts: { projectPath?: string; hidden?: string[] } = { projectPath: root, hidden: ['secret'] }) =>
+    parseDispatch({ structured: { summary: '', assignments: [assignment(repoPath, { newRepo: true, ...extra })] }, finalText: '' }, ['api', 'web'], opts).assignments
+  it('accepts a new kebab-case folder', () => {
+    expect(parse('mobile').map((a) => [a.repo, a.newRepo])).toEqual([['mobile', true]])
+    expect(parse('./mobile-app/').map((a) => a.repo)).toEqual(['mobile-app'])
+  })
+  it('rejects unsafe or conflicting paths', () => {
+    for (const bad of ['../x', '/abs', '.dot', 'a/../b', 'api/sub', 'secret', 'with space', '']) expect(parse(bad), bad).toEqual([])
+    mkdirSync(join(root, 'full'))
+    writeFileSync(join(root, 'full', 'f.txt'), 'x')
+    expect(parse('full')).toEqual([])
+    mkdirSync(join(root, 'emptydir'))
+    expect(parse('emptydir')).toHaveLength(1)
+  })
+  it('requires newRepo for unknown paths and normalizes it for existing repos', () => {
+    expect(parse('mobile', { newRepo: false })).toEqual([])
+    expect(parse('api').map((a) => [a.repo, a.newRepo])).toEqual([['api', false]])
+  })
+})
+
+describe('repo overview', () => {
+  it('describes repos and lands in the dispatch prompt without hidden repos', async () => {
+    writeFileSync(join(root, 'api', 'package.json'), JSON.stringify({ name: 'api', description: 'The API server' }))
+    sh(join(root, 'web'), 'remote', 'add', 'origin', 'git@example.com:x/web.git')
+    const overview = await describeRepos(root, ['api', 'web', 'missing'])
+    expect(overview[0]).toMatchObject({ path: 'api', branch: 'main', origin: null, hasCommits: true, manifests: ['package.json'], description: 'The API server' })
+    expect(overview[1]).toMatchObject({ origin: 'git@example.com:x/web.git' })
+    expect(overview[2]).toMatchObject({ branch: null, hasCommits: false, description: null })
+    const task = { title: 'T', description: 'd', attachments: [] } as unknown as Task
+    const prompt = dispatchPrompt(task, overview.slice(0, 2), [])
+    expect(prompt).toContain('- api — branch main, no origin, manifests: package.json — "The API server"')
+    expect(prompt).toContain('origin git@example.com:x/web.git')
+    expect(prompt).not.toContain('secret')
+    expect(dispatchPrompt(task, [], [])).toContain('(none')
+  })
+})
+
 describe('workspace instructions', () => {
   const ws = { claudeMd: 'ws claude', agentsMd: 'ws agents', isGitRepo: false }
   const none = { claudeMd: null, agentsMd: null, isGitRepo: true }
@@ -156,7 +197,8 @@ describe('multi-repo pipeline', () => {
     const dispatch = calls[0]
     expect(dispatch.cwd).toBe(root)
     expect(dispatch.readOnly).toBe(true)
-    expect(dispatch.prompt).toContain('  - api\n  - web')
+    expect(dispatch.prompt).toContain('- api — branch main')
+    expect(dispatch.prompt).toContain('- web — branch main')
 
     const done = repo.getTask(parent.id)
     expect(done.column).toBe('done')
@@ -206,13 +248,67 @@ describe('multi-repo pipeline', () => {
     expect(t.repo).toBeNull()
   })
 
-  it('fails clearly in a folder without any repo', async () => {
+  it('creates a new repository next to an existing one and runs a worker in each', async () => {
+    dispatchAnswer = { summary: 'API and mobile', assignments: [assignment('api'), assignment('mobile', { newRepo: true })] }
+    const parent = repo.createTask({ projectId: project.id, title: 'Add mobile', description: 'Add a mobile client' })
+    startTask(parent.id)
+    const tasks = await settle()
+
+    expect(sh(join(root, 'mobile'), 'rev-parse', '--abbrev-ref', 'HEAD')).toBe('main')
+    expect(sh(join(root, 'mobile'), 'rev-list', '--count', 'HEAD')).toBe('1')
+    expect(sh(join(root, 'mobile'), 'remote')).toBe('')
+    expect(repo.getProject(project.id).settings.repos).toContain('mobile')
+    expect(repo.getTask(parent.id).statusText).toContain('mobile (new)')
+
+    const children = tasks.filter((t) => t.parentId === parent.id).sort((a, b) => a.repo!.localeCompare(b.repo!))
+    expect(children.map((c) => [c.repo, c.runState])).toEqual([['api', 'waiting'], ['mobile', 'waiting']])
+    expect(children[1].description).toContain('(repository: mobile, new)')
+    for (const c of children) expect(c.worktreePath).toBe(join(root, c.repo!, '.aide', 'worktrees', c.id))
+    const workers = calls.filter((c) => !c.readOnly)
+    const mobile = workers.find((c) => c.cwd === children[1].worktreePath)!
+    expect(mobile.prompt).toContain('<repository>')
+    expect(mobile.prompt).toContain('only in repository `mobile`')
+    expect(mobile.prompt).toContain('just created')
+    expect(mobile.prompt).toContain('(api)')
+    const api = workers.find((c) => c.cwd === children[0].worktreePath)!
+    expect(api.prompt).toContain('only in repository `api`')
+    expect(api.prompt).not.toContain('just created')
+  })
+
+  it('does not offer or accept hidden repos', async () => {
+    repo.updateProject(project.id, { settings: { ...project.settings, hiddenRepos: ['web'] } })
+    dispatchAnswer = { summary: 's', assignments: [assignment('web')] }
+    const task = repo.createTask({ projectId: project.id, title: 'x', description: '' })
+    startTask(task.id)
+    await settle()
+    expect(calls[0].prompt).not.toContain('- web')
+    expect(repo.getTask(task.id).statusText).toContain('did not pick any repository')
+  })
+
+  it('continues in a lone repo after one orchestrator run', async () => {
+    const solo = join(dir, 'solo')
+    mkdirSync(solo)
+    initRepo(join(solo, 'svc'))
+    const p = repo.createProject('solo', solo)
+    repo.updateProject(p.id, { settings: { ...p.settings, repos: ['svc'] } })
+    dispatchAnswer = { summary: 's', assignments: [assignment('svc')] }
+    const task = repo.createTask({ projectId: p.id, title: 'x', description: '' })
+    startTask(task.id)
+    for (let i = 0; i < 200 && (isRunning(task.id) || repo.getTask(task.id).runState !== 'waiting'); i++) await new Promise((r) => setTimeout(r, 25))
+    const t = repo.getTask(task.id)
+    expect([t.repo, t.runState]).toEqual(['svc', 'waiting'])
+    expect(calls.filter((c) => c.readOnly && (c.jsonSchema as any)?.properties?.assignments)).toHaveLength(1)
+    expect(calls.filter((c) => (c.jsonSchema as any)?.properties?.instructions && !(c.jsonSchema as any)?.properties?.assignments)).toHaveLength(0)
+  })
+
+  it('fails clearly in a folder without any repo when nothing is picked or created', async () => {
+    dispatchAnswer = { summary: 'no repo', assignments: [] }
     const empty = join(dir, 'empty')
     mkdirSync(empty)
     const p = repo.createProject('empty', empty)
     const task = repo.createTask({ projectId: p.id, title: 'x', description: '' })
     startTask(task.id)
     for (let i = 0; i < 100 && (isRunning(task.id) || repo.getTask(task.id).runState === 'running'); i++) await new Promise((r) => setTimeout(r, 20))
-    expect(repo.getTask(task.id).statusText).toContain('No git repository found')
+    expect(repo.getTask(task.id).statusText).toContain('did not pick any repository')
   })
 })

@@ -58,14 +58,21 @@ holds several repos (say `api/`, `web/`, `mobile/`, found 1 level deep by defaul
 starts with the orchestrator, which reads the folder's `AGENTS.md` / `CLAUDE.md` (or the repos
 themselves) to work out which repos need changes:
 
-- One repo: the task continues in that repo as usual.
+- One repo (an existing one, or a newly created one): the task continues in that repo as usual.
 - Several: aide creates one task per repo, each with its own worktree and the worker the
   orchestrator picked, and starts them side by side. The original card moves to Done as their
   parent. Shared contracts (endpoints, payloads) are written into every repo task that needs
   them, and each repo task is reviewed and applied on its own.
 
-A folder with a single repo inside uses that repo directly. Workers in a sub-repo also get the
-project folder's `AGENTS.md` / `CLAUDE.md`.
+The orchestrator is given an overview of every visible repo (branch, origin, manifests, short
+description). Repos you hide in the Repos tab are left out and never changed. Each worker and
+reviewer is told which repo its worktree belongs to and that it must not touch the others.
+When a task needs a codebase that fits no existing repo (a new mobile app, a new service), the
+orchestrator can create one: a new folder in the project with a local git repo, one empty
+initial commit on `main` and no remote. Add an `origin` before pushing. If it is unclear
+whether a new repo is wanted, the orchestrator asks you. A project folder that is itself a git
+repo is used directly. Workers in a sub-repo also get the project folder's `AGENTS.md` /
+`CLAUDE.md`.
 
 Manual drag & drop is always allowed. Dragging a running task out of In Progress stops its
 agents, and dropping a task with unapplied changes into Done asks what to do with them.

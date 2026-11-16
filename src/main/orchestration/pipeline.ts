@@ -1,11 +1,11 @@
-import { existsSync } from 'node:fs'
+import { existsSync, mkdirSync } from 'node:fs'
 import { TIERS, repoScanDepth, type AgentConfig, type AgentEvent, type AgentRole, type Project, type Task, type Tier } from '@shared/types'
 import { fallbackAgent, isUsageLimitError } from '../agents/fallback'
 import { getAdapter } from '../agents/registry'
 import type { AgentProcess, AgentResult, AgentRunOptions } from '../agents/types'
 import { copyAttachments } from '../attachments'
-import { repoRoot, taskTargets } from '../git/repos'
-import { commitAll, createWorktree, diffSummary, fullDiff, mergeMainIntoWorktree } from '../git/worktrees'
+import { describeRepos, repoRoot, scanRepos, taskTargets } from '../git/repos'
+import { commitArgs, commitAll, createWorktree, diffSummary, fullDiff, git, mergeMainIntoWorktree } from '../git/worktrees'
 import * as repo from '../repo'
 import { setKeepAwake } from '../sleepGuard'
 import { loadProjectContext, projectInstructions } from './context'
@@ -29,6 +29,7 @@ import {
   repoTaskDescription,
   workerPrompt,
   type DispatchPlan,
+  type RepoContext,
   type OrchestratorPlan,
   type ReviewResult
 } from './prompts'
@@ -109,10 +110,10 @@ async function runAgent(
   task: Task,
   role: AgentRole,
   agent: AgentConfig,
-  opts: Omit<AgentRunOptions, 'model'> & { note?: string; systemAppendFor?: (a: AgentConfig) => string }
+  opts: Omit<AgentRunOptions, 'model'> & { note?: string; systemAppendFor?: (a: AgentConfig) => string; repoCtx?: RepoContext | null }
 ): Promise<{ res: AgentResult; agent: AgentConfig; interrupted?: boolean }> {
   const switchTo = (to: AgentConfig, note: string): AgentConfig => {
-    const prompt = opts.resumeSessionId ? switchedProviderPrompt(task, opts.prompt) : opts.prompt
+    const prompt = opts.resumeSessionId ? switchedProviderPrompt(task, opts.prompt, opts.repoCtx) : opts.prompt
     opts = {
       ...opts,
       prompt,
@@ -164,11 +165,11 @@ async function runOnce(
   task: Task,
   role: AgentRole,
   agent: AgentConfig,
-  opts: Omit<AgentRunOptions, 'model'> & { note?: string; systemAppendFor?: (a: AgentConfig) => string }
+  opts: Omit<AgentRunOptions, 'model'> & { note?: string; systemAppendFor?: (a: AgentConfig) => string; repoCtx?: RepoContext | null }
 ): Promise<{ res: AgentResult; runId: string; interrupted?: boolean }> {
   if (ctl.cancelled) throw new CancelledError()
   const run = repo.createRun({ taskId: task.id, role, provider: agent.provider, model: agent.model })
-  const { note, systemAppendFor: _unused, ...agentOpts } = opts
+  const { note, systemAppendFor: _unused, repoCtx: _ctx, ...agentOpts } = opts
   if (note) repo.addRunEvent(run.id, task.id, { type: 'system', text: note })
   const who = `${roleTitle(role)} · ${label(agent)}`
   let lastStatusAt = 0
@@ -279,15 +280,14 @@ async function runPipeline(ctl: Control, taskId: string, opts: StartOptions): Pr
     // A new task first needs a repo. In a folder of several repos the orchestrator picks them,
     // and splits the task into one task per repo when it needs more than one.
     let dispatched: OrchestratorPlan | null = null
+    let visibleRepos: string[] | null = null
+    let createdRepo = false
     if (!task.repo) {
-      const depth = repoScanDepth(project.settings)
-      const targets = await taskTargets(project.path, depth)
-      if (targets.kind === 'none') {
-        throw new Error(`No git repository found in the project folder (searched ${depth} ${depth === 1 ? 'level' : 'levels'} deep). Initialize git in Project settings, raise the search depth in Project settings → Repositories, or add repositories to the folder.`)
-      }
+      const targets = await taskTargets(project.path, { hidden: project.settings.hiddenRepos ?? [], depth: repoScanDepth(project.settings) })
       if (targets.kind === 'single') {
         task = repo.updateTask(taskId, { repo: targets.repo })
       } else {
+        visibleRepos = targets.repos
         const result = await dispatchTask(ctl, task, project, targets.repos, images, opts)
         if ('needsInput' in result) {
           finishNeedsInput(taskId, result.needsInput)
@@ -296,6 +296,7 @@ async function runPipeline(ctl: Control, taskId: string, opts: StartOptions): Pr
         if (result.split) return
         task = result.task
         dispatched = result.plan
+        createdRepo = result.created
       }
     }
 
@@ -306,6 +307,13 @@ async function runPipeline(ctl: Control, taskId: string, opts: StartOptions): Pr
       task = repo.updateTask(taskId, { worktreePath: wt.path, branch: wt.branch })
     }
     const cwd = task.worktreePath!
+    if (!visibleRepos) {
+      const t = await taskTargets(project.path, { hidden: project.settings.hiddenRepos ?? [], depth: repoScanDepth(project.settings) }).catch(() => null)
+      visibleRepos = t?.kind === 'multi' ? t.repos : []
+    }
+    const repoCtx: RepoContext | null = task.repo && task.repo !== '.'
+      ? { repo: task.repo, branch: task.branch, others: visibleRepos.filter((r) => r !== task.repo), isNew: createdRepo || (await isFreshRepo(repoPath)) }
+      : null
     const ctx = await loadProjectContext(repoPath)
     const workspace = repoPath !== project.path ? await loadProjectContext(project.path) : null
     const instructionsFor = (a: AgentConfig) => projectInstructions(a.provider, ctx, cwd, workspace)
@@ -330,13 +338,13 @@ async function runPipeline(ctl: Control, taskId: string, opts: StartOptions): Pr
     } else if (opts.feedback && previous) {
       worker = previous.worker
       sessionId = previous.sessionId
-      prompt = humanFeedbackPrompt(task, opts.feedback, { applied: wasApplied, resumed: !!previous.sessionId }, opts.feedbackImages)
+      prompt = humanFeedbackPrompt(task, opts.feedback, { applied: wasApplied, resumed: !!previous.sessionId }, opts.feedbackImages, repoCtx)
     } else if (dispatched) {
       worker = pickWorker(agents.workers, dispatched.tier, dispatched.workerIndex).worker
-      prompt = workerPrompt(task, dispatched, opts.feedback, opts.feedbackImages)
+      prompt = workerPrompt(task, dispatched, opts.feedback, opts.feedbackImages, repoCtx)
     } else if (opts.workerIndex !== undefined && agents.workers[opts.workerIndex]) {
       worker = agents.workers[opts.workerIndex]
-      prompt = workerPrompt(task, null, opts.feedback, opts.feedbackImages)
+      prompt = workerPrompt(task, null, opts.feedback, opts.feedbackImages, repoCtx)
     } else {
       const { res } = await runAgent(ctl, task, 'orchestrator', agents.orchestrator, {
         cwd,
@@ -359,7 +367,7 @@ async function runPipeline(ctl: Control, taskId: string, opts: StartOptions): Pr
         type: 'system',
         text: `Plan: ${plan.summary}\nTier: ${plan.tier} → ${label(worker)}`
       })
-      prompt = workerPrompt(task, plan, opts.feedback, opts.feedbackImages)
+      prompt = workerPrompt(task, plan, opts.feedback, opts.feedbackImages, repoCtx)
     }
 
     const takeSteering = (): string => {
@@ -379,6 +387,7 @@ async function runPipeline(ctl: Control, taskId: string, opts: StartOptions): Pr
         systemAppend: instructionsFor(worker),
         systemAppendFor: instructionsFor,
         resumeSessionId: sessionId,
+        repoCtx,
         note: opts.feedback && fixes === 0 ? `You: ${opts.feedback}${opts.feedbackImages?.length ? `\n📎 ${opts.feedbackImages.length} image(s) attached` : ''}` : undefined
       })
       const res = ran.res
@@ -408,7 +417,7 @@ async function runPipeline(ctl: Control, taskId: string, opts: StartOptions): Pr
       const review = parseReview(
         (await runAgent(ctl, task, 'reviewer', agents.reviewer, {
           cwd,
-          prompt: reviewerPrompt(task, await fullDiff(repoPath, cwd), res.finalText, opts.feedback, wasApplied, opts.feedbackImages),
+          prompt: reviewerPrompt(task, await fullDiff(repoPath, cwd), res.finalText, opts.feedback, wasApplied, opts.feedbackImages, repoCtx),
           images,
           systemAppend: instructionsFor(agents.reviewer),
           systemAppendFor: instructionsFor,
@@ -455,31 +464,39 @@ async function dispatchTask(
   repos: string[],
   images: string[],
   opts: StartOptions
-): Promise<{ needsInput: string } | { split: true } | { split: false; task: Task; plan: OrchestratorPlan }> {
+): Promise<{ needsInput: string } | { split: true } | { split: false; task: Task; plan: OrchestratorPlan; created: boolean }> {
   const { agents } = project.settings
   const rootCtx = await loadProjectContext(project.path)
   const instructionsFor = (a: AgentConfig) => projectInstructions(a.provider, rootCtx, project.path)
   setStatus(task.id, `Orchestrator · ${label(agents.orchestrator)} is choosing repositories…`)
   const { res } = await runAgent(ctl, task, 'orchestrator', agents.orchestrator, {
     cwd: project.path,
-    prompt: dispatchPrompt(task, repos, agents.workers, opts.feedback, opts.feedbackImages),
+    prompt: dispatchPrompt(task, await describeRepos(project.path, repos), agents.workers, opts.feedback, opts.feedbackImages),
     images,
     systemAppend: instructionsFor(agents.orchestrator),
     systemAppendFor: instructionsFor,
-    jsonSchema: dispatchSchema(repos),
+    jsonSchema: dispatchSchema(),
     readOnly: true
   })
-  const plan = parseDispatch(res, repos)
+  const plan = parseDispatch(res, repos, { projectPath: project.path, hidden: project.settings.hiddenRepos ?? [] })
   const runId = repo.listRuns(task.id).at(-1)!.id
   if (plan.question) {
     repo.addRunEvent(runId, task.id, { type: 'system', text: `Question for you: ${plan.question}` })
     return { needsInput: plan.question }
   }
   if (!plan.assignments.length) {
-    throw new Error(`Orchestrator did not pick any repository for this task${plan.summary ? `: ${plan.summary}` : ''}`.slice(0, 300))
+    throw new Error(`Orchestrator did not pick any repository for this task (and did not create a new one)${plan.summary ? `: ${plan.summary}` : ''}`.slice(0, 300))
+  }
+  for (const a of plan.assignments.filter((x) => x.newRepo)) {
+    try {
+      await createRepository(project, a.repo)
+    } catch (e) {
+      throw new Error(`Could not create repository ${a.repo}: ${e instanceof Error ? e.message : String(e)}`.slice(0, 300))
+    }
+    repo.addRunEvent(runId, task.id, { type: 'system', text: `Created new repository ${a.repo} (local only, no remote — add origin before pushing)` })
   }
   const describe = (a: DispatchPlan['assignments'][number], worker: AgentConfig) =>
-    `${a.repo}: ${a.summary || a.title} (tier: ${a.tier} → ${label(worker)})`
+    `${a.repo}${a.newRepo ? ' (new)' : ''}: ${a.summary || a.title} (tier: ${a.tier} → ${label(worker)})`
 
   if (plan.assignments.length === 1) {
     const a = plan.assignments[0]
@@ -488,7 +505,8 @@ async function dispatchTask(
     return {
       split: false,
       task: repo.updateTask(task.id, { repo: a.repo }),
-      plan: { tier: a.tier, workerIndex: a.workerIndex, summary: a.summary, instructions: a.instructions, question: '' }
+      plan: { tier: a.tier, workerIndex: a.workerIndex, summary: a.summary, instructions: a.instructions, question: '' },
+      created: a.newRepo
     }
   }
 
@@ -516,11 +534,38 @@ async function dispatchTask(
   repo.updateTask(task.id, {
     column: 'done',
     runState: 'idle',
-    statusText: `Split into ${children.length} repository tasks: ${plan.assignments.map((a) => a.repo).join(', ')}`.slice(0, 300)
+    statusText: `Split into ${children.length} repository tasks: ${plan.assignments.map((a) => `${a.repo}${a.newRepo ? ' (new)' : ''}`).join(', ')}`.slice(0, 300)
   })
   // The workers run side by side, each in its own repo worktree.
   for (const c of children) startTask(c.id, { workerIndex: c.workerIndex })
   return { split: true }
+}
+
+/** Creates a local repository (empty initial commit on main, no remote) and registers it on the project. */
+async function createRepository(project: Project, path: string): Promise<void> {
+  const abs = repoRoot(project.path, path)
+  mkdirSync(abs, { recursive: true })
+  try {
+    await git(abs, ['init', '-b', 'main'])
+  } catch {
+    await git(abs, ['init'])
+    await git(abs, ['symbolic-ref', 'HEAD', 'refs/heads/main'])
+  }
+  await git(abs, [...(await commitArgs(abs)), 'commit', '--allow-empty', '-m', 'Initial commit'])
+  const fresh = repo.getProject(project.id)
+  repo.updateProject(project.id, { settings: { ...fresh.settings, repos: scanRepos(project.path, repoScanDepth(fresh.settings)) } })
+}
+
+/** A repository that still holds only the empty initial commit made by aIDE. */
+async function isFreshRepo(abs: string): Promise<boolean> {
+  try {
+    const count = (await git(abs, ['rev-list', '--count', 'HEAD'])).trim()
+    if (count !== '1') return false
+    const subject = (await git(abs, ['log', '-1', '--format=%s'])).trim()
+    return subject === 'Initial commit' && !(await git(abs, ['ls-tree', '-r', '--name-only', 'HEAD'])).trim()
+  } catch {
+    return false
+  }
 }
 
 function finishWaiting(taskId: string, statusText: string): void {

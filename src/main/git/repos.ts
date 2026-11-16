@@ -1,4 +1,4 @@
-import { existsSync, readdirSync } from 'node:fs'
+import { existsSync, readdirSync, readFileSync } from 'node:fs'
 import { basename, join, resolve } from 'node:path'
 import { DEFAULT_REPO_SCAN_DEPTH, repoScanDepth, type RepoActionResult, type RepoFile, type RepoStatus } from '@shared/types'
 import { GitError, commitArgs, git, isGitRepo } from './worktrees'
@@ -42,21 +42,61 @@ export function repoRoot(projectPath: string, repo: string | null): string {
 export type TaskTargets =
   | { kind: 'single'; repo: string }
   | { kind: 'multi'; repos: string[] }
-  | { kind: 'none' }
 
 /**
  * Where a new task can work. A project folder that is a git repo is used as is (nested repos
- * stay out of scope, as before). A plain folder of repos needs the orchestrator to pick, unless
- * there is only one.
+ * stay out of scope). In a plain folder the orchestrator always decides, among the visible
+ * (not hidden) repos or by creating a new one, so `multi` is returned even for 0 or 1 repos.
  */
-export async function taskTargets(projectPath: string, maxDepth?: number): Promise<TaskTargets> {
+export async function taskTargets(projectPath: string, opts: { hidden?: string[]; depth?: number } = {}): Promise<TaskTargets> {
   if (await isGitRepo(projectPath)) return { kind: 'single', repo: '.' }
-  const all = scanRepos(projectPath, maxDepth).filter((r) => r !== '.')
+  const hidden = opts.hidden ?? []
+  const all = scanRepos(projectPath, opts.depth).filter((r) => r !== '.')
   // Repos inside other repos (clones in tmp/ etc.) are never task targets.
   const found = all.filter((r) => !all.some((o) => o !== r && r.startsWith(`${o}/`)))
-  if (!found.length) return { kind: 'none' }
-  if (found.length === 1) return { kind: 'single', repo: found[0] }
-  return { kind: 'multi', repos: found }
+  return { kind: 'multi', repos: found.filter((r) => !hidden.includes(r)) }
+}
+
+export interface RepoOverview {
+  path: string
+  branch: string | null
+  origin: string | null
+  hasCommits: boolean
+  manifests: string[]
+  description: string | null
+}
+
+const MANIFESTS = ['package.json', 'go.mod', 'Cargo.toml', 'pyproject.toml', 'Gemfile', 'pubspec.yaml', 'build.gradle', 'build.gradle.kts', 'Package.swift', 'Dockerfile', 'config/deploy.yml']
+
+function describeRepo(abs: string): string | null {
+  const clip = (t: string) => (t.length > 200 ? `${t.slice(0, 199)}…` : t)
+  try {
+    const pkg = JSON.parse(readFileSync(join(abs, 'package.json'), 'utf8'))
+    const d = typeof pkg?.description === 'string' && pkg.description.trim() ? pkg.description : typeof pkg?.name === 'string' ? pkg.name : ''
+    if (d.trim()) return clip(d.trim().replace(/\s+/g, ' '))
+  } catch { /* no package.json */ }
+  try {
+    const line = readFileSync(join(abs, 'README.md'), 'utf8').split('\n').map((l) => l.trim()).find((l) => l && !l.startsWith('#'))
+    if (line) return clip(line)
+  } catch { /* no README */ }
+  return null
+}
+
+/** Facts about each repo for the orchestrator. Every lookup fails soft. */
+export async function describeRepos(projectPath: string, repos: string[]): Promise<RepoOverview[]> {
+  return Promise.all(repos.map(async (path) => {
+    const abs = repoRoot(projectPath, path)
+    const out = async (args: string[]) => (await git(abs, args).catch(() => '')).trim() || null
+    const hasCommits = (await out(['rev-parse', '--verify', 'HEAD'])) !== null
+    const branch = hasCommits ? await out(['rev-parse', '--abbrev-ref', 'HEAD']) : await out(['symbolic-ref', '--short', 'HEAD'])
+    const origin = await out(['remote', 'get-url', 'origin'])
+    let manifests: string[] = []
+    try {
+      manifests = MANIFESTS.filter((m) => existsSync(join(abs, m)))
+      manifests.push(...readdirSync(abs).filter((f) => f.endsWith('.xcodeproj')).sort())
+    } catch { /* unreadable */ }
+    return { path, branch, origin, hasCommits, manifests, description: describeRepo(abs) }
+  }))
 }
 
 /** Repos strictly inside `repoPath` (relative to it), which the parent repo must not track. */
