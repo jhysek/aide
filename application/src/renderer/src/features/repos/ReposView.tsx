@@ -78,6 +78,14 @@ export function ReposView({ project }: { project: Project }) {
     setBusy(true)
     try {
       setRepos(await window.aide.repos.rescan(project.id))
+      const current = (await window.aide.projects.list()).find((p) => p.id === project.id)
+      if (current) {
+        useStore.setState((s) => ({
+          projects: s.projects.map((p) => p.id === project.id
+            ? { ...p, settings: { ...p.settings, repos: current.settings.repos, hiddenRepos: current.settings.hiddenRepos } }
+            : p)
+        }))
+      }
     } catch (e) {
       toast.error('Rescan failed', { description: String(e) })
     } finally {

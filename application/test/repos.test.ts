@@ -38,6 +38,15 @@ describe('scanRepos', () => {
     init(join(tmp, 'api', 'sub'))
     expect(scanRepos(tmp)).toEqual(['api'])
   })
+  it('finds a repository moved into application when the project root is not a repo', () => {
+    init(join(tmp, 'application'))
+    expect(scanRepos(tmp)).toEqual(['application'])
+  })
+  it('keeps the project root when application is only a subfolder', () => {
+    init(tmp)
+    mkdirSync(join(tmp, 'application'))
+    expect(scanRepos(tmp)).toEqual(['.'])
+  })
 })
 
 describe('repoStatus', () => {

@@ -328,6 +328,7 @@ function SettingsBody({ project, onClose }: { project: Project; onClose: () => v
                       <div key={r} className="rounded-xl border border-line bg-white/[0.02] p-3">
                         <div className="flex items-center gap-2">
                           <span className={cn('truncate font-mono text-[12px]', hidden && 'text-muted')}>{r === '.' ? '. (project root)' : r}</span>
+                          {r === '.' && <span className="truncate font-mono text-[12px] text-faint">— {project.path}</span>}
                           {missing && <span className="rounded-md bg-failed/10 px-1.5 py-0.5 text-[10.5px] text-failed">not found</span>}
                           <span className="ml-auto" />
                           {hidden && <span className="text-[11px] text-faint">hidden</span>}
