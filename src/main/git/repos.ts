@@ -1,7 +1,8 @@
 import { existsSync, readdirSync, readFileSync } from 'node:fs'
 import { basename, join, resolve } from 'node:path'
 import { DEFAULT_REPO_SCAN_DEPTH, repoScanDepth, type RepoActionResult, type RepoFile, type RepoStatus } from '@shared/types'
-import { GitError, commitArgs, git, isGitRepo } from './worktrees'
+import { GitError, commitArgs, git, isRepositoryRoot } from './worktrees'
+import { projectPath as resolveProjectPath } from './paths'
 import { terminalEnv } from '../env'
 import { spawn } from 'node:child_process'
 import { StringDecoder } from 'node:string_decoder'
@@ -34,9 +35,12 @@ export function scanRepos(root: string, depth = DEFAULT_REPO_SCAN_DEPTH): string
   return found.sort((a, b) => (a === '.' ? -1 : b === '.' ? 1 : a.localeCompare(b)))
 }
 
-/** Absolute path of a task's repo; tasks without a repo yet (legacy rows) use the project folder. */
+/** Legacy root bindings are valid only while the project still has its own Git metadata. */
 export function repoRoot(projectPath: string, repo: string | null): string {
-  return !repo || repo === '.' ? projectPath : join(projectPath, repo)
+  if ((!repo || repo === '.') && !existsSync(join(projectPath, '.git'))) {
+    throw new GitError(`Resolve task repository failed in ${projectPath}: the project folder is not a git repository. Restore the original repository path or reattach the task to its repository and worktree; files and history were kept.`)
+  }
+  return resolveProjectPath(projectPath, repo || '.')
 }
 
 export type TaskTargets =
@@ -49,7 +53,7 @@ export type TaskTargets =
  * (not hidden) repos or by creating a new one, so `multi` is returned even for 0 or 1 repos.
  */
 export async function taskTargets(projectPath: string, opts: { hidden?: string[]; depth?: number } = {}): Promise<TaskTargets> {
-  if (await isGitRepo(projectPath)) return { kind: 'single', repo: '.' }
+  if (await isRepositoryRoot(projectPath)) return { kind: 'single', repo: '.' }
   const hidden = opts.hidden ?? []
   const all = scanRepos(projectPath, opts.depth).filter((r) => r !== '.')
   // Repos inside other repos (clones in tmp/ etc.) are never task targets.

@@ -1,5 +1,4 @@
-import { realpathSync } from 'node:fs'
-import { resolve } from 'node:path'
+import { canonicalPath } from '../git/paths'
 
 const queues = new Map<string, Promise<unknown>>()
 
@@ -21,9 +20,6 @@ export function withTaskLock<T>(id: string, fn: () => T): Promise<Awaited<T>> {
 
 /** Different tasks (or projects pointing at the same checkout) share main. */
 export function withRepositoryLock<T>(path: string, fn: () => T): Promise<Awaited<T>> {
-  let canonical = resolve(path)
-  try { canonical = realpathSync(canonical) } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
-  }
+  const canonical = canonicalPath(path)
   return withLock(`repo:${canonical}`, fn)
 }

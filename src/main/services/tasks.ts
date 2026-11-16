@@ -1,5 +1,6 @@
 import type { AideApi } from '@shared/api'
 import type { TaskStartResult } from '@shared/remote'
+import { relative } from 'node:path'
 import type { Service } from './types'
 import { fallbackTitle, generateTitle } from '../orchestration/titles'
 import { isBlankTitle } from '../orchestration/titleText'
@@ -7,7 +8,8 @@ import { MAX_ATTACHMENTS_PER_TASK, type Column, type ImageUpload, type Task } fr
 import * as repo from '../repo'
 import { readAsDataUrl, removeAttachmentFile, removeTaskAttachments, saveImages, validateImages } from '../attachments'
 import { cancelTask, isRunning, startTask, steerTask } from '../orchestration/pipeline'
-import { appliedDiff, applyToMain, checkConflicts, copyToMain, diffSummary, fullDiff, mergeMainIntoWorktree, parseNumstat, removeWorktree } from '../git/worktrees'
+import { appliedDiff, applyToMain, assertWorktree, checkConflicts, copyToMain, diffSummary, fullDiff, mergeMainIntoWorktree, parseNumstat, removeWorktree } from '../git/worktrees'
+import { projectPath } from '../git/paths'
 import { authorizeOperation, checkpointOperation } from './operationContext'
 import { withRepositoryLock, withTaskLock } from './taskLock'
 import { ServiceError } from './errors'
@@ -17,6 +19,13 @@ import { repoRoot } from '../git/repos'
 /** The git repo a task works in (its project folder for tasks that never ran). */
 function taskRepo(task: Pick<Task, 'projectId' | 'repo'>): string {
   return repoRoot(repo.getProject(task.projectId).path, task.repo)
+}
+
+async function validateTaskWorktree(task: Task): Promise<void> {
+  if (!task.worktreePath) return
+  const project = repo.getProject(task.projectId)
+  projectPath(project.path, relative(project.path, task.worktreePath))
+  await assertWorktree(taskRepo(task), task.worktreePath, task.branch)
 }
 
 const operations: Service<Omit<AideApi['tasks'], 'start' | 'requestChanges' | 'steer'>> & {
@@ -68,7 +77,12 @@ const operations: Service<Omit<AideApi['tasks'], 'start' | 'requestChanges' | 's
   remove: async (id: string) => {
     cancelTask(id)
     const task = repo.getTask(id)
-    await removeWorktree(taskRepo(task), task.worktreePath, task.branch, true).catch(() => {})
+    if (task.worktreePath || task.branch) {
+      try {
+        await validateTaskWorktree(task)
+        await removeWorktree(taskRepo(task), task.worktreePath, task.branch, true)
+      } catch { /* Keep files and branches when an older task has an invalid binding. */ }
+    }
     killTerminal(`worktree:${id}`)
     repo.removeTask(id)
     removeTaskAttachments(id)
@@ -156,6 +170,7 @@ const operations: Service<Omit<AideApi['tasks'], 'start' | 'requestChanges' | 's
       }
       return { files: [], insertions: 0, deletions: 0, hasChanges: false }
     }
+    await validateTaskWorktree(task)
     return diffSummary(taskRepo(task), task.worktreePath)
   },
   diff: async (id: string) => {
@@ -163,6 +178,7 @@ const operations: Service<Omit<AideApi['tasks'], 'start' | 'requestChanges' | 's
     if (!task.worktreePath) {
       return task.appliedCommit ? appliedDiff(taskRepo(task), task.appliedCommit) : ''
     }
+    await validateTaskWorktree(task)
     return fullDiff(taskRepo(task), task.worktreePath)
   },
   apply: async (id: string, opts?: { stash?: boolean }) => {
@@ -170,6 +186,7 @@ const operations: Service<Omit<AideApi['tasks'], 'start' | 'requestChanges' | 's
     const task = repo.getTask(id)
     const project = repo.getProject(task.projectId)
     if (!task.worktreePath || !task.branch) return { ok: false, reason: 'error', message: 'This task has no worktree.' }
+    await validateTaskWorktree(task)
     const result = await applyToMain({
       repo: taskRepo(task),
       worktree: task.worktreePath,
@@ -201,6 +218,7 @@ const operations: Service<Omit<AideApi['tasks'], 'start' | 'requestChanges' | 's
     try {
       const task = repo.getTask(id)
       if (!task.worktreePath || !task.branch) return empty
+      await validateTaskWorktree(task)
       return await checkConflicts(taskRepo(task), task.worktreePath, task.branch)
     } catch {
       return empty
@@ -210,6 +228,7 @@ const operations: Service<Omit<AideApi['tasks'], 'start' | 'requestChanges' | 's
     if (isRunning(id)) return { ok: false, reason: 'error', message: 'Agents are still working on this task. Stop them first.' }
     const task = repo.getTask(id)
     if (!task.worktreePath || !task.branch) return { ok: false, reason: 'error', message: 'This task has no worktree.' }
+    await validateTaskWorktree(task)
     const result = await copyToMain({
       repo: taskRepo(task),
       worktree: task.worktreePath,
@@ -236,6 +255,7 @@ const operations: Service<Omit<AideApi['tasks'], 'start' | 'requestChanges' | 's
     }
     const task = repo.getTask(id)
     if (!task.worktreePath) return { conflicts: [] }
+    await validateTaskWorktree(task)
     const conflicts = await mergeMainIntoWorktree(taskRepo(task), task.worktreePath)
     repo.updateTask(id, {
       runState: 'waiting',
@@ -249,7 +269,10 @@ const operations: Service<Omit<AideApi['tasks'], 'start' | 'requestChanges' | 's
     cancelTask(id)
     const task = repo.getTask(id)
     killTerminal(`worktree:${id}`)
-    await removeWorktree(taskRepo(task), task.worktreePath, task.branch, true)
+    if (task.worktreePath || task.branch) {
+      await validateTaskWorktree(task)
+      await removeWorktree(taskRepo(task), task.worktreePath, task.branch, true)
+    }
     repo.updateTask(id, { worktreePath: null, branch: null, runState: 'idle', statusText: 'Changes discarded' })
   },
   runs: (id: string) => repo.listRuns(id),

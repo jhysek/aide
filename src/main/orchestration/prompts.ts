@@ -1,8 +1,11 @@
 import { existsSync, readdirSync } from 'node:fs'
 import { join } from 'node:path'
-import { TIERS, type AgentConfig, type Task, type Tier } from '@shared/types'
+import { TIERS, type AgentConfig, type DispatchPlan, type RepoAssignment, type Task, type Tier } from '@shared/types'
 import { getRepoDescription } from '@shared/repoDescriptions'
 import type { RepoOverview } from '../git/repos'
+import { projectPath } from '../git/paths'
+
+export type { DispatchPlan, RepoAssignment } from '@shared/types'
 
 export const ORCHESTRATOR_SCHEMA = {
   type: 'object',
@@ -287,24 +290,6 @@ export function dispatchSchema() {
   }
 }
 
-export interface RepoAssignment {
-  repo: string
-  /** The repository does not exist yet and is created before the task starts. */
-  newRepo: boolean
-  title: string
-  tier: Tier
-  workerIndex: number
-  summary: string
-  instructions: string
-}
-
-export interface DispatchPlan {
-  summary: string
-  assignments: RepoAssignment[]
-  /** Non-empty when the orchestrator needs an answer from the user before it can dispatch. */
-  question: string
-}
-
 export function dispatchPrompt(
   task: Task,
   repos: RepoOverview[],
@@ -390,13 +375,10 @@ function validNewRepo(path: string, repos: string[], opts: { projectPath?: strin
   const known = [...repos, ...(opts.hidden ?? [])]
   if (known.some((r) => path === r || path.startsWith(`${r}/`) || r.startsWith(`${path}/`))) return false
   if (opts.projectPath) {
+    try { projectPath(opts.projectPath, path) } catch { return false }
     const abs = join(opts.projectPath, path)
-    if (existsSync(abs)) {
-      try {
-        if (readdirSync(abs).length) return false
-      } catch {
-        return false
-      }
+    if (existsSync(abs) && !existsSync(join(abs, '.git'))) {
+      try { if (readdirSync(abs).length) return false } catch { return false }
     }
     // A parent folder that is already inside some repo cannot host a new one.
     let parent = path

@@ -1,5 +1,5 @@
 import { index, integer, sqliteTable, text, uniqueIndex } from 'drizzle-orm/sqlite-core'
-import type { AgentEvent, AgentRole, ChatActivity, ChatStatus, Column, ProjectSettings, Provider, RunState, RunStatus, TaskAttachment } from '@shared/types'
+import type { AgentEvent, AgentRole, ChatActivity, ChatStatus, Column, DispatchPlan, ProjectSettings, Provider, RunState, RunStatus, TaskAttachment } from '@shared/types'
 
 export const projects = sqliteTable('projects', {
   id: text('id').primaryKey(),
@@ -19,6 +19,7 @@ export const tasks = sqliteTable('tasks', {
   statusText: text('status_text'),
   order: integer('order').notNull().default(0),
   repo: text('repo'),
+  dispatchPlan: text('dispatch_plan', { mode: 'json' }).$type<DispatchPlan>(),
   parentId: text('parent_id'),
   branch: text('branch'),
   worktreePath: text('worktree_path'),
@@ -135,6 +136,7 @@ CREATE TABLE IF NOT EXISTS tasks (
   status_text TEXT,
   "order" INTEGER NOT NULL DEFAULT 0,
   repo TEXT,
+  dispatch_plan TEXT,
   parent_id TEXT,
   branch TEXT,
   worktree_path TEXT,

@@ -9,7 +9,7 @@ import type { TaskStartResult } from '../src/shared/remote'
 vi.mock('../src/main/orchestration/pipeline', () => ({ startTask: vi.fn(), cancelTask: vi.fn(), isRunning: vi.fn(() => false) }))
 vi.mock('../src/main/terminal/ptyManager', () => ({ killTerminal: vi.fn() }))
 vi.mock('../src/main/orchestration/titles', () => ({ fallbackTitle: (s: string) => s.slice(0, 50), generateTitle: vi.fn() }))
-vi.mock('../src/main/git/worktrees', async (original) => ({ ...await original<typeof import('../src/main/git/worktrees')>(), applyToMain: vi.fn(), removeWorktree: vi.fn() }))
+vi.mock('../src/main/git/worktrees', async (original) => ({ ...await original<typeof import('../src/main/git/worktrees')>(), assertWorktree: vi.fn(), applyToMain: vi.fn(), removeWorktree: vi.fn() }))
 vi.mock('../src/main/agents/registry', () => ({ getAdapter: vi.fn() }))
 vi.mock('../src/main/orchestration/context', () => ({ loadProjectContext: vi.fn(() => new Promise(() => {})), projectInstructions: vi.fn() }))
 
@@ -41,6 +41,12 @@ function deferred<T>() {
   return { promise, resolve }
 }
 const tick = () => new Promise<void>((r) => setImmediate(r))
+
+/** Apply is mocked in these receipt/locking tests; keep its binding inside the project. */
+function bindApplyTask(id: string, branch = 'task', repoPath = '.') {
+  mkdirSync(join(project.path, repoPath, '.git'), { recursive: true })
+  return repo.updateTask(id, { repo: repoPath, worktreePath: join(project.path, 'worktree'), branch })
+}
 
 beforeEach(() => {
   vi.clearAllMocks()
@@ -132,9 +138,10 @@ describe('persistent commands and shared services', () => {
     getDb().insert(schema.remoteCommands).values({ deviceId: 'phone', commandId: 'migration', op: 'tasks.start', paramsHash: paramsHash('tasks.start', taskParams(task.id)), projectId: project.id, taskId: task.id, status: 'pending', result: { taskId: task.id }, createdAt: Date.now() }).run()
     getDb().$client.exec('ALTER TABLE tasks DROP COLUMN repo')
     getDb().$client.exec('ALTER TABLE tasks DROP COLUMN parent_id')
+    getDb().$client.exec('ALTER TABLE tasks DROP COLUMN dispatch_plan')
     getDb().$client.close()
     initDb(dir)
-    expect(repo.getTask(task.id)).toMatchObject({ repo: null, parentId: null })
+    expect(repo.getTask(task.id)).toMatchObject({ repo: null, parentId: null, dispatchPlan: null })
     expect(lookupCommand('phone', 'migration')).toMatchObject({ status: 'interrupted', result: { taskId: task.id } })
   })
   it('discovers changed repositories on desktop refresh while remote listing stays read-only', async () => {
@@ -266,7 +273,7 @@ describe('persistent commands and shared services', () => {
   })
   it('serializes desktop and remote apply, deduplicates retries and retains busy/no-worktree results', async () => {
     const task = repo.createTask(input())
-    repo.updateTask(task.id, { worktreePath: '/worktree', branch: 'task' })
+    bindApplyTask(task.id)
     const gate = deferred<Awaited<ReturnType<typeof applyToMain>>>()
     vi.mocked(applyToMain).mockReturnValueOnce(gate.promise).mockResolvedValue({ ok: false, reason: 'dirty', files: ['changed'] })
     const desktop = tasks.apply(task.id)
@@ -289,20 +296,19 @@ describe('persistent commands and shared services', () => {
   it('stores the applied commit and never applies a successful command twice', async () => {
     const task = repo.createTask(input())
     const taskRepo = join(project.path, 'api')
-    mkdirSync(taskRepo)
-    repo.updateTask(task.id, { repo: 'api', worktreePath: '/worktree', branch: 'task' })
+    bindApplyTask(task.id, 'task', 'api')
     vi.mocked(applyToMain).mockResolvedValue({ ok: true, commit: 'abc123' })
     const first = await call('tasks.apply', taskParams(task.id), 'apply')
     expect(first).toEqual({ ok: true, result: { ok: true, commit: 'abc123' } })
     expect(await call('tasks.apply', taskParams(task.id), 'apply')).toEqual(first)
     expect(applyToMain).toHaveBeenCalledOnce()
     expect(applyToMain).toHaveBeenCalledWith(expect.objectContaining({ repo: taskRepo }))
-    expect(removeWorktree).toHaveBeenCalledWith(taskRepo, '/worktree', 'task', true)
+    expect(removeWorktree).toHaveBeenCalledWith(taskRepo, join(project.path, 'worktree'), 'task', true)
     expect(repo.getTask(task.id)).toMatchObject({ column: 'done', appliedCommit: 'abc123', worktreePath: null })
   })
   it('retains partial results and old failed receipts across restart', async () => {
     const task = repo.createTask(input())
-    repo.updateTask(task.id, { worktreePath: '/worktree', branch: 'task' })
+    bindApplyTask(task.id)
     vi.mocked(applyToMain).mockResolvedValue({ ok: true, commit: 'applied-before-cleanup' })
     vi.mocked(removeWorktree).mockRejectedValueOnce(new Error('Cleanup failed'))
     const failure = await call('tasks.apply', taskParams(task.id), 'partial-apply')
@@ -317,7 +323,7 @@ describe('persistent commands and shared services', () => {
   it('serializes apply from different tasks sharing the main checkout', async () => {
     const a = repo.createTask(input())
     const b = repo.createTask(input())
-    for (const task of [a, b]) repo.updateTask(task.id, { worktreePath: '/worktree', branch: task.id })
+    for (const task of [a, b]) bindApplyTask(task.id, task.id)
     const gate = deferred<Awaited<ReturnType<typeof applyToMain>>>()
     vi.mocked(applyToMain).mockReturnValueOnce(gate.promise).mockResolvedValue({ ok: true, commit: 'second' })
     const desktop = tasks.apply(a.id)
@@ -332,7 +338,7 @@ describe('persistent commands and shared services', () => {
   })
   it('rechecks revocation after waiting for another task to release the repository', async () => {
     const task = repo.createTask(input())
-    repo.updateTask(task.id, { worktreePath: '/worktree', branch: task.id })
+    bindApplyTask(task.id, task.id)
     const gate = deferred<void>()
     const blocker = withRepositoryLock(project.path, () => gate.promise)
     const apply = call('tasks.apply', taskParams(task.id), 'queued-apply')

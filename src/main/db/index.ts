@@ -19,6 +19,7 @@ export function initDb(userDataDir: string): DB {
     sqlite.exec("ALTER TABLE tasks ADD COLUMN attachments TEXT NOT NULL DEFAULT '[]'")
   }
   if (!cols.some((c) => c.name === 'repo')) sqlite.exec('ALTER TABLE tasks ADD COLUMN repo TEXT')
+  if (!cols.some((c) => c.name === 'dispatch_plan')) sqlite.exec('ALTER TABLE tasks ADD COLUMN dispatch_plan TEXT')
   if (!cols.some((c) => c.name === 'parent_id')) sqlite.exec('ALTER TABLE tasks ADD COLUMN parent_id TEXT')
   // Never replay a side effect whose response may have been lost on process exit.
   sqlite.prepare("UPDATE remote_commands SET status = 'interrupted', completed_at = ? WHERE status = 'pending'").run(Date.now())

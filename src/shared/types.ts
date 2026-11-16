@@ -153,6 +153,22 @@ export const MAX_IMAGE_BYTES = 10 * 1024 * 1024
 export const MAX_IMAGES_PER_PROMPT = 10
 export const MAX_ATTACHMENTS_PER_TASK = 20
 
+export interface RepoAssignment {
+  repo: string
+  newRepo: boolean
+  title: string
+  tier: Tier
+  workerIndex: number
+  summary: string
+  instructions: string
+}
+
+export interface DispatchPlan {
+  summary: string
+  assignments: RepoAssignment[]
+  question: string
+}
+
 export interface Task {
   id: string
   projectId: string
@@ -168,6 +184,8 @@ export interface Task {
    * Null until the task first runs; in a folder of several repos the orchestrator picks it.
    */
   repo: string | null
+  /** Saved before repository preparation, so retries keep the same repositories and plan. */
+  dispatchPlan: DispatchPlan | null
   /** Set on tasks the orchestrator split off from a multi-repo task. */
   parentId: string | null
   branch: string | null

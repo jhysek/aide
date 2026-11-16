@@ -1,8 +1,9 @@
 import { execFile } from 'node:child_process'
-import { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync, statSync } from 'node:fs'
-import { join } from 'node:path'
+import { appendFileSync, existsSync, mkdirSync, readFileSync, realpathSync, statSync } from 'node:fs'
+import { join, resolve } from 'node:path'
 import { promisify } from 'node:util'
 import type { ApplyResult, CopyResult, DiffSummary } from '@shared/types'
+import { projectPath } from './paths'
 
 const exec = promisify(execFile)
 
@@ -21,7 +22,7 @@ export async function git(cwd: string, args: string[]): Promise<string> {
     const { stdout } = await exec('git', args, { cwd, maxBuffer: 64 * 1024 * 1024, env: { ...process.env, GIT_TERMINAL_PROMPT: '0' } })
     return stdout
   } catch (e: any) {
-    throw new GitError(String(e.stderr || e.message).trim(), e.stdout ?? '', e.stderr ?? '')
+    throw new GitError(`git ${args.join(' ')} failed in ${cwd}: ${String(e.stderr || e.message).trim()}`, e.stdout ?? '', e.stderr ?? '')
   }
 }
 
@@ -35,6 +36,45 @@ export async function isGitRepo(path: string): Promise<boolean> {
   return git(path, ['rev-parse', '--is-inside-work-tree'])
     .then((s) => s.trim() === 'true')
     .catch(() => false)
+}
+
+export async function isRepositoryRoot(path: string): Promise<boolean> {
+  try {
+    return realpathSync((await git(path, ['rev-parse', '--show-toplevel'])).trim()) === realpathSync(path)
+  } catch { return false }
+}
+
+export type WorktreeValidation =
+  | { ok: true; path: string; branch: string }
+  | { ok: false; reason: 'missing' | 'not-a-worktree' | 'foreign-repo' | 'branch-mismatch' | 'repo-missing'; path: string; message: string }
+
+export async function validateWorktree(repo: string, path: string, branch?: string | null): Promise<WorktreeValidation> {
+  const fail = (reason: Extract<WorktreeValidation, { ok: false }>['reason'], detail: string): WorktreeValidation =>
+    ({ ok: false, reason, path, message: `Validate worktree ${path} for repository ${repo} failed: ${detail}` })
+  if (!(await isRepositoryRoot(repo))) return fail('repo-missing', `${repo} is not a git repository root.`)
+  if (!existsSync(path)) return fail('missing', 'Worktree directory is missing.')
+  if (!(await isRepositoryRoot(path))) return fail('not-a-worktree', 'Path is not a git worktree root.')
+  const commonDir = async (cwd: string) => realpathSync(resolve(cwd, (await git(cwd, ['rev-parse', '--git-common-dir'])).trim()))
+  const actual = await commonDir(path)
+  const expected = await commonDir(repo)
+  if (actual !== expected) return fail('foreign-repo', `Worktree is registered to ${actual}, expected ${expected}.`)
+  const listed = await git(repo, ['worktree', 'list', '--porcelain', '-z'])
+  const registered = listed.split('\0\0').some((entry) => {
+    const fields = entry.split('\0')
+    const dir = fields.find((f) => f.startsWith('worktree '))?.slice(9)
+    return dir && existsSync(dir) && realpathSync(dir) === realpathSync(path) && realpathSync(path) !== realpathSync(repo)
+  })
+  if (!registered) return fail('not-a-worktree', 'Path is not a registered linked worktree of this repository.')
+  const actualBranch = await currentBranch(path)
+  if (actualBranch === 'HEAD' || (branch && actualBranch !== branch)) {
+    return fail('branch-mismatch', `Branch is ${actualBranch}, expected ${branch || 'a task branch'}.`)
+  }
+  return { ok: true, path, branch: actualBranch }
+}
+
+export async function assertWorktree(repo: string, path: string, branch?: string | null): Promise<void> {
+  const result = await validateWorktree(repo, path, branch)
+  if (!result.ok) throw new GitError(`${result.message} Files and history were kept. Restore the repository/worktree binding and retry.`)
 }
 
 export async function currentBranch(repo: string): Promise<string> {
@@ -70,18 +110,26 @@ function ensureExcluded(repo: string): void {
 export async function createWorktree(
   repo: string,
   taskId: string,
-  title: string
+  title: string,
+  binding: { path?: string | null; branch?: string | null } = {}
 ): Promise<{ path: string; branch: string }> {
-  if (!(await isGitRepo(repo))) throw new GitError(`${repo} is not a git repository. Run \`git init\` and make a first commit.`)
+  if (!(await isRepositoryRoot(repo))) throw new GitError(`Prepare worktree failed in ${repo}: not a git repository root. Restore the task's repository binding and retry.`)
   const hasCommit = await git(repo, ['rev-parse', '--verify', 'HEAD']).then(() => true, () => false)
-  if (!hasCommit) throw new GitError(`Repository ${repo} has no commits yet. Make a first commit so tasks can branch from it.`)
+  if (!hasCommit) throw new GitError(`Prepare worktree failed in ${repo}: repository has no commits yet. Make a first commit so tasks can branch from it.`)
 
   ensureExcluded(repo)
-  const path = join(repo, '.aide', 'worktrees', taskId)
-  const branch = `aide/${slugify(title)}-${taskId.slice(0, 5).toLowerCase()}`
-  if (existsSync(path)) return { path, branch: (await currentBranch(path)) || branch }
-  mkdirSync(join(repo, '.aide', 'worktrees'), { recursive: true })
-  await git(repo, ['worktree', 'add', '-b', branch, path, 'HEAD'])
+  const path = binding.path || projectPath(repo, `.aide/worktrees/${taskId}`)
+  const branch = binding.branch || `aide/${slugify(title)}-${taskId.slice(0, 5).toLowerCase()}`
+  if (existsSync(path)) {
+    await assertWorktree(repo, path, branch)
+    return { path, branch }
+  }
+  const branchExists = await git(repo, ['show-ref', '--verify', `refs/heads/${branch}`]).then(() => true, () => false)
+  if (binding.branch && !branchExists) throw new GitError(`Restore worktree ${path} failed in ${repo}: saved branch ${branch} is missing. Restore the branch or select the correct repository; history was kept.`)
+  mkdirSync(resolve(path, '..'), { recursive: true })
+  await git(repo, ['worktree', 'prune'])
+  await git(repo, ['worktree', 'add', ...(branchExists ? [path, branch] : ['-b', branch, path, 'HEAD'])])
+  await assertWorktree(repo, path, branch)
   return { path, branch }
 }
 
@@ -110,8 +158,7 @@ async function stageForDiff(worktree: string): Promise<string[]> {
 }
 
 export async function diffSummary(repo: string, worktree: string): Promise<DiffSummary> {
-  const empty: DiffSummary = { files: [], insertions: 0, deletions: 0, hasChanges: false }
-  if (!existsSync(worktree)) return empty
+  await assertWorktree(repo, worktree)
   const staged = await stageForDiff(worktree)
   const base = await mergeBase(worktree, await currentBranch(repo))
   // --cached against the base covers both committed and pending changes.
@@ -132,7 +179,7 @@ export async function diffSummary(repo: string, worktree: string): Promise<DiffS
 }
 
 export async function fullDiff(repo: string, worktree: string): Promise<string> {
-  if (!existsSync(worktree)) return ''
+  await assertWorktree(repo, worktree)
   const staged = await stageForDiff(worktree)
   const base = await mergeBase(worktree, await currentBranch(repo))
   return git(worktree, ['diff', ...staged, base])
@@ -140,6 +187,7 @@ export async function fullDiff(repo: string, worktree: string): Promise<string> 
 
 /** Diff of an already applied task: the commit on main against its first parent. */
 export async function appliedDiff(repo: string, commit: string, numstat = false): Promise<string> {
+  if (!(await isRepositoryRoot(repo))) throw new GitError(`Read applied diff failed in ${repo}: repository root is missing. Restore the task's repository binding.`)
   try {
     return await git(repo, ['diff', ...(numstat ? ['--numstat'] : []), `${commit}^1`, commit])
   } catch {
@@ -208,7 +256,7 @@ export async function checkConflicts(
   branch: string
 ): Promise<{ withMain: string[]; inWorktree: string[] }> {
   const result = { withMain: [] as string[], inWorktree: [] as string[] }
-  if (!worktree || !existsSync(worktree)) return result
+  await assertWorktree(repo, worktree, branch)
   result.inWorktree = await unmergedFiles(worktree)
   // Merge of main is in progress and fully resolved (just needs committing): nothing left to predict.
   if (!result.inWorktree.length) {
@@ -237,6 +285,7 @@ export async function copyToMain(opts: {
 }): Promise<CopyResult> {
   const { repo, worktree, branch, title } = opts
   try {
+    await assertWorktree(repo, worktree, branch)
     if ((await unmergedFiles(worktree)).length) {
       return { ok: false, reason: 'error', message: 'Finish resolving the merge in the task worktree first.' }
     }
@@ -290,6 +339,7 @@ export async function applyToMain(opts: {
 }): Promise<ApplyResult> {
   const { repo, worktree, branch, title, taskId, strategy } = opts
   try {
+    await assertWorktree(repo, worktree, branch)
     const unresolved = await unmergedFiles(worktree)
     if (unresolved.length) return { ok: false, reason: 'conflict', files: unresolved }
     const marked = await filesWithMarkers(repo, worktree)
@@ -341,6 +391,7 @@ export async function applyToMain(opts: {
  * so a worker (or the user) can resolve them there.
  */
 export async function mergeMainIntoWorktree(repo: string, worktree: string): Promise<string[]> {
+  await assertWorktree(repo, worktree)
   // An unfinished merge must not be committed (git add -A would stage the markers as resolved).
   const unresolved = await unmergedFiles(worktree)
   if (unresolved.length) return unresolved
@@ -355,8 +406,10 @@ export async function mergeMainIntoWorktree(repo: string, worktree: string): Pro
 }
 
 export async function removeWorktree(repo: string, worktree: string | null, branch: string | null, deleteBranch: boolean): Promise<void> {
+  if (!(await isRepositoryRoot(repo))) throw new GitError(`Remove worktree ${worktree} failed in ${repo}: repository root is missing. Files and history were kept.`)
   if (worktree && existsSync(worktree)) {
-    await git(repo, ['worktree', 'remove', '--force', worktree]).catch(() => rmSync(worktree, { recursive: true, force: true }))
+    await assertWorktree(repo, worktree, branch)
+    await git(repo, ['worktree', 'remove', '--force', worktree])
   }
   await git(repo, ['worktree', 'prune']).catch(() => {})
   if (deleteBranch && branch) await git(repo, ['branch', '-D', branch]).catch(() => {})

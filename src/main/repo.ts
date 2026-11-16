@@ -129,6 +129,7 @@ function insertTask(input: NewTask, db = getDb()): Task {
     statusText: null,
     order: minOrder - 1, // new tasks go to the top
     repo: input.repo ?? null,
+    dispatchPlan: null,
     parentId: input.parentId ?? null,
     branch: null,
     worktreePath: null,
@@ -145,6 +146,18 @@ export function createTask(input: NewTask): Task {
   const task = insertTask(input)
   emit.taskChanged(task)
   return task
+}
+
+/** Child creation and closing their parent must survive a process exit as one operation. */
+export function splitTask(parentId: string, inputs: NewTask[], statusText: string): Task[] {
+  const children = getDb().transaction((tx) => {
+    const children = inputs.map((input) => insertTask(input, tx))
+    tx.update(tasks).set({ column: 'done', runState: 'idle', statusText, dispatchPlan: null, updatedAt: Date.now() }).where(eq(tasks.id, parentId)).run()
+    return children
+  })
+  for (const child of children) emit.taskChanged(child)
+  emit.taskChanged(getTask(parentId))
+  return children
 }
 
 export function updateTask(id: string, patch: Partial<Omit<Task, 'id' | 'projectId' | 'createdAt'>>): Task {

@@ -11,7 +11,8 @@ import {
   createWorktree,
   diffSummary,
   mergeMainIntoWorktree,
-  removeWorktree
+  removeWorktree,
+  validateWorktree
 } from '../src/main/git/worktrees'
 
 const sh = (cwd: string, ...args: string[]) => execFileSync('git', args, { cwd, encoding: 'utf8' }).trim()
@@ -37,6 +38,35 @@ describe('worktrees', () => {
     expect(wt.branch).toBe('aide/add-a-greeting-file-task1')
     expect(existsSync(join(wt.path, 'a.txt'))).toBe(true)
     expect(sh(repo, 'status', '--porcelain')).toBe('')
+  })
+
+  it('restores a missing directory from the existing branch, keeping its commits', async () => {
+    const wt = await createWorktree(repo, 'task1', 'Original title')
+    writeFileSync(join(wt.path, 'saved.txt'), 'keep this history\n')
+    await commitAll(wt.path, 'saved work')
+    const head = sh(wt.path, 'rev-parse', 'HEAD')
+    rmSync(wt.path, { recursive: true })
+    expect(await validateWorktree(repo, wt.path, wt.branch)).toMatchObject({ ok: false, reason: 'missing', path: wt.path })
+    const restored = await createWorktree(repo, 'task1', 'New title', { path: wt.path, branch: wt.branch })
+    expect(restored).toEqual(wt)
+    expect(sh(wt.path, 'rev-parse', 'HEAD')).toBe(head)
+    expect(readFileSync(join(wt.path, 'saved.txt'), 'utf8')).toBe('keep this history\n')
+    expect(await validateWorktree(repo, wt.path, wt.branch)).toMatchObject({ ok: true })
+  })
+
+  it('does not return a branch that differs from the saved task binding', async () => {
+    const wt = await createWorktree(repo, 'task1', 'Original title')
+    sh(wt.path, 'checkout', '-q', '-b', 'other-branch')
+    expect(await validateWorktree(repo, wt.path, wt.branch)).toMatchObject({ ok: false, reason: 'branch-mismatch' })
+    await expect(createWorktree(repo, 'task1', 'Original title', wt)).rejects.toThrow('Branch is other-branch')
+    expect(sh(repo, 'branch', '--list', wt.branch)).toContain(wt.branch)
+  })
+
+  it('keeps a main checkout and foreign files when asked to remove an invalid worktree', async () => {
+    const wt = await createWorktree(repo, 'task1', 'Original title')
+    await expect(removeWorktree(repo, repo, wt.branch, true)).rejects.toThrow('not a registered linked worktree')
+    expect(readFileSync(join(repo, 'a.txt'), 'utf8')).toContain('one')
+    expect(sh(repo, 'branch', '--list', wt.branch)).toContain(wt.branch)
   })
 
   it('summarizes committed and pending changes', async () => {

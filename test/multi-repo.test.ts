@@ -3,11 +3,12 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import type { AgentEvent, Project, Task } from '../src/shared/types'
+import type { AgentEvent, Project, RepoAssignment, Task } from '../src/shared/types'
 import type { AgentResult, AgentRunOptions } from '../src/main/agents/types'
 
 vi.mock('../src/main/events', () => ({ emit: { taskChanged: vi.fn(), taskRemoved: vi.fn(), runChanged: vi.fn(), runEvent: vi.fn(), chatChanged: vi.fn() } }))
 vi.mock('../src/main/agents/registry', () => ({ getAdapter: vi.fn() }))
+vi.mock('../src/main/terminal/ptyManager', () => ({ killTerminal: vi.fn() }))
 
 import { initDb, getDb } from '../src/main/db'
 import * as repo from '../src/main/repo'
@@ -17,6 +18,9 @@ import { describeRepos, repoRoot, taskTargets } from '../src/main/git/repos'
 import { projectInstructions } from '../src/main/orchestration/context'
 import { isRunning, startTask } from '../src/main/orchestration/pipeline'
 import { dispatchPrompt, parseDispatch } from '../src/main/orchestration/prompts'
+import { tasks as taskService } from '../src/main/services/tasks'
+import { repos as repoService } from '../src/main/services/repos'
+import { createWorktree, validateWorktree } from '../src/main/git/worktrees'
 
 const sh = (cwd: string, ...args: string[]) => execFileSync('git', args, { cwd, encoding: 'utf8' }).trim()
 const initRepo = (dir: string) => {
@@ -59,7 +63,7 @@ beforeEach(() => {
       else if (props.verdict) result = ok({ verdict: 'approve', summary: 'fine', comments: [] })
       else if (props.tier) result = ok({ tier: 'light', workerIndex: 2, summary: 'plan', instructions: 'do it' })
       else {
-        writeFileSync(join(opts.cwd, 'change.txt'), `changed by worker in ${opts.cwd}\n`)
+        writeFileSync(join(opts.cwd, 'change.txt'), `changed by worker in ${opts.cwd} (run ${calls.length})\n`)
         result = ok(null, 'done')
       }
       return { result: Promise.resolve(result), cancel: vi.fn() }
@@ -80,8 +84,8 @@ async function settle(): Promise<Task[]> {
   throw new Error('pipeline did not finish')
 }
 
-const assignment = (repoPath: string, extra: Record<string, unknown> = {}) => ({
-  repo: repoPath, title: `Change ${repoPath}`, tier: 'standard', workerIndex: 1, summary: `edit ${repoPath}`,
+const assignment = (repoPath: string, extra: Partial<RepoAssignment> = {}): RepoAssignment => ({
+  repo: repoPath, newRepo: false, title: `Change ${repoPath}`, tier: 'standard', workerIndex: 1, summary: `edit ${repoPath}`,
   instructions: `Edit ${repoPath}; the endpoint is GET /hello`, ...extra
 })
 
@@ -108,9 +112,11 @@ describe('task targets', () => {
     expect(await taskTargets(join(dir, 'nested'))).toEqual({ kind: 'multi', repos: ['api'] })
   })
   it('resolves repo roots', () => {
-    expect(repoRoot('/p', null)).toBe('/p')
-    expect(repoRoot('/p', '.')).toBe('/p')
-    expect(repoRoot('/p', 'apps/web')).toBe('/p/apps/web')
+    expect(() => repoRoot(root, null)).toThrow(`Resolve task repository failed in ${root}`)
+    expect(() => repoRoot(root, '.')).toThrow('not a git repository')
+    expect(repoRoot(join(root, 'api'), null)).toBe(join(root, 'api'))
+    expect(repoRoot(join(root, 'api'), '.')).toBe(join(root, 'api'))
+    expect(repoRoot(root, 'apps/web')).toBe(join(root, 'apps/web'))
   })
 })
 
@@ -120,7 +126,7 @@ describe('parseDispatch', () => {
       structured: {
         summary: 's',
         assignments: [
-          assignment('./api/', { tier: 'bogus' }),
+          assignment('./api/', { tier: 'bogus' as any }),
           assignment('api'),
           assignment('unknown'),
           assignment('web', { instructions: '  ' })
@@ -150,6 +156,13 @@ describe('parseDispatch new repositories', () => {
     expect(parse('full')).toEqual([])
     mkdirSync(join(root, 'emptydir'))
     expect(parse('emptydir')).toHaveLength(1)
+    writeFileSync(join(root, 'file'), 'x')
+    expect(parse('file')).toEqual([])
+  })
+  it('accepts a repository left behind by interrupted preparation', () => {
+    mkdirSync(join(root, 'mobile'))
+    sh(join(root, 'mobile'), 'init', '-q', '-b', 'main')
+    expect(parse('mobile')).toHaveLength(1)
   })
   it('requires newRepo for unknown paths and normalizes it for existing repos', () => {
     expect(parse('mobile', { newRepo: false })).toEqual([])
@@ -188,6 +201,192 @@ describe('workspace instructions', () => {
 })
 
 describe('multi-repo pipeline', () => {
+  it('creates, reviews, applies and follows up a new app using only its own history', async () => {
+    const heads = ['api', 'web'].map((name) => sh(join(root, name), 'rev-parse', 'HEAD'))
+    dispatchAnswer = { summary: 'New app', assignments: [assignment('mobile', { newRepo: true })] }
+    const task = repo.createTask({ projectId: project.id, title: 'Build mobile', description: 'Create an application' })
+    startTask(task.id)
+    await settle()
+    const ready = repo.getTask(task.id)
+    expect([ready.repo, ready.runState, ready.column]).toEqual(['mobile', 'waiting', 'review'])
+    const mobile = join(root, 'mobile')
+    expect(await validateWorktree(mobile, ready.worktreePath!, ready.branch)).toMatchObject({ ok: true })
+    expect(ready.branch).toMatch(/^aide\//)
+    expect((await taskService.diffSummary(task.id)).files.map((f) => f.path)).toEqual(['change.txt'])
+    expect(await taskService.diff(task.id)).toContain('+changed by worker')
+    const review = calls.find((c) => (c.jsonSchema as any)?.properties?.verdict)!
+    expect(review.cwd).toBe(ready.worktreePath)
+    expect(review.prompt).toContain('+changed by worker')
+    expect((await repoService.list(project.id)).find((r) => r.path === 'mobile')).toMatchObject({ branch: 'main', hasOrigin: false, hasCommits: true })
+    expect(await taskService.apply(task.id)).toMatchObject({ ok: true })
+    expect(sh(mobile, 'branch', '--show-current')).toBe('main')
+    expect(sh(mobile, 'log', '--format=%s')).toBe('Build mobile\nInitial commit')
+    expect(readFileSync(join(mobile, 'change.txt'), 'utf8')).toContain(ready.worktreePath)
+    expect(await taskService.diff(task.id)).toContain('+changed by worker')
+    await taskService.requestChanges(task.id, 'Add the next feature')
+    await settle()
+    const followup = repo.getTask(task.id)
+    expect([followup.repo, followup.worktreePath, followup.branch, followup.runState]).toEqual(['mobile', ready.worktreePath, ready.branch, 'waiting'])
+    expect((await taskService.diffSummary(task.id)).files.map((f) => f.path)).toEqual(['change.txt'])
+    expect(sh(followup.worktreePath!, 'merge-base', 'HEAD', 'main')).toBe(sh(mobile, 'rev-parse', 'HEAD'))
+    expect(['api', 'web'].map((name) => sh(join(root, name), 'rev-parse', 'HEAD'))).toEqual(heads)
+    for (const name of ['api', 'web']) expect(existsSync(join(root, name, 'change.txt'))).toBe(false)
+    expect(existsSync(join(root, '.git'))).toBe(false)
+  })
+
+  it.each([0, 1])('creates a new repository in a project with %i existing repositories', async (count) => {
+    rmSync(join(root, 'web'), { recursive: true })
+    if (!count) rmSync(join(root, 'api'), { recursive: true })
+    dispatchAnswer = { summary: 'New app', assignments: [assignment('mobile', { newRepo: true })] }
+    const task = repo.createTask({ projectId: project.id, title: 'Build mobile', description: '' })
+    startTask(task.id)
+    await settle()
+    expect(repo.getTask(task.id)).toMatchObject({ repo: 'mobile', runState: 'waiting' })
+    expect(sh(join(root, 'mobile'), 'rev-list', '--count', 'main')).toBe('1')
+    expect(calls[0].cwd).toBe(root)
+    expect(calls.find((c) => !c.readOnly)!.prompt).toContain('just created')
+    expect(existsSync(join(root, '.git'))).toBe(false)
+  })
+
+  it.each(['init', 'commit', 'worktree'] as const)('resumes the saved plan after restart following %s', async (phase) => {
+    const task = repo.createTask({ projectId: project.id, title: 'Build mobile', description: '' })
+    const mobile = join(root, 'mobile')
+    mkdirSync(mobile)
+    sh(mobile, 'init', '-q', '-b', 'main')
+    if (phase !== 'init') sh(mobile, '-c', 'user.name=T', '-c', 'user.email=t@example.com', 'commit', '--allow-empty', '-m', 'Initial commit')
+    const wt = phase === 'worktree' ? await createWorktree(mobile, task.id, task.title) : null
+    if (wt) writeFileSync(join(wt.path, 'saved.txt'), 'kept across restart\n')
+    repo.updateTask(task.id, { dispatchPlan: { summary: 'Saved plan', assignments: [assignment('mobile', { newRepo: true })], question: '' }, runState: 'running' })
+    getDb().$client.close()
+    initDb(join(dir, 'data'))
+    repo.recoverStaleRuns()
+    // A new dispatch would create another name: the durable intent must win.
+    dispatchAnswer = { assignments: [assignment('duplicate', { newRepo: true })] }
+    startTask(task.id)
+    await settle()
+    const ready = repo.getTask(task.id)
+    expect(ready).toMatchObject({ repo: 'mobile', runState: 'waiting', dispatchPlan: null })
+    expect(sh(mobile, 'rev-list', '--count', 'main')).toBe('1')
+    expect(calls.some((c) => (c.jsonSchema as any)?.properties?.assignments)).toBe(false)
+    expect(existsSync(join(root, 'duplicate'))).toBe(false)
+    expect(repo.listTasks(project.id)).toHaveLength(1)
+    if (wt) expect(readFileSync(join(ready.worktreePath!, 'saved.txt'), 'utf8')).toBe('kept across restart\n')
+  })
+
+  it.each([
+    { target: 'mobile-app', feedback: 'Use mobile-app as the new name' },
+    { target: 'api', feedback: 'Use the existing api repository' },
+    { target: 'api', feedback: null }
+  ])('replans a collision on retry with target $target and feedback $feedback', async ({ target, feedback }) => {
+    mkdirSync(join(root, 'mobile'))
+    writeFileSync(join(root, 'mobile', 'mine.txt'), 'keep me')
+    const task = repo.createTask({ projectId: project.id, title: 'Build mobile', description: '' })
+    // A saved plan can predate a collision or come from an earlier application version.
+    repo.updateTask(task.id, { dispatchPlan: { summary: 'Saved plan', assignments: [assignment('mobile', { newRepo: true })], question: '' } })
+    startTask(task.id)
+    await settle()
+    expect(repo.getTask(task.id)).toMatchObject({ runState: 'needs_input', dispatchPlan: null })
+    expect(repo.getTask(task.id).statusText).toContain(`Prepare repository failed in ${join(root, 'mobile')}`)
+    expect(repo.getTask(task.id).statusText).toContain('Send your choice in a follow-up')
+    expect(repo.getTask(task.id).statusText).not.toContain('explicitly attach')
+    expect(readFileSync(join(root, 'mobile', 'mine.txt'), 'utf8')).toBe('keep me')
+    expect(calls).toHaveLength(0)
+    dispatchAnswer = { assignments: [assignment(target, { newRepo: target !== 'api' })] }
+    if (feedback) await taskService.requestChanges(task.id, feedback)
+    else startTask(task.id)
+    await settle()
+    expect(repo.getTask(task.id)).toMatchObject({ repo: target, runState: 'waiting', dispatchPlan: null })
+    const dispatch = calls.filter((c) => (c.jsonSchema as any)?.properties?.assignments)
+    expect(dispatch).toHaveLength(1)
+    expect(dispatch[0].prompt).toContain('Target folder contains files')
+    if (feedback) expect(dispatch[0].prompt).toContain(feedback)
+    expect(readFileSync(join(root, 'mobile', 'mine.txt'), 'utf8')).toBe('keep me')
+    expect(existsSync(join(root, 'mobile', '.git'))).toBe(false)
+  })
+
+  it('reconsiders interrupted preparation when the user supplies a new repository choice', async () => {
+    const mobile = join(root, 'mobile')
+    mkdirSync(mobile)
+    sh(mobile, 'init', '-q', '-b', 'main')
+    sh(mobile, '-c', 'user.name=T', '-c', 'user.email=t@example.com', 'commit', '--allow-empty', '-m', 'Initial commit')
+    const head = sh(mobile, 'rev-parse', 'HEAD')
+    const task = repo.createTask({ projectId: project.id, title: 'Build mobile', description: '' })
+    repo.updateTask(task.id, { dispatchPlan: { summary: 'Saved plan', assignments: [assignment('mobile', { newRepo: true })], question: '' }, runState: 'failed', statusText: 'Interrupted during preparation' })
+    dispatchAnswer = { assignments: [assignment('api')] }
+    await taskService.requestChanges(task.id, 'Use the existing api repository instead')
+    await settle()
+    expect(repo.getTask(task.id)).toMatchObject({ repo: 'api', runState: 'waiting', dispatchPlan: null })
+    expect(calls[0].prompt).toContain('Use the existing api repository instead')
+    expect(calls[0].prompt).toContain('Interrupted during preparation')
+    expect(sh(mobile, 'rev-parse', 'HEAD')).toBe(head)
+    expect(sh(mobile, 'branch', '--format=%(refname:short)')).toBe('main')
+  })
+
+  it('continues after a deleted worktree using the saved branch and its history', async () => {
+    dispatchAnswer = { assignments: [assignment('mobile', { newRepo: true })] }
+    const task = repo.createTask({ projectId: project.id, title: 'Build mobile', description: '' })
+    startTask(task.id)
+    await settle()
+    const first = repo.getTask(task.id)
+    const head = sh(first.worktreePath!, 'rev-parse', 'HEAD')
+    rmSync(first.worktreePath!, { recursive: true })
+    repo.updateTask(task.id, { title: 'Renamed task' })
+    startTask(task.id, { feedback: 'Continue after restart' })
+    await settle()
+    const ready = repo.getTask(task.id)
+    expect(ready).toMatchObject({ repo: 'mobile', worktreePath: first.worktreePath, branch: first.branch, runState: 'waiting' })
+    expect(sh(ready.worktreePath!, 'rev-parse', 'HEAD^')).toBe(head)
+    expect(sh(join(root, 'mobile'), 'rev-list', '--count', 'main')).toBe('1')
+  })
+
+  it('does not split a completed parent into duplicate children on retry', async () => {
+    dispatchAnswer = { assignments: [assignment('api'), assignment('mobile', { newRepo: true }), assignment('mobile', { newRepo: true })] }
+    const task = repo.createTask({ projectId: project.id, title: 'Build app', description: '' })
+    startTask(task.id)
+    await settle()
+    const ids = repo.listTasks(project.id).map((t) => t.id).sort()
+    startTask(task.id)
+    await settle()
+    expect(repo.listTasks(project.id).map((t) => t.id).sort()).toEqual(ids)
+    expect(ids).toHaveLength(3)
+    expect(sh(join(root, 'mobile'), 'rev-list', '--count', 'main')).toBe('1')
+  })
+
+  it.each(['foreign', 'plain', 'root', 'unbound', 'branch'] as const)('preserves an old task with a %s binding and blocks workers, diff and apply', async (kind) => {
+    const wt = await createWorktree(join(root, 'api'), 'old-task', 'Old task')
+    const plain = join(root, 'plain')
+    mkdirSync(plain)
+    writeFileSync(join(plain, 'mine.txt'), 'preserve me')
+    writeFileSync(join(wt.path, 'uncommitted.txt'), 'preserve me too')
+    const task = repo.createTask({ projectId: project.id, title: 'Old task', description: '', repo: kind === 'root' ? '.' : kind === 'unbound' ? null : 'web' })
+    repo.updateTask(task.id, { worktreePath: kind === 'plain' ? plain : wt.path, branch: ['branch', 'root', 'unbound'].includes(kind) ? 'wrong-branch' : wt.branch, ...(kind === 'branch' ? { repo: 'api' } : {}) })
+    startTask(task.id, { feedback: 'Continue' })
+    await settle()
+    const failed = repo.getTask(task.id)
+    expect(failed.runState).toBe('failed')
+    expect(failed.statusText).toContain(kind === 'root' || kind === 'unbound' ? 'Resolve task repository failed' : 'Validate worktree')
+    expect(failed.statusText).toContain(root)
+    expect(calls).toHaveLength(0)
+    await expect(taskService.diff(task.id)).rejects.toThrow(/failed/)
+    await expect(taskService.apply(task.id)).rejects.toThrow(/failed/)
+    expect(readFileSync(join(plain, 'mine.txt'), 'utf8')).toBe('preserve me')
+    expect(readFileSync(join(wt.path, 'uncommitted.txt'), 'utf8')).toBe('preserve me too')
+    expect(sh(join(root, 'api'), 'branch', '--list', wt.branch)).toContain(wt.branch)
+    expect(existsSync(join(root, '.git'))).toBe(false)
+  })
+
+  it.each([null, '.'])('recovers a legacy %s binding only when Git identifies its repository and saved branch', async (binding) => {
+    const wt = await createWorktree(join(root, 'api'), 'old-task', 'Old task')
+    writeFileSync(join(wt.path, 'saved.txt'), 'preserved\n')
+    const task = repo.createTask({ projectId: project.id, title: 'Old task', description: '', repo: binding })
+    repo.updateTask(task.id, { worktreePath: wt.path, branch: wt.branch })
+    startTask(task.id, { workerIndex: 0 })
+    await settle()
+    expect(repo.getTask(task.id)).toMatchObject({ repo: 'api', branch: wt.branch, worktreePath: wt.path, runState: 'waiting' })
+    expect(readFileSync(join(wt.path, 'saved.txt'), 'utf8')).toBe('preserved\n')
+    expect(existsSync(join(root, '.git'))).toBe(false)
+  })
+
   it('splits a task into one task per repo, each worked on and reviewed in its own repo worktree', async () => {
     dispatchAnswer = { summary: 'API and client', assignments: [assignment('api'), assignment('web', { tier: 'trivial', workerIndex: 3 })] }
     const parent = repo.createTask({ projectId: project.id, title: 'Add hello', description: 'Add a hello endpoint and show it' })
