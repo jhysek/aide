@@ -1,3 +1,5 @@
+import { desktopStatus } from './desktopStatus'
+import { getNotification } from './notifications'
 import * as repo from '../repo'
 import { tasks, assertTaskInProject, assertRunInTask } from '../services/tasks'
 import { chat } from '../services/chat'
@@ -38,6 +40,8 @@ const knownRepo = (p: { projectId: string; repoPath: string }) => { resolveRepo(
  * terminal, deploy/push, destructive removal and project settings stay local.
  */
 export const operations: Readonly<Record<string, Operation>> = Object.freeze({
+  'desktop.status': operation('query', v.object({}), (_p, { device }) => desktopStatus(device)),
+  'notifications.get': operation('query', v.object({ hint: v.id }), (p, { device }) => getNotification(device, p.hint)),
   'projects.list': operation('query', v.object({}), (_p, { device }) => snapshot(device).projects),
   'tasks.list': operation('query', v.object(project), (p) => tasks.list(p.projectId)),
   'tasks.get': operation('query', v.object(task), (p) => assertTaskInProject(p.taskId, p.projectId)),

@@ -1,0 +1,155 @@
+# Desktop remote access
+
+Remote access is disabled by default. Open **Remote access** in the sidebar,
+enable it, and scan **Pair phone** using the mobile app. The QR selects the relay
+on the phone; no address entry is needed there. Codes expire after five minutes
+and authorize one pairing. Cancelled, expired and disconnected offers require a
+new code. Treat the displayed QR as a temporary credential.
+
+The default endpoint is `wss://relay.aide.dev/v1/ws` (deployment placeholder).
+Developers can override it with `AIDE_RELAY_URL`. Self-hosted endpoints must use
+`wss://host[:port]/v1/ws`; unencrypted `ws` is accepted only on loopback for local
+development. TLS verification is always enabled. Changing relays keeps old
+pairings visible, marked **Paired on another relay**, without trusting their pins
+on the new relay.
+
+The connection belongs to Electron's main process. Closing the last macOS window
+keeps it running. Suspend and full application quit close the socket and make
+the desktop unavailable; resume and offline-to-online network transitions
+reconnect. Unlocking reconnects only after suspend or when the connection is
+unavailable. Peer validation errors do not disconnect other phones. The client
+also uses heartbeats and exponential retry up to 30 seconds
+for service restarts and broken sockets. There is no background daemon. Replaced
+or revoked desktop identities stop automatic retries and require a user action.
+
+## Trust and persistence
+
+`vendor/` contains the protocol, crypto and client from relay commit
+`91984440f369e040eb769830895595a9d7633872`, unchanged. Re-sync those files from
+the relay instead of patching them here. The normative specification is the
+relay repository's `docs/PROTOCOL.md`.
+
+The Ed25519 identity is serialized only in main and encrypted with Electron
+`safeStorage` into `userData/remote-identity.enc`, mode 0600. Unavailable secure
+storage and Linux's `basic_text` backend are refused. Failed reads never silently
+replace the identity. Resetting the identity revokes all local phone permissions
+and requires pairing again. The database contains verified public pins, relay
+URLs, pairing/last-seen times, permission scopes, revocation tombstones, persistent
+per-phone event counters, and generic notification hints. Incomplete pins are
+never loaded at startup and are purged after ten minutes.
+Fresh verified QR pairing can replace an existing phone's pin after removal,
+desktop identity reset, or a relay change. It resets permissions to the pairing
+defaults and clears local revocation; the phone name and event counter survive.
+
+Only a locally generated handle, expiry and PNG data URL cross pairing IPC.
+Private identity material, raw QR text, tokens, pairing IDs and pairing secrets
+do not cross IPC or enter logs. New code does not log raw client exceptions.
+Removing a phone commits local revocation before sending any relay requests,
+drops subscriptions and queued pushes, and persists a pending relay revocation
+until acknowledgement. Reconnection retries outstanding revocations and
+reconciles locally active phones with a successful relay device list. A failed
+list request never revokes local phones.
+
+## Encrypted application contract
+
+The relay's authenticated `from` is the only identity supplied to the dispatcher.
+The bridge accepts:
+
+```ts
+{ kind: 'command', requestId, method, params }
+```
+
+`method` is an operation in `remote/operations.ts`. `requestId` becomes the
+durable `commandId` for mutations. Retrying the same operation must reuse the
+same ID, including after reconnect or restart. Independent commands may execute
+concurrently; the relay client serializes encrypted sends per phone. Replies
+always contain the full remote API envelope:
+
+```ts
+{ kind: 'response', requestId, result: RemoteResponse }
+// Includes { ok: false, error, state } for pending/interrupted commands.
+```
+
+Application errors use that response envelope. They do not use `kind: 'error'`.
+For JSON responses above 150 KiB, the desktop first sends an encrypted
+`application/json` transfer, followed by:
+
+```ts
+{ kind: 'response', requestId,
+  result: { transferred: { sha256, size, mime: 'application/json' } } }
+```
+
+The phone matches the completed transfer by SHA-256 (base64url without padding),
+then parses its UTF-8 bytes into the original `RemoteResponse`. Above 25 MiB it
+receives `{ ok: false, error: { code: 'busy', message: 'Response too large.' } }`.
+
+Live state events are scoped and independently encrypted for each phone:
+
+```ts
+{ kind: 'event', seq, name: event.type, data: { epoch, event: AideEvent } }
+```
+
+Outer `seq` is a **per-phone persistent** monotonic delivery counter. It survives
+desktop and E2E session restarts. Inner `event.seq` and status `data.seq` are the
+process-wide Aide sync cursor. Keep these two cursors separate. `epoch` is opaque,
+bound to the process and that phone's permission scope.
+
+On `{ kind: 'resume', lastSeq }`, the desktop sends `name: 'desktop.status'` with
+`{ online: true, desktopName, appVersion, epoch, seq }`. It does not replay relay
+frames. Subscribe/buffer live events, call `sync.resume { epoch, sinceSeq }` with
+the Aide cursor, or `sync.snapshot` on a gap, then apply buffered Aide events whose
+inner sequence is above the response cursor. Query `desktop.status {}` returns
+the same scoped status. Relay presence reports desktop online/offline; status is
+also refreshed periodically for established sessions. Phone online dots indicate
+an established E2E session; a silently lost phone can remain shown online until
+the next status send detects the loss (normally within twenty seconds).
+
+## Notifications
+
+Task transitions into review/waiting, done, or failure produce
+`review_requested`, `task_completed`, or `task_failed`. A connected phone receives
+an encrypted `notification` event containing `{ hint, kind, projectId, taskId }`.
+Other phones receive a gateway push with only a fresh random 16-byte base64url
+hint. The relay chooses the fixed generic text; no task names or descriptions
+appear in gateway requests. One desktop-wide queue spaces pushes by at least
+5.2 seconds and coalesces a phone's pending notifications to its latest hint.
+Gateway failures are ignored; they cannot fail agent work.
+
+`notifications.get { hint }` is a read operation returning
+`{ kind, projectId, taskId, createdAt }`. Hints are retained for seven days and
+resolve only for their original phone with current project read authorization;
+other callers receive `not_found`.
+
+## Verification
+
+Run `pnpm typecheck`, `pnpm test`, and `pnpm build`. The relay tests cover secure
+identity persistence/refusal, URL policy, command mapping/deduplication, large
+responses, two independently scoped phones, durable event counters, cancellation,
+expiry, connection lifecycle, revocation/reconciliation and notification access
+and push coalescing. An in-memory socket integration test exercises the actual
+vendored E2E pairing/session implementation with two phones, restart, task create
+and start, and active revocation. QR rendering and actual TLS, Keychain, push-provider and OS
+sleep behaviour also need the device checks below.
+
+1. Enable access, pair a phone, and confirm its name appears. Restart Aide and
+   the phone, then confirm reconnection with the same identities and permissions.
+2. Pair a second phone. Confirm both receive authorized changes independently.
+3. Remove the active first phone. Its access must end immediately and its socket
+   close with 4003; the other phone must still work. Restart both sides and check
+   that the revoked phone remains denied. Repeat removal while offline, then
+   reconnect to exercise the persisted relay-revocation retry.
+4. Cancel a QR and attempt to claim it; repeat after expiry and after a relay
+   disconnect. A fresh code must be required, with the appropriate UI result.
+5. Switch networks, disconnect/reconnect networking, restart the relay service,
+   and sleep/wake the Mac. Confirm fresh authenticated sessions resume and task
+   agents continue independently of mobile transport failures.
+6. Close all macOS windows and confirm phone access continues. Reopen a window;
+   the status should match. Fully quit or sleep and confirm offline presence.
+7. From a phone, call `tasks.create`, then `tasks.start`. Repeat each with its
+   original request ID after reconnect and verify one task and one registration.
+8. Complete a task, enter review, and cause an agent error with phones both
+   connected and backgrounded. Confirm generic pushes, scoped hint lookup, and
+   no task text in gateway traffic. Provider credentials are required on relay.
+9. Test a custom relay, then switch back. Old phones must be marked as paired on
+   another relay and cannot connect through the selected relay. Test unavailable
+   Keychain, rejected desktop identity, retry, and explicit identity reset.

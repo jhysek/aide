@@ -1,4 +1,6 @@
-import { CircleHelp, FolderPlus, Settings2 } from 'lucide-react'
+import { useState } from 'react'
+import { RemoteAccessSettings } from './RemoteAccessSettings'
+import { CircleHelp, FolderPlus, Settings2, Smartphone } from 'lucide-react'
 import { motion } from 'motion/react'
 import { cn } from '@/lib/cn'
 import { Button } from '@/components/ui'
@@ -18,6 +20,7 @@ function hue(id: string): number {
 }
 
 export function Sidebar() {
+  const [remoteOpen, setRemoteOpen] = useState(false)
   const projects = useStore((s) => s.projects)
   const activeId = useStore((s) => s.activeProjectId)
   const tasks = useStore((s) => s.tasks)
@@ -136,6 +139,10 @@ export function Sidebar() {
       )}
 
       <UsagePanel />
+      <Button variant="ghost" className="mt-2 justify-start" onClick={() => setRemoteOpen(true)}>
+        <Smartphone size={14} /> Remote access
+      </Button>
+      {remoteOpen && <RemoteAccessSettings onClose={() => setRemoteOpen(false)} />}
 
       {activeId && (
         <Button variant="ghost" className="mt-2 justify-start" onClick={() => set({ settingsOpen: true })}>

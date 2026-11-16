@@ -20,6 +20,7 @@ import type {
 
 /** Request/response API exposed to the renderer as `window.aide`. */
 export interface AideApi {
+  remoteAccess: import('./remoteAccess').RemoteAccessApi
   projects: {
     list(): Promise<Project[]>
     /** Opens a folder picker; returns null when cancelled. */
@@ -100,6 +101,9 @@ export interface AideApi {
 }
 
 export const IPC = {
+  evRemoteAccessStatus: 'remoteAccess:status',
+  evRemoteAccessPairing: 'remoteAccess:pairing',
+  evRemoteAccessDevices: 'remoteAccess:devices',
   projectsList: 'projects:list',
   projectsCreate: 'projects:create',
   projectsUpdate: 'projects:update',

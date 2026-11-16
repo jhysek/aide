@@ -11,7 +11,7 @@ function visible(device: Device, event: AideEvent): boolean {
 
 // A cursor from an old permission scope cannot resume a previously loaded
 // snapshot: otherwise removed projects would remain on the reconnecting client.
-function scopeEpoch(device: Device): string {
+export function scopeEpoch(device: Device): string {
   return `${epoch}_${createHash('sha256').update(deviceScope(device)).digest('hex').slice(0, 32)}`
 }
 

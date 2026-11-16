@@ -14,6 +14,21 @@ function subscribe<T>(channel: string) {
 }
 
 const api: AideApi = {
+  remoteAccess: {
+    getSettings: invoke('remoteAccess.getSettings') as AideApi['remoteAccess']['getSettings'],
+    setSettings: invoke('remoteAccess.setSettings') as AideApi['remoteAccess']['setSettings'],
+    getStatus: invoke('remoteAccess.getStatus') as AideApi['remoteAccess']['getStatus'],
+    retry: invoke('remoteAccess.retry') as AideApi['remoteAccess']['retry'],
+    startPairing: invoke('remoteAccess.startPairing') as AideApi['remoteAccess']['startPairing'],
+    cancelPairing: invoke('remoteAccess.cancelPairing') as AideApi['remoteAccess']['cancelPairing'],
+    listDevices: invoke('remoteAccess.listDevices') as AideApi['remoteAccess']['listDevices'],
+    renameDevice: invoke('remoteAccess.renameDevice') as AideApi['remoteAccess']['renameDevice'],
+    removeDevice: invoke('remoteAccess.removeDevice') as AideApi['remoteAccess']['removeDevice'],
+    resetIdentity: invoke('remoteAccess.resetIdentity') as AideApi['remoteAccess']['resetIdentity'],
+    onStatus: subscribe(IPC.evRemoteAccessStatus),
+    onPairing: subscribe(IPC.evRemoteAccessPairing),
+    onDevices: subscribe(IPC.evRemoteAccessDevices)
+  },
   projects: {
     list: invoke(IPC.projectsList) as AideApi['projects']['list'],
     create: invoke(IPC.projectsCreate) as AideApi['projects']['create'],

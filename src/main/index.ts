@@ -1,3 +1,4 @@
+import { startRemoteAccess, stopRemoteAccess } from './remote/relay'
 import { join } from 'node:path'
 import { app, BrowserWindow, shell } from 'electron'
 import { initAttachments } from './attachments'
@@ -55,6 +56,7 @@ app.whenReady().then(() => {
   recoverStaleRuns()
   recoverStaleChatTurns()
   registerIpc()
+  startRemoteAccess()
   createWindow()
 
   app.on('activate', () => {
@@ -63,6 +65,7 @@ app.whenReady().then(() => {
 })
 
 app.on('before-quit', () => {
+  stopRemoteAccess()
   cancelAllChats()
   cancelAll()
   stopKeepAwake()

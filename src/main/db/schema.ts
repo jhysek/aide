@@ -75,6 +75,12 @@ export const remoteDevices = sqliteTable('remote_devices', {
   canRead: integer('can_read', { mode: 'boolean' }).notNull(),
   canControl: integer('can_control', { mode: 'boolean' }).notNull(),
   projectIds: text('project_ids', { mode: 'json' }).$type<string[] | null>(),
+  publicKey: text('public_key'),
+  relayUrl: text('relay_url'),
+  pairedAt: integer('paired_at'),
+  lastSeenAt: integer('last_seen_at'),
+  relayRevokePending: integer('relay_revoke_pending', { mode: 'boolean' }).notNull().default(false),
+  eventSeq: integer('event_seq').notNull().default(0),
   revokedAt: integer('revoked_at'),
   createdAt: integer('created_at').notNull()
 })
@@ -93,13 +99,39 @@ export const remoteCommands = sqliteTable('remote_commands', {
   completedAt: integer('completed_at')
 }, (table) => [uniqueIndex('remote_device_command').on(table.deviceId, table.commandId)])
 
+export const appSettings = sqliteTable('app_settings', {
+  key: text('key').primaryKey(),
+  value: text('value', { mode: 'json' }).$type<unknown>().notNull()
+})
+
+export const remoteNotifications = sqliteTable('remote_notifications', {
+  hint: text('hint').primaryKey(),
+  deviceId: text('device_id').notNull(),
+  kind: text('kind').$type<import('@shared/remoteAccess').NotificationKind>().notNull(),
+  projectId: text('project_id').notNull(),
+  taskId: text('task_id').notNull(),
+  createdAt: integer('created_at').notNull()
+})
+
 export const DDL = `
+CREATE TABLE IF NOT EXISTS app_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS remote_notifications (
+  hint TEXT PRIMARY KEY, device_id TEXT NOT NULL, kind TEXT NOT NULL,
+  project_id TEXT NOT NULL, task_id TEXT NOT NULL, created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS remote_notification_created ON remote_notifications(created_at);
 CREATE TABLE IF NOT EXISTS remote_devices (
   id TEXT PRIMARY KEY,
   name TEXT NOT NULL,
   can_read INTEGER NOT NULL,
   can_control INTEGER NOT NULL,
   project_ids TEXT,
+  public_key TEXT,
+  relay_url TEXT,
+  paired_at INTEGER,
+  last_seen_at INTEGER,
+  relay_revoke_pending INTEGER NOT NULL DEFAULT 0,
+  event_seq INTEGER NOT NULL DEFAULT 0,
   revoked_at INTEGER,
   created_at INTEGER NOT NULL
 );
