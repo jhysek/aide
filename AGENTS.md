@@ -4,7 +4,5 @@
 ## Structure
 
 - application - electron desktop application for agentic development; this is aIDE
-- relay - service for connectiong with mobile app
+- relay - relay service connecting desktop aIDE with the mobile app (WSS, E2E encrypted, deployed via Kamal)
 - ??? - mobile app
-
-

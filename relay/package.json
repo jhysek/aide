@@ -1,0 +1,53 @@
+{
+  "name": "@aide/relay",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
+  "packageManager": "pnpm@10.12.1",
+  "exports": {
+    "./protocol": {
+      "types": "./dist/protocol/index.d.ts",
+      "import": "./dist/protocol/index.js"
+    },
+    "./crypto": {
+      "types": "./dist/crypto/index.d.ts",
+      "import": "./dist/crypto/index.js"
+    },
+    "./client": {
+      "types": "./dist/client/index.d.ts",
+      "import": "./dist/client/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc --noEmit",
+    "start": "node dist/server/main.js",
+    "dev": "tsx src/server/main.ts",
+    "test": "vitest run",
+    "backup": "node dist/server/backup.js"
+  },
+  "dependencies": {
+    "better-sqlite3": "13.2.0",
+    "jose": "6.2.2",
+    "libsodium-wrappers-sumo": "0.7.15",
+    "pino": "9.14.0",
+    "ws": "8.18.3",
+    "zod": "4.3.6"
+  },
+  "devDependencies": {
+    "@types/better-sqlite3": "7.6.13",
+    "@types/node": "24.19.2",
+    "@types/ws": "8.18.1",
+    "tsx": "^4.20.6",
+    "typescript": "5.9.3",
+    "vitest": "5.1.0"
+  },
+  "pnpm": {
+    "onlyBuiltDependencies": [
+      "better-sqlite3"
+    ]
+  }
+}
