@@ -43,7 +43,13 @@ export function registerIpc(): void {
     return statusAll(projectId)
   }
   handle(IPC.reposList, (projectId: string) => {
-    if (repo.getProject(projectId).settings.repos === undefined) return rescan(projectId)
+    const project = repo.getProject(projectId)
+    const scanned = repos.scanRepos(project.path)
+    const known = project.settings.repos
+    // Persist only when the list changed, so new/removed repos show up on a plain refresh too.
+    if (!known || known.length !== scanned.length || known.some((r, i) => r !== scanned[i])) {
+      repo.updateProject(projectId, { settings: { ...project.settings, repos: scanned } })
+    }
     return statusAll(projectId)
   })
   handle(IPC.reposSetHidden, (projectId: string, p: string, hidden: boolean) => {

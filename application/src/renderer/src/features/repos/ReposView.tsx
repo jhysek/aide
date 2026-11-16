@@ -18,6 +18,7 @@ export function ReposView({ project }: { project: Project }) {
   const [deploying, setDeploying] = useState<Set<string>>(() => new Set())
   const inFlight = useRef(false)
   const pending = useRef(false)
+  const pendingRescan = useRef(false)
 
   const hiddenRepos = project.settings.hiddenRepos
   const visibleRepos = repos?.filter((r) => !hiddenRepos?.includes(r.path)) ?? null
@@ -29,19 +30,38 @@ export function ReposView({ project }: { project: Project }) {
     }))
   }, [repos, hiddenRepos, project.id])
 
+  const syncProject = useCallback(async () => {
+    const current = (await window.aide.projects.list()).find((p) => p.id === project.id)
+    if (current) {
+      useStore.setState((s) => ({
+        projects: s.projects.map((p) => p.id === project.id
+          ? { ...p, settings: { ...p.settings, repos: current.settings.repos, hiddenRepos: current.settings.hiddenRepos } }
+          : p)
+      }))
+    }
+  }, [project.id])
+
   const refresh = useCallback(
-    async (opts?: { silent?: boolean }) => {
+    async (opts?: { silent?: boolean; rescan?: boolean }) => {
       if (inFlight.current) {
         // A running refresh may predate the caller's change: run once more when it finishes.
         pending.current = true
+        if (opts?.rescan) pendingRescan.current = true
         return
       }
       inFlight.current = true
       if (!opts?.silent) setBusy(true)
       try {
-        setRepos(await window.aide.repos.list(project.id))
+        const doRescan = opts?.rescan || pendingRescan.current
+        pendingRescan.current = false
+        const list = await (doRescan ? window.aide.repos.rescan(project.id) : window.aide.repos.list(project.id))
+        setRepos(list)
+        const settings = useStore.getState().projects.find((p) => p.id === project.id)?.settings
+        const known = (settings?.repos ?? []).filter((r) => !settings?.hiddenRepos?.includes(r))
+        // Only touch the store when the list changed (a new hiddenRepos array would retrigger the poll effect).
+        if (known.length !== list.length || list.some((r) => !known.includes(r.path))) await syncProject()
       } catch (e) {
-        if (!opts?.silent) toast.error('Could not read repositories', { description: String(e) })
+        if (!opts?.silent || opts?.rescan) toast.error(opts?.rescan ? 'Rescan failed' : 'Could not read repositories', { description: String(e) })
       } finally {
         inFlight.current = false
         setBusy(false)
@@ -74,24 +94,7 @@ export function ReposView({ project }: { project: Project }) {
     }
   }
 
-  const rescan = async () => {
-    setBusy(true)
-    try {
-      setRepos(await window.aide.repos.rescan(project.id))
-      const current = (await window.aide.projects.list()).find((p) => p.id === project.id)
-      if (current) {
-        useStore.setState((s) => ({
-          projects: s.projects.map((p) => p.id === project.id
-            ? { ...p, settings: { ...p.settings, repos: current.settings.repos, hiddenRepos: current.settings.hiddenRepos } }
-            : p)
-        }))
-      }
-    } catch (e) {
-      toast.error('Rescan failed', { description: String(e) })
-    } finally {
-      setBusy(false)
-    }
-  }
+  const rescan = () => refresh({ rescan: true })
 
   const deploy = async (r: RepoStatus) => {
     setDeploying((current) => new Set(current).add(r.path))

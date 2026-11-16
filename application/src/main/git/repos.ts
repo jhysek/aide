@@ -15,8 +15,7 @@ export function scanRepos(root: string): string[] {
     const abs = rel === '.' ? root : join(root, rel)
     const isRepo = existsSync(join(abs, '.git'))
     if (isRepo) found.push(rel)
-    // Below a repo we stop, except under the root repo where nested repos are common.
-    if (isRepo && rel !== '.') return
+    // Keep descending below repos too: nested repos are listed and excluded from their parent by nestedRepos().
     if (depth >= MAX_DEPTH) return
     let entries
     try {
@@ -51,7 +50,9 @@ export type TaskTargets =
  */
 export async function taskTargets(projectPath: string): Promise<TaskTargets> {
   if (await isGitRepo(projectPath)) return { kind: 'single', repo: '.' }
-  const found = scanRepos(projectPath).filter((r) => r !== '.')
+  const all = scanRepos(projectPath).filter((r) => r !== '.')
+  // Repos inside other repos (clones in tmp/ etc.) are never task targets.
+  const found = all.filter((r) => !all.some((o) => o !== r && r.startsWith(`${o}/`)))
   if (!found.length) return { kind: 'none' }
   if (found.length === 1) return { kind: 'single', repo: found[0] }
   return { kind: 'multi', repos: found }

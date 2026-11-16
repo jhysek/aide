@@ -33,10 +33,10 @@ describe('scanRepos', () => {
     mkdirSync(join(tmp, '.hidden', 'x', '.git'), { recursive: true })
     expect(scanRepos(tmp)).toEqual(['.', 'api', 'apps/web'])
   })
-  it('does not descend into nested repos and works without a root repo', () => {
+  it('finds repos nested inside non-root repos and works without a root repo', () => {
     init(join(tmp, 'api'))
     init(join(tmp, 'api', 'sub'))
-    expect(scanRepos(tmp)).toEqual(['api'])
+    expect(scanRepos(tmp)).toEqual(['api', 'api/sub'])
   })
   it('finds a repository moved into application when the project root is not a repo', () => {
     init(join(tmp, 'application'))

@@ -98,6 +98,12 @@ describe('task targets', () => {
     mkdirSync(join(dir, 'empty'))
     expect(await taskTargets(join(dir, 'empty'))).toEqual({ kind: 'none' })
   })
+  it('ignores repos nested inside other repos as task targets', async () => {
+    mkdirSync(join(dir, 'nested'))
+    initRepo(join(dir, 'nested', 'api'))
+    initRepo(join(dir, 'nested', 'api', 'sub'))
+    expect(await taskTargets(join(dir, 'nested'))).toEqual({ kind: 'single', repo: 'api' })
+  })
   it('resolves repo roots', () => {
     expect(repoRoot('/p', null)).toBe('/p')
     expect(repoRoot('/p', '.')).toBe('/p')
