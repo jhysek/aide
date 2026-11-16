@@ -9,7 +9,8 @@ export const COLUMNS: { id: Column; title: string }[] = [
 ]
 
 /** What the agents are doing right now, independent of the column. */
-export type RunState = 'idle' | 'running' | 'waiting' | 'failed'
+/** needs_input: an agent asked the user a question; the task stays in In Progress until answered. */
+export type RunState = 'idle' | 'running' | 'waiting' | 'needs_input' | 'failed'
 
 /** Task complexity tiers, from cheapest to most capable. */
 export type Tier = 'trivial' | 'light' | 'standard' | 'hard'

@@ -1,4 +1,4 @@
-import { FolderPlus, Settings2 } from 'lucide-react'
+import { CircleHelp, FolderPlus, Settings2 } from 'lucide-react'
 import { motion } from 'motion/react'
 import { cn } from '@/lib/cn'
 import { Button } from '@/components/ui'
@@ -24,6 +24,10 @@ export function Sidebar() {
   const setActive = useStore((s) => s.setActiveProject)
   const createProject = useStore((s) => s.createProject)
   const set = useStore((s) => s.set)
+  const setProjectTab = useStore((s) => s.setProjectTab)
+  const asking = Object.values(tasks)
+    .filter((t) => t.runState === 'needs_input')
+    .sort((a, b) => b.updatedAt - a.updatedAt)
 
   return (
     <aside className="flex w-[232px] shrink-0 flex-col px-3 pb-3">
@@ -39,6 +43,7 @@ export function Sidebar() {
           const own = Object.values(tasks).filter((t) => t.projectId === p.id)
           const running = own.filter((t) => t.runState === 'running').length
           const waiting = own.filter((t) => t.runState === 'waiting').length
+          const needsInput = own.filter((t) => t.runState === 'needs_input').length
           const failed = own.filter((t) => t.runState === 'failed').length
           const active = p.id === activeId
           const h = hue(p.id)
@@ -81,6 +86,11 @@ export function Sidebar() {
                 {waiting > 0 && (
                   <span className="rounded-full bg-waiting/15 px-1.5 text-[10px] font-semibold text-waiting tabular-nums">{waiting}</span>
                 )}
+                {needsInput > 0 && (
+                  <span className="rounded-full bg-waiting/25 px-1.5 text-[10px] font-semibold text-waiting tabular-nums" title="Needs your input">
+                    ?{needsInput}
+                  </span>
+                )}
                 {failed > 0 && (
                   <span className="rounded-full bg-failed/15 px-1.5 text-[10px] font-semibold text-failed tabular-nums">{failed}</span>
                 )}
@@ -99,6 +109,31 @@ export function Sidebar() {
           </button>
         )}
       </nav>
+
+      {asking.length > 0 && (
+        <div className="mt-2">
+          <div className="flex items-center gap-1.5 px-2 pb-1 text-[11px] font-medium tracking-wider text-waiting uppercase">
+            <CircleHelp size={12} /> Needs input · {asking.length}
+          </div>
+          <div className="flex max-h-[148px] flex-col gap-0.5 overflow-y-auto">
+            {asking.map((t) => (
+              <button
+                key={t.id}
+                onClick={() => {
+                  setActive(t.projectId)
+                  setProjectTab(t.projectId, 'tasks')
+                  useStore.getState().selectTask(t.id)
+                }}
+                className="rounded-lg px-2 py-1 text-left hover:bg-white/[0.05]"
+                title={t.statusText ?? undefined}
+              >
+                <span className="block truncate text-[12px] text-fg/90">{t.title}</span>
+                <span className="block truncate text-[10px] text-faint">{projects.find((p) => p.id === t.projectId)?.name}</span>
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
 
       <UsagePanel />
 

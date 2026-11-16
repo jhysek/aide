@@ -18,6 +18,7 @@ import {
   dispatchSchema,
   fixPrompt,
   parseDispatch,
+  extractQuestion,
   humanFeedbackPrompt,
   ORCHESTRATOR_SCHEMA,
   orchestratorPrompt,
@@ -236,6 +237,10 @@ async function runPipeline(ctl: Control, taskId: string, opts: StartOptions): Pr
         task = repo.updateTask(taskId, { repo: targets.repo })
       } else {
         const result = await dispatchTask(ctl, task, project, targets.repos, images, opts)
+        if ('needsInput' in result) {
+          finishNeedsInput(taskId, result.needsInput)
+          return
+        }
         if (result.split) return
         task = result.task
         dispatched = result.plan
@@ -291,6 +296,11 @@ async function runPipeline(ctl: Control, taskId: string, opts: StartOptions): Pr
         readOnly: true
       })
       const plan = parsePlan(res)
+      if (plan.question) {
+        repo.addRunEvent(repo.listRuns(taskId).at(-1)!.id, taskId, { type: 'system', text: `Question for you: ${plan.question}` })
+        finishNeedsInput(taskId, plan.question)
+        return
+      }
       const pick = pickWorker(agents.workers, plan.tier, plan.workerIndex)
       worker = pick.worker
       repo.addRunEvent(repo.listRuns(taskId).at(-1)!.id, taskId, {
@@ -316,6 +326,12 @@ async function runPipeline(ctl: Control, taskId: string, opts: StartOptions): Pr
       worker = ran.agent
       sessionId = res.sessionId ?? sessionId
       await commitAll(cwd, `aide: ${task.title}${fixes ? ` (fix ${fixes})` : ''}`)
+
+      const question = extractQuestion(res.finalText)
+      if (question) {
+        finishNeedsInput(taskId, question)
+        return
+      }
 
       const summary = await diffSummary(repoPath, cwd)
       if (!summary.hasChanges) {
@@ -368,7 +384,7 @@ async function dispatchTask(
   repos: string[],
   images: string[],
   opts: StartOptions
-): Promise<{ split: true } | { split: false; task: Task; plan: OrchestratorPlan }> {
+): Promise<{ needsInput: string } | { split: true } | { split: false; task: Task; plan: OrchestratorPlan }> {
   const { agents } = project.settings
   const rootCtx = await loadProjectContext(project.path)
   const instructionsFor = (a: AgentConfig) => projectInstructions(a.provider, rootCtx, project.path)
@@ -384,6 +400,10 @@ async function dispatchTask(
   })
   const plan = parseDispatch(res, repos)
   const runId = repo.listRuns(task.id).at(-1)!.id
+  if (plan.question) {
+    repo.addRunEvent(runId, task.id, { type: 'system', text: `Question for you: ${plan.question}` })
+    return { needsInput: plan.question }
+  }
   if (!plan.assignments.length) {
     throw new Error(`Orchestrator did not pick any repository for this task${plan.summary ? `: ${plan.summary}` : ''}`.slice(0, 300))
   }
@@ -397,7 +417,7 @@ async function dispatchTask(
     return {
       split: false,
       task: repo.updateTask(task.id, { repo: a.repo }),
-      plan: { tier: a.tier, workerIndex: a.workerIndex, summary: a.summary, instructions: a.instructions }
+      plan: { tier: a.tier, workerIndex: a.workerIndex, summary: a.summary, instructions: a.instructions, question: '' }
     }
   }
 
@@ -436,14 +456,20 @@ function finishWaiting(taskId: string, statusText: string): void {
   repo.updateTask(taskId, { column: 'review', runState: 'waiting', statusText })
 }
 
+function finishNeedsInput(taskId: string, question: string): void {
+  repo.updateTask(taskId, { column: 'in_progress', runState: 'needs_input', statusText: question.slice(0, 1000) })
+}
+
 function parsePlan(res: AgentResult): OrchestratorPlan {
   const s = (res.structured ?? tryJson(res.finalText)) as Partial<OrchestratorPlan> | null
+  const question = typeof s?.question === 'string' ? s.question.trim() : ''
+  if (question) return { tier: 'standard', workerIndex: -1, summary: '', instructions: '', question }
   if (!s || typeof s.instructions !== 'string') {
     // Fall back to a standard worker with the raw orchestrator answer as the plan.
-    return { tier: 'standard', workerIndex: -1, summary: 'Orchestrator returned no structured plan', instructions: res.finalText }
+    return { tier: 'standard', workerIndex: -1, summary: 'Orchestrator returned no structured plan', instructions: res.finalText, question: '' }
   }
   const tier = TIERS.some((t) => t.id === s.tier) ? (s.tier as Tier) : 'standard'
-  return { tier, workerIndex: Number(s.workerIndex ?? -1), summary: s.summary ?? '', instructions: s.instructions }
+  return { tier, workerIndex: Number(s.workerIndex ?? -1), summary: s.summary ?? '', instructions: s.instructions, question: '' }
 }
 
 function parseReview(res: AgentResult): ReviewResult {

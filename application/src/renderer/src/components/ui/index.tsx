@@ -1,6 +1,6 @@
 import { forwardRef, useEffect, type ButtonHTMLAttributes, type InputHTMLAttributes, type ReactNode, type TextareaHTMLAttributes } from 'react'
 import { AnimatePresence, motion } from 'motion/react'
-import { X } from 'lucide-react'
+import { CircleHelp, X } from 'lucide-react'
 import { cn } from '@/lib/cn'
 import type { Provider, RunState } from '@shared/types'
 
@@ -139,6 +139,7 @@ const RUN_STATE_STYLE: Record<RunState, { label: string; cls: string; dot: strin
   idle: { label: 'Idle', cls: 'text-muted border-line bg-white/[0.03]', dot: 'bg-faint' },
   running: { label: 'Running', cls: 'text-running border-running/30 bg-running/10', dot: 'bg-running animate-pulse-dot' },
   waiting: { label: 'Waiting for you', cls: 'text-waiting border-waiting/30 bg-waiting/10', dot: 'bg-waiting' },
+  needs_input: { label: 'Needs input', cls: 'text-waiting border-waiting/40 bg-waiting/15', dot: '' },
   failed: { label: 'Failed', cls: 'text-failed border-failed/30 bg-failed/10', dot: 'bg-failed' }
 }
 
@@ -146,7 +147,7 @@ export function RunStateBadge({ state, className }: { state: RunState; className
   const s = RUN_STATE_STYLE[state]
   return (
     <span className={cn('inline-flex shrink-0 items-center gap-1.5 rounded-full border px-2 py-0.5 text-[11px] font-medium whitespace-nowrap', s.cls, className)}>
-      <span className={cn('h-1.5 w-1.5 rounded-full', s.dot)} />
+      {state === 'needs_input' ? <CircleHelp size={11} /> : <span className={cn('h-1.5 w-1.5 rounded-full', s.dot)} />}
       {s.label}
     </span>
   )

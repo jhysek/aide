@@ -123,10 +123,13 @@ const operations: Service<Omit<AideApi['tasks'], 'start' | 'requestChanges'>> & 
   requestChanges: (id: string, comment: string, images?: ImageUpload[]) => {
     assertIdle(id)
     if (images) validateImages(images)
+    const task = repo.getTask(id)
     const saved = images?.length ? saveImages(id, images, 'followup') : []
     const startedAt = Date.now()
+    const answer = comment?.trim() || 'See the attached image(s).'
     startTask(id, {
-      feedback: comment?.trim() || 'See the attached image(s).',
+      // When the agent asked a question, let it see its own question next to the answer.
+      feedback: task.runState === 'needs_input' ? `You asked:\n${task.statusText ?? ''}\n\nThe user answered:\n${answer}` : answer,
       feedbackImages: saved.map((a) => a.path)
     })
     const result = { taskId: id, startedAt, runState: repo.getTask(id).runState }

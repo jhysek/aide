@@ -4,6 +4,7 @@ import { toast } from 'sonner'
 import {
   ArrowUpRight,
   ChevronDown,
+  CircleHelp,
   FolderGit2,
   GitBranch,
   Maximize2,
@@ -225,7 +226,17 @@ function DrawerContent({ task, expanded }: { task: Task; expanded: boolean }) {
               {!running && <AttachButton onFiles={(f) => void addToTask(f)} title="Attach images to the task (or paste into the description)" />}
             </div>
           )}
-          {task.statusText && (
+          {task.statusText && task.runState === 'needs_input' && (
+            <div className="mt-2 rounded-lg border border-waiting/40 bg-waiting/10 p-3">
+              <div className="flex items-center gap-1.5 text-[12px] font-semibold text-waiting">
+                <CircleHelp size={14} /> The agent needs your input
+              </div>
+              <p className="selectable mt-1.5 max-h-48 overflow-y-auto text-[13px] leading-relaxed whitespace-pre-wrap text-fg/90">
+                {task.statusText}
+              </p>
+            </div>
+          )}
+          {task.statusText && task.runState !== 'needs_input' && (
             <p
               title={task.statusText}
               className={cn(
@@ -329,8 +340,11 @@ function DrawerContent({ task, expanded }: { task: Task; expanded: boolean }) {
                 onChange={(e) => setFeedback(e.target.value)}
                 onPaste={feedbackDrop.onPaste}
                 rows={1}
+                autoFocus={task.runState === 'needs_input'}
                 placeholder={
-                  task.column === 'done'
+                  task.runState === 'needs_input'
+                    ? 'Answer the agent’s question…'
+                    : task.column === 'done'
                     ? 'Something wrong? Tell the agent what to fix…'
                     : 'Tell the agent what to change…'
                 }
@@ -340,7 +354,7 @@ function DrawerContent({ task, expanded }: { task: Task; expanded: boolean }) {
                 }}
               />
               <AttachButton onFiles={pending.add} title="Attach images (or paste / drop them)" />
-              <Button disabled={!feedback.trim() && !pending.items.length} onClick={() => void sendFeedback()} title="Send to the agent (⌘↵)">
+              <Button disabled={!feedback.trim() && !pending.items.length} onClick={() => void sendFeedback()} title={task.runState === 'needs_input' ? 'Send answer (⌘↵)' : 'Send to the agent (⌘↵)'}>
                 <MessageSquareReply size={14} />
               </Button>
               </div>

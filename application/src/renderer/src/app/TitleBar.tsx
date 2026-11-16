@@ -23,6 +23,7 @@ export function TitleBar() {
   const all = Object.values(tasks)
   const running = all.filter((t) => t.runState === 'running').length
   const waiting = all.filter((t) => t.runState === 'waiting').length
+  const needsInput = all.filter((t) => t.runState === 'needs_input').length
   const failed = all.filter((t) => t.runState === 'failed').length
 
   return (
@@ -41,6 +42,7 @@ export function TitleBar() {
       <div className="no-drag glass ml-auto flex h-8 items-center gap-4 rounded-full px-4">
         <Counter n={running} label="running" color="var(--color-running)" pulse />
         <Counter n={waiting} label="waiting for you" color="var(--color-waiting)" />
+        <Counter n={needsInput} label="? needs input" color="var(--color-waiting)" />
         <Counter n={failed} label="failed" color="var(--color-failed)" />
       </div>
 

@@ -6,9 +6,10 @@ export const ORCHESTRATOR_SCHEMA = {
     tier: { type: 'string', enum: TIERS.map((t) => t.id) },
     workerIndex: { type: 'integer', minimum: 0 },
     summary: { type: 'string', description: 'One sentence: what will be done.' },
-    instructions: { type: 'string', description: 'Concrete step-by-step instructions for the worker.' }
+    instructions: { type: 'string', description: 'Concrete step-by-step instructions for the worker.' },
+    question: { type: 'string', description: 'Leave empty. Only if the task cannot be planned without an answer from the user (ambiguous requirements, missing details), put the question(s) for the user here.' }
   },
-  required: ['tier', 'workerIndex', 'summary', 'instructions'],
+  required: ['tier', 'workerIndex', 'summary', 'instructions', 'question'],
   additionalProperties: false
 } as const
 
@@ -17,6 +18,8 @@ export interface OrchestratorPlan {
   workerIndex: number
   summary: string
   instructions: string
+  /** Non-empty when the orchestrator needs an answer from the user before it can plan. */
+  question: string
 }
 
 export const REVIEW_SCHEMA = {
@@ -34,6 +37,20 @@ export interface ReviewResult {
   verdict: 'approve' | 'changes'
   summary: string
   comments: string[]
+}
+
+export const NEEDS_INPUT_TAG = 'needs_input'
+
+const ORCHESTRATOR_ASK = `If the task is too unclear to plan and you cannot make a reasonable assumption, put your question(s) for the user in the "question" field (the other fields may be placeholders). Otherwise "question" must be an empty string. Prefer reasonable assumptions; ask only when you are really blocked.`
+
+const WORKER_ASK = `If you cannot finish because you need a decision or details only the user can give, stop and reply with your question(s) wrapped in <${NEEDS_INPUT_TAG}>…</${NEEDS_INPUT_TAG}>. Otherwise never use that tag. Prefer reasonable assumptions; ask only when you are really blocked.`
+
+/** The question of the last <needs_input> block in an agent's answer, or null. */
+export function extractQuestion(text: string): string | null {
+  const re = new RegExp(`<${NEEDS_INPUT_TAG}>([\\s\\S]*?)</${NEEDS_INPUT_TAG}>`, 'g')
+  let last: string | null = null
+  for (const m of text.matchAll(re)) last = m[1].trim()
+  return last || null
 }
 
 export function imagesBlock(
@@ -76,7 +93,9 @@ ${roster}
 Choose the tier that matches the task, then the worker from that tier (by index). Prefer a
 cheaper tier when it is enough; do not over-provision. Write the instructions so that a
 worker with no other context can do the task: the files involved, the approach, edge cases,
-and how to verify the result (tests or commands to run).`
+and how to verify the result (tests or commands to run).
+
+${ORCHESTRATOR_ASK}`
 }
 
 export function workerPrompt(task: Task, plan: OrchestratorPlan | null, feedback?: string, feedbackImages?: string[]): string {
@@ -86,6 +105,8 @@ push. Your changes are committed automatically and then reviewed.
 
 ${taskBlock(task)}${followup(feedback, feedbackImages)}
 ${plan ? `\n<plan from="orchestrator">\n${plan.instructions}\n</plan>\n` : ''}
+${WORKER_ASK}
+
 When you are done, reply with a short summary of what you changed and how you verified it.`
 }
 
@@ -106,7 +127,9 @@ ${review.summary}
 
 ${comments}
 
-Address every point, then reply with a short summary of what you changed.`
+Address every point, then reply with a short summary of what you changed.
+
+${WORKER_ASK}`
 }
 
 export function humanFeedbackPrompt(
@@ -126,6 +149,8 @@ export function humanFeedbackPrompt(
 ${taskBlock(task)}
 ${notes.length ? `\n${notes.join('\n')}\n` : ''}
 ${comment}${imagesBlock(images ?? [], FOLLOWUP_IMAGES_LABEL)}
+
+${WORKER_ASK}
 
 Make the changes, then reply with a short summary.`
 }
@@ -193,9 +218,10 @@ export function dispatchSchema(repos: string[]) {
           required: ['repo', 'title', 'tier', 'workerIndex', 'summary', 'instructions'],
           additionalProperties: false
         }
-      }
+      },
+      question: { type: 'string', description: 'Leave empty. Only if the task cannot be planned without an answer from the user (ambiguous requirements, missing details), put the question(s) for the user here.' }
     },
-    required: ['summary', 'assignments'],
+    required: ['summary', 'assignments', 'question'],
     additionalProperties: false
   }
 }
@@ -212,6 +238,8 @@ export interface RepoAssignment {
 export interface DispatchPlan {
   summary: string
   assignments: RepoAssignment[]
+  /** Non-empty when the orchestrator needs an answer from the user before it can dispatch. */
+  question: string
 }
 
 export function dispatchPrompt(
@@ -252,7 +280,9 @@ Write each assignment's instructions so that a worker who sees only that reposit
 its part: the files involved, the approach, edge cases, and how to verify (tests or commands).
 When repositories depend on each other (API and its clients, shared types, events, env vars,
 versions), spell out the shared contract (endpoints, payload shapes, field names) identically
-in every assignment that depends on it.`
+in every assignment that depends on it.
+
+${ORCHESTRATOR_ASK}`
 }
 
 /** The description of a task split off from a multi-repo task. */
@@ -285,7 +315,11 @@ export function parseDispatch(res: { structured: unknown; finalText: string }, r
       instructions: a.instructions
     })
   }
-  return { summary: typeof s?.summary === 'string' ? s.summary : '', assignments }
+  return {
+    summary: typeof s?.summary === 'string' ? s.summary : '',
+    assignments,
+    question: typeof s?.question === 'string' ? s.question.trim() : ''
+  }
 }
 
 function extractJson(text: string): unknown {

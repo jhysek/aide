@@ -125,6 +125,9 @@ export const useStore = create<State>((set, get) => ({
         if (task.runState === 'waiting' && prev.runState === 'running') {
           toast(task.title, { description: task.statusText ?? 'Ready for your review' })
           notify(task, 'Ready for review')
+        } else if (task.runState === 'needs_input') {
+          toast(task.title, { description: task.statusText ?? 'The agent needs your input' })
+          notify(task, 'Needs your input')
         } else if (task.runState === 'failed') {
           toast.error(task.title, { description: task.statusText ?? 'Failed' })
           notify(task, 'Task failed')

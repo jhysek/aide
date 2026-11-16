@@ -2,7 +2,7 @@ import { forwardRef, type HTMLAttributes } from 'react'
 import { useSortable } from '@dnd-kit/sortable'
 import { CSS } from '@dnd-kit/utilities'
 import { motion } from 'motion/react'
-import { ArrowUpRight, FolderGit2, GitBranch, GitCommitHorizontal, Play, Square } from 'lucide-react'
+import { ArrowUpRight, CircleHelp, FolderGit2, GitBranch, GitCommitHorizontal, Play, Square } from 'lucide-react'
 import { cn } from '@/lib/cn'
 import { timeAgo } from '@/lib/format'
 import { Button, RunStateBadge } from '@/components/ui'
@@ -28,6 +28,7 @@ export const TaskCardView = forwardRef<
         'hover:border-line-strong hover:bg-raised',
         running && 'running-ring border-transparent',
         task.runState === 'waiting' && 'border-waiting/25',
+        task.runState === 'needs_input' && 'border-waiting/50',
         task.runState === 'failed' && 'border-failed/30',
         task.column === 'done' && !running && 'opacity-70 hover:opacity-100',
         selected && 'border-accent/60 bg-raised shadow-[0_0_0_1px_rgb(139_123_255_/_0.35)]',
@@ -40,6 +41,14 @@ export const TaskCardView = forwardRef<
 
       <div className="flex items-start gap-2">
         <h3 className="line-clamp-2 flex-1 text-[13px] leading-snug font-medium text-fg">{task.title}</h3>
+        {task.runState === 'needs_input' && (
+          <span
+            title="The agent needs your input"
+            className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-waiting/20 text-waiting"
+          >
+            <CircleHelp size={13} />
+          </span>
+        )}
       </div>
       {task.description && task.column === 'backlog' && (
         <p className="mt-1 line-clamp-2 text-[12px] leading-relaxed text-muted">{task.description}</p>
@@ -49,7 +58,7 @@ export const TaskCardView = forwardRef<
         <p
           className={cn(
             'mt-2 line-clamp-2 font-mono text-[11px] leading-relaxed',
-            running ? 'text-[#b9b0ff]' : task.runState === 'failed' ? 'text-failed/90' : 'text-muted'
+            running ? 'text-[#b9b0ff]' : task.runState === 'failed' ? 'text-failed/90' : task.runState === 'needs_input' ? 'text-waiting/90' : 'text-muted'
           )}
         >
           {task.statusText}
