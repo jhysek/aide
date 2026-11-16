@@ -1,3 +1,4 @@
+import { dirname } from 'node:path'
 import { parseClaudeLine, type ClaudeParseState } from './parsers'
 import { spawnLines } from './process'
 import type { AgentAdapter } from './types'
@@ -18,6 +19,8 @@ export const claudeAdapter: AgentAdapter = {
     }
     if (opts.systemAppend) args.push('--append-system-prompt', opts.systemAppend)
     if (opts.jsonSchema) args.push('--json-schema', JSON.stringify(opts.jsonSchema))
+    // Let the Read tool open the attached images, which live outside the worktree.
+    for (const dir of new Set((opts.images ?? []).map((p) => dirname(p)))) args.push('--add-dir', dir)
     if (opts.resumeSessionId) args.push('--resume', opts.resumeSessionId)
 
     const state: ClaudeParseState = { sessionId: null, finalText: '', structured: null, isError: false }

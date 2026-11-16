@@ -1,5 +1,5 @@
 import { index, integer, sqliteTable, text, uniqueIndex } from 'drizzle-orm/sqlite-core'
-import type { AgentEvent, AgentRole, ChatActivity, ChatStatus, Column, ProjectSettings, Provider, RunState, RunStatus } from '@shared/types'
+import type { AgentEvent, AgentRole, ChatActivity, ChatStatus, Column, ProjectSettings, Provider, RunState, RunStatus, TaskAttachment } from '@shared/types'
 
 export const projects = sqliteTable('projects', {
   id: text('id').primaryKey(),
@@ -21,6 +21,7 @@ export const tasks = sqliteTable('tasks', {
   branch: text('branch'),
   worktreePath: text('worktree_path'),
   appliedCommit: text('applied_commit'),
+  attachments: text('attachments', { mode: 'json' }).$type<TaskAttachment[]>().notNull().$defaultFn(() => []),
   createdAt: integer('created_at').notNull(),
   updatedAt: integer('updated_at').notNull()
 })
@@ -85,6 +86,7 @@ CREATE TABLE IF NOT EXISTS tasks (
   branch TEXT,
   worktree_path TEXT,
   applied_commit TEXT,
+  attachments TEXT NOT NULL DEFAULT '[]',
   created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL
 );

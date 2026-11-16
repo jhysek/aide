@@ -76,6 +76,11 @@ export function removeProject(id: string): void {
 
 // ---------- tasks ----------
 
+/** The JSON column may be null or garbage in old/damaged rows; always expose an array. */
+function normalizeTask(t: Task): Task {
+  return Array.isArray(t.attachments) ? t : { ...t, attachments: [] }
+}
+
 export function listTasks(projectId: string): Task[] {
   return getDb()
     .select()
@@ -83,12 +88,13 @@ export function listTasks(projectId: string): Task[] {
     .where(eq(tasks.projectId, projectId))
     .orderBy(asc(tasks.order), asc(tasks.createdAt))
     .all()
+    .map(normalizeTask)
 }
 
 export function getTask(id: string): Task {
   const t = getDb().select().from(tasks).where(eq(tasks.id, id)).get()
   if (!t) throw new Error(`Task ${id} not found`)
-  return t
+  return normalizeTask(t)
 }
 
 function insertTask(input: { projectId: string; title: string; description: string }, db = getDb()): Task {
@@ -111,6 +117,7 @@ function insertTask(input: { projectId: string; title: string; description: stri
     branch: null,
     worktreePath: null,
     appliedCommit: null,
+    attachments: [],
     createdAt: now,
     updatedAt: now
   }

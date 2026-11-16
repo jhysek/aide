@@ -14,6 +14,8 @@ export interface AgentRunOptions {
   readOnly?: boolean
   /** Project chat only: enable read-only web research. */
   webSearch?: boolean
+  /** Absolute paths of images the agent should look at. */
+  images?: string[]
 }
 
 export interface AgentResult {

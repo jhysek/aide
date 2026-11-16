@@ -1,5 +1,6 @@
 import { join } from 'node:path'
 import { app, BrowserWindow, shell } from 'electron'
+import { initAttachments } from './attachments'
 import { initDb } from './db'
 import { loadShellPath } from './env'
 import { registerIpc } from './ipc'
@@ -49,6 +50,7 @@ if (process.env.AIDE_DEBUG_PORT) app.commandLine.appendSwitch('remote-debugging-
 app.whenReady().then(() => {
   loadShellPath()
   initDb(app.getPath('userData'))
+  initAttachments(join(app.getPath('userData'), 'attachments'))
   recoverStaleRuns()
   recoverStaleChatTurns()
   registerIpc()

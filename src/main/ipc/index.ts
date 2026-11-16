@@ -4,8 +4,9 @@ import { isBlankTitle } from '../orchestration/titleText'
 import { BrowserWindow, dialog, ipcMain } from 'electron'
 import { IPC } from '@shared/api'
 import { getDeployCommand } from '@shared/deployCommands'
-import type { Column } from '@shared/types'
+import { MAX_ATTACHMENTS_PER_TASK, type Column, type ImageUpload } from '@shared/types'
 import * as repo from '../repo'
+import { readAsDataUrl, removeAttachmentFile, removeTaskAttachments, saveImages, validateImages } from '../attachments'
 import * as repos from '../git/repos'
 import { getSubscriptionUsage } from '../usage'
 import { listModels } from '../agents/registry'
@@ -112,11 +113,34 @@ export function registerIpc(): void {
   // ---------- tasks ----------
   handle(IPC.tasksList, (projectId: string) => repo.listTasks(projectId))
   handle(IPC.tasksCreate, (input) => {
-    if (input.title?.trim()) return repo.createTask(input)
-    if (!input.description?.trim()) throw new Error('A task needs a title or a description')
-    const task = repo.createTask({ ...input, title: fallbackTitle(input.description) })
-    generateTitle(task.id)
+    const { images, ...fields } = input as { projectId: string; title: string; description: string; images?: ImageUpload[] }
+    const hasTitle = !!fields.title?.trim()
+    if (!hasTitle && !fields.description?.trim()) throw new Error('A task needs a title or a description')
+    if (images?.length) validateImages(images) // before creating, so a bad image leaves no half-made task
+    let task = repo.createTask(hasTitle ? fields : { ...fields, title: fallbackTitle(fields.description) })
+    if (images?.length) task = repo.updateTask(task.id, { attachments: saveImages(task.id, images, 'task') })
+    if (!hasTitle) generateTitle(task.id)
     return task
+  })
+  handle(IPC.tasksAddAttachments, (id: string, images: ImageUpload[]) => {
+    const task = repo.getTask(id)
+    if (task.attachments.length + images.length > MAX_ATTACHMENTS_PER_TASK) {
+      throw new Error(`A task can have at most ${MAX_ATTACHMENTS_PER_TASK} images.`)
+    }
+    return repo.updateTask(id, { attachments: [...task.attachments, ...saveImages(id, images, 'task')] })
+  })
+  handle(IPC.tasksRemoveAttachment, (id: string, attachmentId: string) => {
+    const task = repo.getTask(id)
+    const att = task.attachments.find((a) => a.id === attachmentId)
+    if (!att) return task
+    const updated = repo.updateTask(id, { attachments: task.attachments.filter((a) => a.id !== attachmentId) })
+    removeAttachmentFile(att.path)
+    return updated
+  })
+  handle(IPC.tasksAttachmentData, (id: string, attachmentId: string) => {
+    const att = repo.getTask(id).attachments.find((a) => a.id === attachmentId)
+    if (!att) throw new Error('Attachment not found.')
+    return readAsDataUrl(att)
   })
   handle(IPC.tasksUpdate, (id: string, patch) => {
     const updatedPatch = { ...patch }
@@ -133,6 +157,7 @@ export function registerIpc(): void {
     await removeWorktree(project.path, task.worktreePath, task.branch, true).catch(() => {})
     killTerminal(`worktree:${id}`)
     repo.removeTask(id)
+    removeTaskAttachments(id)
   })
 
   handle(IPC.tasksMove, (id: string, column: Column, orderedIds: string[]) => {
@@ -164,7 +189,14 @@ export function registerIpc(): void {
 
   handle(IPC.tasksStart, (id: string, opts?: { workerIndex?: number }) => startTask(id, opts))
   handle(IPC.tasksCancel, (id: string) => cancelTask(id))
-  handle(IPC.tasksRequestChanges, (id: string, comment: string) => startTask(id, { feedback: comment }))
+  handle(IPC.tasksRequestChanges, (id: string, comment: string, images?: ImageUpload[]) => {
+    repo.getTask(id)
+    const saved = images?.length ? saveImages(id, images, 'followup') : []
+    startTask(id, {
+      feedback: comment?.trim() || 'See the attached image(s).',
+      feedbackImages: saved.map((a) => a.path)
+    })
+  })
 
   handle(IPC.tasksDiffSummary, async (id: string) => {
     const task = repo.getTask(id)

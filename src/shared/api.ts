@@ -6,6 +6,7 @@ import type {
   ChatSnapshot,
   ModelOption,
   DiffSummary,
+  ImageUpload,
   Project,
   RepoActionResult,
   RepoStatus,
@@ -52,7 +53,7 @@ export interface AideApi {
   tasks: {
     list(projectId: string): Promise<Task[]>
     /** `title` may be empty; an AI then generates it from the description. */
-    create(input: { projectId: string; title: string; description: string }): Promise<Task>
+    create(input: { projectId: string; title: string; description: string; images?: ImageUpload[] }): Promise<Task>
     update(id: string, patch: { title?: string; description?: string }): Promise<Task>
     remove(id: string): Promise<void>
     /** Moves a task to `column`; `orderedIds` is the full new order of that column. */
@@ -60,7 +61,11 @@ export interface AideApi {
     start(id: string, opts?: { workerIndex?: number }): Promise<void>
     cancel(id: string): Promise<void>
     /** Sends the task back to the worker with a human comment. */
-    requestChanges(id: string, comment: string): Promise<void>
+    requestChanges(id: string, comment: string, images?: ImageUpload[]): Promise<void>
+    addAttachments(id: string, images: ImageUpload[]): Promise<Task>
+    removeAttachment(id: string, attachmentId: string): Promise<Task>
+    /** Returns a `data:` URL of the attachment, for thumbnails. */
+    attachmentData(id: string, attachmentId: string): Promise<string>
     diffSummary(id: string): Promise<DiffSummary>
     diff(id: string): Promise<string>
     apply(id: string, opts?: { stash?: boolean }): Promise<ApplyResult>
@@ -121,6 +126,9 @@ export const IPC = {
   tasksStart: 'tasks:start',
   tasksCancel: 'tasks:cancel',
   tasksRequestChanges: 'tasks:requestChanges',
+  tasksAddAttachments: 'tasks:addAttachments',
+  tasksRemoveAttachment: 'tasks:removeAttachment',
+  tasksAttachmentData: 'tasks:attachmentData',
   tasksDiffSummary: 'tasks:diffSummary',
   tasksDiff: 'tasks:diff',
   tasksApply: 'tasks:apply',

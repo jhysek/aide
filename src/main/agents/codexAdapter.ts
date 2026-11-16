@@ -23,6 +23,8 @@ export const codexAdapter: AgentAdapter = {
     }
     // The global --search flag is not forwarded to exec; override its config explicitly.
     if (opts.readOnly && opts.webSearch) args.push('-c', 'web_search="live"')
+    // `--image` takes multiple values: keep it before a `--` flag, never next to the stdin `-`.
+    for (const img of opts.images ?? []) args.push('--image', img)
     args.push('--json', '--skip-git-repo-check', '-m', opts.model)
     if (opts.jsonSchema) {
       schemaDir = mkdtempSync(join(tmpdir(), 'aide-schema-'))

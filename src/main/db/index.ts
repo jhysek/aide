@@ -14,6 +14,10 @@ export function initDb(userDataDir: string): DB {
   sqlite.pragma('journal_mode = WAL')
   sqlite.pragma('foreign_keys = ON')
   sqlite.exec(schema.DDL)
+  const cols = sqlite.prepare('PRAGMA table_info(tasks)').all() as { name: string }[]
+  if (!cols.some((c) => c.name === 'attachments')) {
+    sqlite.exec("ALTER TABLE tasks ADD COLUMN attachments TEXT NOT NULL DEFAULT '[]'")
+  }
   db = drizzle(sqlite, { schema })
   return db
 }

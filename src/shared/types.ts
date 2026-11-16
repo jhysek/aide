@@ -116,6 +116,28 @@ export interface Project {
   createdAt: number
 }
 
+export interface TaskAttachment {
+  id: string
+  name: string
+  /** Absolute path of the stored image. */
+  path: string
+  mimeType: string
+  size: number
+  createdAt: number
+}
+
+/** An image sent from the renderer to the main process. */
+export interface ImageUpload {
+  name: string
+  mimeType: string
+  data: Uint8Array
+}
+
+export const IMAGE_MIME_TYPES = ['image/png', 'image/jpeg', 'image/gif', 'image/webp'] as const
+export const MAX_IMAGE_BYTES = 10 * 1024 * 1024
+export const MAX_IMAGES_PER_PROMPT = 10
+export const MAX_ATTACHMENTS_PER_TASK = 20
+
 export interface Task {
   id: string
   projectId: string
@@ -130,6 +152,8 @@ export interface Task {
   worktreePath: string | null
   /** Set once the worktree changes were applied to the main branch. */
   appliedCommit: string | null
+  /** Images (e.g. screenshots) attached to the task description. */
+  attachments: TaskAttachment[]
   createdAt: number
   updatedAt: number
 }

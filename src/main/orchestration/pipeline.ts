@@ -176,6 +176,8 @@ export interface StartOptions {
   workerIndex?: number
   /** Human feedback from the Review column: resume the last worker with it. */
   feedback?: string
+  /** Absolute paths of images attached to the human feedback. */
+  feedbackImages?: string[]
   /** Merge main into the worktree and resolve conflicts with the last worker. */
   resolveConflicts?: boolean
 }
@@ -212,6 +214,7 @@ async function runPipeline(ctl: Control, taskId: string, opts: StartOptions): Pr
       task = repo.updateTask(taskId, { worktreePath: wt.path, branch: wt.branch })
     }
     const cwd = task.worktreePath!
+    const images = [...task.attachments.map((a) => a.path), ...(opts.feedbackImages ?? [])].filter((p) => existsSync(p))
     const ctx = await loadProjectContext(project.path)
     const instructionsFor = (a: AgentConfig) => projectInstructions(a.provider, ctx, cwd)
 
@@ -235,14 +238,15 @@ async function runPipeline(ctl: Control, taskId: string, opts: StartOptions): Pr
     } else if (opts.feedback && previous) {
       worker = previous.worker
       sessionId = previous.sessionId
-      prompt = humanFeedbackPrompt(task, opts.feedback, { applied: wasApplied, resumed: !!previous.sessionId })
+      prompt = humanFeedbackPrompt(task, opts.feedback, { applied: wasApplied, resumed: !!previous.sessionId }, opts.feedbackImages)
     } else if (opts.workerIndex !== undefined && agents.workers[opts.workerIndex]) {
       worker = agents.workers[opts.workerIndex]
-      prompt = workerPrompt(task, null, opts.feedback)
+      prompt = workerPrompt(task, null, opts.feedback, opts.feedbackImages)
     } else {
       const { res } = await runAgent(ctl, task, 'orchestrator', agents.orchestrator, {
         cwd,
-        prompt: orchestratorPrompt(task, agents.workers, opts.feedback),
+        prompt: orchestratorPrompt(task, agents.workers, opts.feedback, opts.feedbackImages),
+        images,
         systemAppend: instructionsFor(agents.orchestrator),
         systemAppendFor: instructionsFor,
         jsonSchema: ORCHESTRATOR_SCHEMA as unknown as Record<string, unknown>,
@@ -255,7 +259,7 @@ async function runPipeline(ctl: Control, taskId: string, opts: StartOptions): Pr
         type: 'system',
         text: `Plan: ${plan.summary}\nTier: ${plan.tier} → ${label(worker)}`
       })
-      prompt = workerPrompt(task, plan, opts.feedback)
+      prompt = workerPrompt(task, plan, opts.feedback, opts.feedbackImages)
     }
 
     let fixes = 0
@@ -263,10 +267,11 @@ async function runPipeline(ctl: Control, taskId: string, opts: StartOptions): Pr
       const ran = await runAgent(ctl, task, 'worker', worker, {
         cwd,
         prompt,
+        images,
         systemAppend: instructionsFor(worker),
         systemAppendFor: instructionsFor,
         resumeSessionId: sessionId,
-        note: opts.feedback && fixes === 0 ? `You: ${opts.feedback}` : undefined
+        note: opts.feedback && fixes === 0 ? `You: ${opts.feedback}${opts.feedbackImages?.length ? `\n📎 ${opts.feedbackImages.length} image(s) attached` : ''}` : undefined
       })
       const res = ran.res
       if (agentKey(ran.agent) !== agentKey(worker)) sessionId = null
@@ -284,7 +289,8 @@ async function runPipeline(ctl: Control, taskId: string, opts: StartOptions): Pr
       const review = parseReview(
         (await runAgent(ctl, task, 'reviewer', agents.reviewer, {
           cwd,
-          prompt: reviewerPrompt(task, await fullDiff(project.path, cwd), res.finalText, opts.feedback, wasApplied),
+          prompt: reviewerPrompt(task, await fullDiff(project.path, cwd), res.finalText, opts.feedback, wasApplied, opts.feedbackImages),
+          images,
           systemAppend: instructionsFor(agents.reviewer),
         systemAppendFor: instructionsFor,
           jsonSchema: REVIEW_SCHEMA as unknown as Record<string, unknown>,

@@ -16,12 +16,18 @@ import {
   X
 } from 'lucide-react'
 import { cn } from '@/lib/cn'
-import { Button, ProviderDot, RunStateBadge, Textarea } from '@/components/ui'
+import { Button, Dialog, ProviderDot, RunStateBadge, Textarea } from '@/components/ui'
+import { AttachButton, filesToUploads, ThumbStrip, useImageDropHandlers, usePendingImages } from '@/components/ImageAttachments'
 import { useStore } from '@/store/useStore'
 import type { DiffSummary, Task } from '@shared/types'
 import { Timeline } from './Timeline'
 import { DiffView } from './DiffView'
 import { ConflictPanel } from './ConflictPanel'
+
+function errorText(e: unknown): string {
+  const m = e instanceof Error ? e.message : String(e)
+  return m.replace(/^Error invoking remote method '[^']*': (Error: )?/, '')
+}
 
 const COLUMN_LABEL = { backlog: 'Backlog', in_progress: 'In Progress', review: 'Review', done: 'Done' } as const
 
@@ -66,11 +72,29 @@ function DrawerContent({ task, expanded }: { task: Task; expanded: boolean }) {
   const syncedTitle = useRef(task.title)
   const [workerMenu, setWorkerMenu] = useState(false)
   const running = task.runState === 'running'
-  const sendFeedback = (): void => {
+  const pending = usePendingImages()
+  const feedbackDrop = useImageDropHandlers(pending.add)
+  const [thumbs, setThumbs] = useState<Record<string, string>>({})
+  const [viewing, setViewing] = useState<string | null>(null)
+  const addToTask = async (files: File[]) => {
+    try {
+      await window.aide.tasks.addAttachments(task.id, await filesToUploads(files))
+    } catch (e) {
+      toast.error(errorText(e))
+    }
+  }
+  const descDrop = useImageDropHandlers((files) => !running && void addToTask(files))
+  const sendFeedback = async (): Promise<void> => {
     const text = feedback.trim()
-    if (!text) return
-    void window.aide.tasks.requestChanges(task.id, text)
+    if (!text && !pending.items.length) return
+    try {
+      await window.aide.tasks.requestChanges(task.id, text, await pending.toUploads())
+    } catch (e) {
+      toast.error(errorText(e))
+      return
+    }
     setFeedback('')
+    pending.clear()
     setTab('activity')
   }
   const done = task.column === 'done'
@@ -80,6 +104,9 @@ function DrawerContent({ task, expanded }: { task: Task; expanded: boolean }) {
     syncedTitle.current = task.title
     setDescription(task.description)
     setFeedback('')
+    pending.clear()
+    setViewing(null)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [task.id])
 
   useEffect(() => {
@@ -106,6 +133,22 @@ function DrawerContent({ task, expanded }: { task: Task; expanded: boolean }) {
       live = false
     }
   }, [task.id, task.worktreePath, task.runState, task.column, task.statusText, running, done])
+
+  useEffect(() => {
+    // Load thumbnails for attachments we have not fetched yet (cached by attachment id).
+    let live = true
+    for (const a of task.attachments) {
+      if (thumbs[a.id] !== undefined) continue
+      window.aide.tasks.attachmentData(task.id, a.id).then(
+        (url) => live && setThumbs((t) => ({ ...t, [a.id]: url })),
+        () => live && setThumbs((t) => ({ ...t, [a.id]: '' }))
+      )
+    }
+    return () => {
+      live = false
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [task.id, task.attachments])
 
   const saveText = () => {
     if (title.trim() && (title !== task.title || description !== task.description)) {
@@ -154,10 +197,27 @@ function DrawerContent({ task, expanded }: { task: Task; expanded: boolean }) {
             value={description}
             onChange={(e) => setDescription(e.target.value)}
             onBlur={saveText}
+            onPaste={descDrop.onPaste}
+            onDragOver={descDrop.onDragOver}
+            onDrop={descDrop.onDrop}
             placeholder="Add a description…"
             rows={Math.min(expanded ? 12 : 6, Math.max(2, description.split('\n').length))}
             className="mt-1 border-transparent bg-transparent px-0 text-muted focus:border-transparent focus:bg-transparent"
           />
+          {(task.attachments.length > 0 || !running) && (
+            <div className="mt-1 flex flex-wrap items-center gap-2">
+              <ThumbStrip
+                items={task.attachments.map((a) => ({ id: a.id, url: thumbs[a.id] ?? '', name: a.name }))}
+                onOpen={setViewing}
+                onRemove={
+                  running
+                    ? undefined
+                    : (id) => void window.aide.tasks.removeAttachment(task.id, id).catch((e) => toast.error(errorText(e)))
+                }
+              />
+              {!running && <AttachButton onFiles={(f) => void addToTask(f)} title="Attach images to the task (or paste into the description)" />}
+            </div>
+          )}
           {task.statusText && (
             <p
               title={task.statusText}
@@ -254,10 +314,13 @@ function DrawerContent({ task, expanded }: { task: Task; expanded: boolean }) {
           </div>
 
           {!running && (task.column !== 'backlog' || !!task.worktreePath || !!task.appliedCommit) && (
-            <div className="mt-3 flex gap-1.5">
+            <div className="mt-3" onDragOver={feedbackDrop.onDragOver} onDrop={feedbackDrop.onDrop}>
+              <ThumbStrip items={pending.items} onRemove={pending.remove} className="mb-2" />
+              <div className="flex gap-1.5">
               <Textarea
                 value={feedback}
                 onChange={(e) => setFeedback(e.target.value)}
+                onPaste={feedbackDrop.onPaste}
                 rows={1}
                 placeholder={
                   task.column === 'done'
@@ -266,16 +329,24 @@ function DrawerContent({ task, expanded }: { task: Task; expanded: boolean }) {
                 }
                 className="min-h-8 py-1.5"
                 onKeyDown={(e) => {
-                  if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) sendFeedback()
+                  if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) void sendFeedback()
                 }}
               />
-              <Button disabled={!feedback.trim()} onClick={sendFeedback} title="Send to the agent (⌘↵)">
+              <AttachButton onFiles={pending.add} title="Attach images (or paste / drop them)" />
+              <Button disabled={!feedback.trim() && !pending.items.length} onClick={() => void sendFeedback()} title="Send to the agent (⌘↵)">
                 <MessageSquareReply size={14} />
               </Button>
+              </div>
             </div>
           )}
         </div>
       </div>
+
+      <Dialog open={!!viewing && !!thumbs[viewing]} onClose={() => setViewing(null)} className="w-auto max-w-[90vw]">
+        {viewing && thumbs[viewing] && (
+          <img src={thumbs[viewing]} alt="attachment" className="max-h-[75vh] max-w-full rounded-lg object-contain" />
+        )}
+      </Dialog>
 
       {expanded ? (
         <div className="flex min-h-0 flex-1">

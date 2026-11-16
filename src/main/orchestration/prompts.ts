@@ -36,15 +36,27 @@ export interface ReviewResult {
   comments: string[]
 }
 
+export function imagesBlock(
+  paths: string[],
+  label = 'The user attached these images (e.g. screenshots). Open and look at each one before you start; they are part of the request:'
+): string {
+  if (!paths.length) return ''
+  return `\n\n<attachments>\n${label}\n${paths.map((p) => `- ${p}`).join('\n')}\n</attachments>`
+}
+
+const FOLLOWUP_IMAGES_LABEL = 'The user attached these images to the follow-up (e.g. screenshots). Open and look at each one:'
+
 function taskBlock(task: Task): string {
-  return `<task>\nTitle: ${task.title}\n\n${task.description.trim() || '(no description)'}\n</task>`
+  return `<task>\nTitle: ${task.title}\n\n${task.description.trim() || '(no description)'}\n</task>${imagesBlock((task.attachments ?? []).map((a) => a.path))}`
 }
 
-function followup(feedback?: string): string {
-  return feedback ? `\n\n<user_followup>\n${feedback}\n</user_followup>` : ''
+function followup(feedback?: string, images?: string[]): string {
+  const imgs = imagesBlock(images ?? [], FOLLOWUP_IMAGES_LABEL)
+  if (!feedback && !imgs) return ''
+  return `${feedback ? `\n\n<user_followup>\n${feedback}\n</user_followup>` : ''}${imgs}`
 }
 
-export function orchestratorPrompt(task: Task, workers: AgentConfig[], feedback?: string): string {
+export function orchestratorPrompt(task: Task, workers: AgentConfig[], feedback?: string, feedbackImages?: string[]): string {
   const roster = workers
     .map((w, i) => `  ${i}. ${w.label ?? w.model} (${w.provider}/${w.model}), tier: ${w.tier ?? 'standard'}`)
     .join('\n')
@@ -53,7 +65,7 @@ export function orchestratorPrompt(task: Task, workers: AgentConfig[], feedback?
 Look at the repository as much as you need (read-only), then plan the task below and pick
 the cheapest worker that can do it well.
 
-${taskBlock(task)}${followup(feedback)}
+${taskBlock(task)}${followup(feedback, feedbackImages)}
 
 Complexity tiers:
 ${tiers}
@@ -67,12 +79,12 @@ worker with no other context can do the task: the files involved, the approach, 
 and how to verify the result (tests or commands to run).`
 }
 
-export function workerPrompt(task: Task, plan: OrchestratorPlan | null, feedback?: string): string {
+export function workerPrompt(task: Task, plan: OrchestratorPlan | null, feedback?: string, feedbackImages?: string[]): string {
   return `You are a coding agent working in a dedicated git worktree for this task.
 Make the changes directly in the files. Do not commit, do not switch branches, and do not
 push. Your changes are committed automatically and then reviewed.
 
-${taskBlock(task)}${followup(feedback)}
+${taskBlock(task)}${followup(feedback, feedbackImages)}
 ${plan ? `\n<plan from="orchestrator">\n${plan.instructions}\n</plan>\n` : ''}
 When you are done, reply with a short summary of what you changed and how you verified it.`
 }
@@ -100,7 +112,8 @@ Address every point, then reply with a short summary of what you changed.`
 export function humanFeedbackPrompt(
   task: Task,
   comment: string,
-  ctx: { applied: boolean; resumed: boolean }
+  ctx: { applied: boolean; resumed: boolean },
+  images?: string[]
 ): string {
   const notes = [
     ctx.applied
@@ -112,7 +125,7 @@ export function humanFeedbackPrompt(
 
 ${taskBlock(task)}
 ${notes.length ? `\n${notes.join('\n')}\n` : ''}
-${comment}
+${comment}${imagesBlock(images ?? [], FOLLOWUP_IMAGES_LABEL)}
 
 Make the changes, then reply with a short summary.`
 }
@@ -133,13 +146,14 @@ export function reviewerPrompt(
   diff: string,
   workerSummary: string,
   feedback?: string,
-  applied?: boolean
+  applied?: boolean,
+  feedbackImages?: string[]
 ): string {
   const clipped = diff.length > MAX_DIFF ? `${diff.slice(0, MAX_DIFF)}\n… (diff truncated; read the files for the rest)` : diff
   return `You are a senior code reviewer. Review the changes a worker made for the task below.
 You can read files in the repository (this is the task's worktree) for context.
 
-${taskBlock(task)}${followup(feedback)}
+${taskBlock(task)}${followup(feedback, feedbackImages)}
 ${applied ? '\nThe original task is already on main; this diff only contains the follow-up changes. Review it against the follow-up request.\n' : ''}
 <worker_summary>
 ${workerSummary.trim() || '(none)'}
