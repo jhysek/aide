@@ -49,6 +49,7 @@ export function registerIpc(): void {
   handle(IPC.tasksStart, async (...args: Parameters<typeof tasks.start>) => { await tasks.start(...args) })
   handle(IPC.tasksCancel, tasks.cancel)
   handle(IPC.tasksRequestChanges, async (...args: Parameters<typeof tasks.requestChanges>) => { await tasks.requestChanges(...args) })
+  handle(IPC.tasksSteer, async (...args: Parameters<typeof tasks.steer>) => { await tasks.steer(...args) })
   handle(IPC.tasksDiffSummary, tasks.diffSummary)
   handle(IPC.tasksDiff, tasks.diff)
   handle(IPC.tasksApply, tasks.apply)

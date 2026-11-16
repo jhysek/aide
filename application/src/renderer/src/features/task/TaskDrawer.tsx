@@ -90,7 +90,9 @@ function DrawerContent({ task, expanded }: { task: Task; expanded: boolean }) {
     const text = feedback.trim()
     if (!text && !pending.items.length) return
     try {
-      await window.aide.tasks.requestChanges(task.id, text, await pending.toUploads())
+      const uploads = await pending.toUploads()
+      if (running) await window.aide.tasks.steer(task.id, text, uploads)
+      else await window.aide.tasks.requestChanges(task.id, text, uploads)
     } catch (e) {
       toast.error(errorText(e))
       return
@@ -331,7 +333,7 @@ function DrawerContent({ task, expanded }: { task: Task; expanded: boolean }) {
             </div>
           </div>
 
-          {!running && (task.column !== 'backlog' || !!task.worktreePath || !!task.appliedCommit) && (
+          {(running || task.column !== 'backlog' || !!task.worktreePath || !!task.appliedCommit) && (
             <div className="mt-3" onDragOver={feedbackDrop.onDragOver} onDrop={feedbackDrop.onDrop}>
               <ThumbStrip items={pending.items} onRemove={pending.remove} className="mb-2" />
               <div className="flex gap-1.5">
@@ -342,7 +344,9 @@ function DrawerContent({ task, expanded }: { task: Task; expanded: boolean }) {
                 rows={1}
                 autoFocus={task.runState === 'needs_input'}
                 placeholder={
-                  task.runState === 'needs_input'
+                  running
+                    ? 'Steer the agent — your message is delivered right away…'
+                    : task.runState === 'needs_input'
                     ? 'Answer the agent’s question…'
                     : task.column === 'done'
                     ? 'Something wrong? Tell the agent what to fix…'
@@ -354,7 +358,7 @@ function DrawerContent({ task, expanded }: { task: Task; expanded: boolean }) {
                 }}
               />
               <AttachButton onFiles={pending.add} title="Attach images (or paste / drop them)" />
-              <Button disabled={!feedback.trim() && !pending.items.length} onClick={() => void sendFeedback()} title={task.runState === 'needs_input' ? 'Send answer (⌘↵)' : 'Send to the agent (⌘↵)'}>
+              <Button disabled={!feedback.trim() && !pending.items.length} onClick={() => void sendFeedback()} title={running ? 'Send to the running agent (⌘↵)' : task.runState === 'needs_input' ? 'Send answer (⌘↵)' : 'Send to the agent (⌘↵)'}>
                 <MessageSquareReply size={14} />
               </Button>
               </div>

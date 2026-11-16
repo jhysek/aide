@@ -67,6 +67,7 @@ export const operations: Readonly<Record<string, Operation>> = Object.freeze({
   'tasks.start': operation('mutation', v.object({ ...task, opts: v.optional(v.object({ workerIndex: v.optional(v.integer) })) }), (p) => tasks.start(p.taskId, p.opts)),
   'tasks.cancel': operation('mutation', v.object(task), (p) => tasks.cancel(p.taskId)),
   'tasks.requestChanges': operation('mutation', v.object({ ...task, comment: v.string(100_000), images: v.optional(v.images) }), (p) => tasks.requestChanges(p.taskId, p.comment, p.images)),
+  'tasks.steer': operation('mutation', v.object({ ...task, comment: v.string(100_000), images: v.optional(v.images) }), (p) => tasks.steer(p.taskId, p.comment, p.images)),
   'tasks.apply': operation('mutation', v.object({ ...task, opts: stash }), (p) => tasks.apply(p.taskId, p.opts)),
   'tasks.resolveConflicts': operation('mutation', v.object({ ...task, mode: v.enumeration(['agent', 'manual'] as const) }), (p) => tasks.resolveConflicts(p.taskId, p.mode)),
   'chat.send': operation('mutation', v.object({ ...project, content: v.string(32_000, true) }), (p) => chat.send(p.projectId, p.content)),

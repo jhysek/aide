@@ -6,7 +6,7 @@ import { isBlankTitle } from '../orchestration/titleText'
 import { MAX_ATTACHMENTS_PER_TASK, type Column, type ImageUpload, type Task } from '@shared/types'
 import * as repo from '../repo'
 import { readAsDataUrl, removeAttachmentFile, removeTaskAttachments, saveImages, validateImages } from '../attachments'
-import { cancelTask, isRunning, startTask } from '../orchestration/pipeline'
+import { cancelTask, isRunning, startTask, steerTask } from '../orchestration/pipeline'
 import { appliedDiff, applyToMain, checkConflicts, copyToMain, diffSummary, fullDiff, mergeMainIntoWorktree, parseNumstat, removeWorktree } from '../git/worktrees'
 import { authorizeOperation, checkpointOperation } from './operationContext'
 import { withRepositoryLock, withTaskLock } from './taskLock'
@@ -19,9 +19,10 @@ function taskRepo(task: Pick<Task, 'projectId' | 'repo'>): string {
   return repoRoot(repo.getProject(task.projectId).path, task.repo)
 }
 
-const operations: Service<Omit<AideApi['tasks'], 'start' | 'requestChanges'>> & {
+const operations: Service<Omit<AideApi['tasks'], 'start' | 'requestChanges' | 'steer'>> & {
   start(...args: Parameters<AideApi['tasks']['start']>): TaskStartResult
   requestChanges(...args: Parameters<AideApi['tasks']['requestChanges']>): TaskStartResult
+  steer(...args: Parameters<AideApi['tasks']['steer']>): TaskStartResult
 } = {
   list: (projectId: string) => repo.listTasks(projectId),
   create: (input) => {
@@ -132,6 +133,17 @@ const operations: Service<Omit<AideApi['tasks'], 'start' | 'requestChanges'>> & 
       feedback: task.runState === 'needs_input' ? `You asked:\n${task.statusText ?? ''}\n\nThe user answered:\n${answer}` : answer,
       feedbackImages: saved.map((a) => a.path)
     })
+    const result = { taskId: id, startedAt, runState: repo.getTask(id).runState }
+    checkpointOperation(result)
+    return result
+  },
+  steer: (id: string, comment: string, images?: ImageUpload[]) => {
+    if (!isRunning(id)) return operations.requestChanges(id, comment, images)
+    if (images) validateImages(images)
+    const saved = images?.length ? saveImages(id, images, 'followup') : []
+    const startedAt = Date.now()
+    const text = comment?.trim() || 'See the attached image(s).'
+    if (!steerTask(id, text, saved.map((a) => a.path))) return operations.requestChanges(id, comment, images)
     const result = { taskId: id, startedAt, runState: repo.getTask(id).runState }
     checkpointOperation(result)
     return result
@@ -284,6 +296,7 @@ export const tasks = {
   start: serialized(operations.start),
   cancel: serialized(operations.cancel),
   requestChanges: serialized(operations.requestChanges),
+  steer: serialized(operations.steer),
   apply: serialized(operations.apply, true),
   copyToMain: serialized(operations.copyToMain, true),
   resolveConflicts: serialized(operations.resolveConflicts),

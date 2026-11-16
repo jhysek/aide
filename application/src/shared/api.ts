@@ -62,6 +62,8 @@ export interface AideApi {
     cancel(id: string): Promise<void>
     /** Sends the task back to the worker with a human comment. */
     requestChanges(id: string, comment: string, images?: ImageUpload[]): Promise<void>
+    /** Sends guidance to a running task (delivered to the worker right away); falls back to requestChanges when idle. */
+    steer(id: string, comment: string, images?: ImageUpload[]): Promise<void>
     addAttachments(id: string, images: ImageUpload[]): Promise<Task>
     removeAttachment(id: string, attachmentId: string): Promise<Task>
     /** Returns a `data:` URL of the attachment, for thumbnails. */
@@ -127,6 +129,7 @@ export const IPC = {
   tasksStart: 'tasks:start',
   tasksCancel: 'tasks:cancel',
   tasksRequestChanges: 'tasks:requestChanges',
+  tasksSteer: 'tasks:steer',
   tasksAddAttachments: 'tasks:addAttachments',
   tasksRemoveAttachment: 'tasks:removeAttachment',
   tasksAttachmentData: 'tasks:attachmentData',

@@ -24,6 +24,7 @@ import {
   orchestratorPrompt,
   REVIEW_SCHEMA,
   reviewerPrompt,
+  steeringPrompt,
   switchedProviderPrompt,
   repoTaskDescription,
   workerPrompt,
@@ -39,6 +40,16 @@ interface Control {
   current: AgentProcess | null
   /** Agents (`provider:model`) that hit their usage limit during this pipeline run. */
   exhausted: Set<string>
+  /** Steering messages from the user, waiting to be delivered to the worker. */
+  steering: SteeringMessage[]
+  /** The running worker was killed on purpose to deliver steering; not a cancellation. */
+  interrupted: boolean
+  currentRole: AgentRole | null
+}
+
+interface SteeringMessage {
+  text: string
+  images: string[]
 }
 
 const active = new Map<string, Control>()
@@ -53,6 +64,29 @@ export function cancelTask(taskId: string): void {
   if (!ctl) return
   ctl.cancelled = true
   ctl.current?.cancel()
+}
+
+/**
+ * Sends the user's guidance to a running task. A running worker is interrupted (its session
+ * is resumed with the message); orchestrator and reviewer finish first and the worker gets the
+ * message on its next turn. Returns false when the task is not running.
+ */
+export function steerTask(taskId: string, text: string, images: string[] = []): boolean {
+  const ctl = active.get(taskId)
+  if (!ctl || ctl.cancelled) return false
+  ctl.steering.push({ text, images })
+  const lastRun = repo.listRuns(taskId).at(-1)
+  if (lastRun) {
+    repo.addRunEvent(lastRun.id, taskId, {
+      type: 'system',
+      text: `You (steering): ${text}${images.length ? `\n📎 ${images.length} image(s) attached` : ''}`
+    })
+  }
+  if (ctl.currentRole === 'worker' && ctl.current) {
+    ctl.interrupted = true
+    ctl.current.cancel()
+  }
+  return true
 }
 
 export function cancelAll(): void {
@@ -76,7 +110,7 @@ async function runAgent(
   role: AgentRole,
   agent: AgentConfig,
   opts: Omit<AgentRunOptions, 'model'> & { note?: string; systemAppendFor?: (a: AgentConfig) => string }
-): Promise<{ res: AgentResult; agent: AgentConfig }> {
+): Promise<{ res: AgentResult; agent: AgentConfig; interrupted?: boolean }> {
   const switchTo = (to: AgentConfig, note: string): AgentConfig => {
     const prompt = opts.resumeSessionId ? switchedProviderPrompt(task, opts.prompt) : opts.prompt
     opts = {
@@ -94,6 +128,7 @@ async function runAgent(
     )
   }
   const first = await runOnce(ctl, task, role, agent, opts)
+  if (first.interrupted) return { res: first.res, agent, interrupted: true }
   if (!first.res.isError || !isUsageLimitError(first.res)) return finish(first, role, agent)
   ctl.exhausted.add(agentKey(agent))
   const alt = fallbackAgent(agent)
@@ -103,6 +138,7 @@ async function runAgent(
   setStatus(task.id, `${roleTitle(role)} · ${msg}`.slice(0, 160))
   const next = switchTo(alt, `Continuing on ${label(alt)} after ${label(agent)} hit its usage limit`)
   const second = await runOnce(ctl, task, role, next, opts)
+  if (second.interrupted) return { res: second.res, agent: next, interrupted: true }
   if (second.res.isError && isUsageLimitError(second.res)) ctl.exhausted.add(agentKey(next))
   return finish(second, role, next, agent)
 }
@@ -129,18 +165,20 @@ async function runOnce(
   role: AgentRole,
   agent: AgentConfig,
   opts: Omit<AgentRunOptions, 'model'> & { note?: string; systemAppendFor?: (a: AgentConfig) => string }
-): Promise<{ res: AgentResult; runId: string }> {
+): Promise<{ res: AgentResult; runId: string; interrupted?: boolean }> {
   if (ctl.cancelled) throw new CancelledError()
   const run = repo.createRun({ taskId: task.id, role, provider: agent.provider, model: agent.model })
   const { note, systemAppendFor: _unused, ...agentOpts } = opts
   if (note) repo.addRunEvent(run.id, task.id, { type: 'system', text: note })
   const who = `${roleTitle(role)} · ${label(agent)}`
   let lastStatusAt = 0
+  let capturedSession: string | null = null
   const prefixes = [opts.cwd + '/', opts.cwd.replace(/^\/private\//, '/') + '/']
   const relative = (s: string) => prefixes.reduce((acc, p) => acc.split(p).join(''), s)
   const onEvent = (raw: AgentEvent) => {
     const ev: AgentEvent = raw.type === 'tool' ? { ...raw, input: relative(raw.input) } : raw
     repo.addRunEvent(run.id, task.id, ev)
+    if (ev.type === 'session') capturedSession = ev.sessionId
     if (ev.type === 'session') repo.updateRun(run.id, { cliSessionId: ev.sessionId })
     const now = Date.now()
     if (ev.type === 'tool' && now - lastStatusAt > 800) {
@@ -151,14 +189,19 @@ async function runOnce(
   setStatus(task.id, `${who} is ${role === 'reviewer' ? 'reviewing' : role === 'orchestrator' ? 'planning' : 'working'}…`)
   const proc = getAdapter(agent.provider).run({ ...agentOpts, model: agent.model }, onEvent)
   ctl.current = proc
+  ctl.currentRole = role
   const res = await proc.result
   ctl.current = null
+  ctl.currentRole = null
+  const interrupted = res.cancelled && ctl.interrupted && !ctl.cancelled
+  ctl.interrupted = false
   repo.updateRun(run.id, {
     status: res.cancelled ? 'cancelled' : res.isError ? 'failed' : 'succeeded',
     endedAt: Date.now(),
     exitCode: res.exitCode,
-    cliSessionId: res.sessionId
+    cliSessionId: res.sessionId ?? capturedSession
   })
+  if (interrupted) return { res: { ...res, sessionId: res.sessionId ?? capturedSession }, runId: run.id, interrupted: true }
   if (res.cancelled || ctl.cancelled) throw new CancelledError()
   return { res, runId: run.id }
 }
@@ -194,12 +237,20 @@ export interface StartOptions {
 
 export function startTask(taskId: string, opts: StartOptions = {}): void {
   if (active.has(taskId)) return
-  const ctl: Control = { cancelled: false, current: null, exhausted: new Set() }
+  const ctl: Control = { cancelled: false, current: null, exhausted: new Set(), steering: [], interrupted: false, currentRole: null }
   active.set(taskId, ctl)
   syncKeepAwake()
   void runPipeline(ctl, taskId, opts).finally(() => {
     active.delete(taskId)
     syncKeepAwake()
+    // A steering message that arrived as the pipeline ended starts a follow-up instead of being lost.
+    if (!ctl.cancelled && ctl.steering.length) {
+      const left = ctl.steering
+      startTask(taskId, {
+        feedback: left.map((m) => m.text).join('\n\n'),
+        feedbackImages: left.flatMap((m) => m.images)
+      })
+    }
   })
 }
 
@@ -310,6 +361,14 @@ async function runPipeline(ctl: Control, taskId: string, opts: StartOptions): Pr
       prompt = workerPrompt(task, plan, opts.feedback, opts.feedbackImages)
     }
 
+    const takeSteering = (): string => {
+      const msgs = ctl.steering.splice(0)
+      images.push(...msgs.flatMap((m) => m.images).filter((p) => existsSync(p)))
+      return steeringPrompt(msgs)
+    }
+    // Guidance sent while the orchestrator was planning goes into the first worker prompt.
+    if (ctl.steering.length) prompt = `${prompt}\n\n${takeSteering()}`
+
     let fixes = 0
     for (;;) {
       const ran = await runAgent(ctl, task, 'worker', worker, {
@@ -326,6 +385,11 @@ async function runPipeline(ctl: Control, taskId: string, opts: StartOptions): Pr
       worker = ran.agent
       sessionId = res.sessionId ?? sessionId
       await commitAll(cwd, `aide: ${task.title}${fixes ? ` (fix ${fixes})` : ''}`)
+
+      if (ran.interrupted || ctl.steering.length) {
+        prompt = takeSteering()
+        continue
+      }
 
       const question = extractQuestion(res.finalText)
       if (question) {
@@ -351,6 +415,12 @@ async function runPipeline(ctl: Control, taskId: string, opts: StartOptions): Pr
           readOnly: true
         })).res
       )
+      if (ctl.steering.length) {
+        const changes = review.verdict === 'changes' && fixes < maxReviewRounds
+        if (changes) fixes++
+        prompt = `${changes ? `${fixPrompt(review)}\n\n` : ''}${takeSteering()}`
+        continue
+      }
       if (review.verdict === 'approve') {
         finishWaiting(taskId, `Reviewer approved: ${review.summary}`.slice(0, 200))
         return

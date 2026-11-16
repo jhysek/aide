@@ -155,6 +155,21 @@ ${WORKER_ASK}
 Make the changes, then reply with a short summary.`
 }
 
+/** Guidance the user sent while the task was running; the worker keeps going with it. */
+export function steeringPrompt(messages: { text: string; images: string[] }[]): string {
+  const list = messages.map((m, i) => `${i + 1}. ${m.text.trim() || '(see the attached image(s))'}`).join('\n')
+  const images = imagesBlock(messages.flatMap((m) => m.images), FOLLOWUP_IMAGES_LABEL)
+  return `The user is steering your work while the task is in progress. Their messages, in order:
+
+<user_steering>
+${list || '(none)'}
+</user_steering>${images}
+
+Keep going on the task, taking this guidance into account. Your earlier work is kept; continue from where you are.
+
+${WORKER_ASK}`
+}
+
 export function conflictPrompt(files: string[]): string {
   return `The main branch was merged into this worktree and git reported conflicts in:
 ${files.map((f) => `- ${f}`).join('\n')}

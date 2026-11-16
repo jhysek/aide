@@ -50,6 +50,7 @@ const api: AideApi = {
     start: invoke(IPC.tasksStart) as AideApi['tasks']['start'],
     cancel: invoke(IPC.tasksCancel) as AideApi['tasks']['cancel'],
     requestChanges: invoke(IPC.tasksRequestChanges) as AideApi['tasks']['requestChanges'],
+    steer: invoke(IPC.tasksSteer) as AideApi['tasks']['steer'],
     addAttachments: invoke(IPC.tasksAddAttachments) as AideApi['tasks']['addAttachments'],
     removeAttachment: invoke(IPC.tasksRemoveAttachment) as AideApi['tasks']['removeAttachment'],
     attachmentData: invoke(IPC.tasksAttachmentData) as AideApi['tasks']['attachmentData'],
