@@ -53,6 +53,20 @@ Task lifecycle:
 5. Conflicts never touch your main checkout: main is merged into the worktree instead, and
    either the worker or you (in a worktree terminal) resolves them.
 
+**Folders of several repos.** A project folder does not have to be a git repository. If it
+holds several repos (say `api/`, `web/`, `mobile/`, found up to 3 levels deep), a new task
+starts with the orchestrator, which reads the folder's `AGENTS.md` / `CLAUDE.md` (or the repos
+themselves) to work out which repos need changes:
+
+- One repo: the task continues in that repo as usual.
+- Several: aide creates one task per repo, each with its own worktree and the worker the
+  orchestrator picked, and starts them side by side. The original card moves to Done as their
+  parent. Shared contracts (endpoints, payloads) are written into every repo task that needs
+  them, and each repo task is reviewed and applied on its own.
+
+A folder with a single repo inside uses that repo directly. Workers in a sub-repo also get the
+project folder's `AGENTS.md` / `CLAUDE.md`.
+
 Manual drag & drop is always allowed. Dragging a running task out of In Progress stops its
 agents, and dropping a task with unapplied changes into Done asks what to do with them.
 

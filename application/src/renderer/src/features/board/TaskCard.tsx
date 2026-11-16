@@ -2,7 +2,7 @@ import { forwardRef, type HTMLAttributes } from 'react'
 import { useSortable } from '@dnd-kit/sortable'
 import { CSS } from '@dnd-kit/utilities'
 import { motion } from 'motion/react'
-import { ArrowUpRight, GitBranch, GitCommitHorizontal, Play, Square } from 'lucide-react'
+import { ArrowUpRight, FolderGit2, GitBranch, GitCommitHorizontal, Play, Square } from 'lucide-react'
 import { cn } from '@/lib/cn'
 import { timeAgo } from '@/lib/format'
 import { Button, RunStateBadge } from '@/components/ui'
@@ -58,6 +58,11 @@ export const TaskCardView = forwardRef<
 
       <div className="mt-2.5 flex items-center gap-2 text-[11px] text-faint">
         {task.runState !== 'idle' && <RunStateBadge state={task.runState} />}
+        {task.repo && task.repo !== '.' && (
+          <span className="flex shrink-0 items-center gap-1 font-mono" title={`Repository: ${task.repo}`}>
+            <FolderGit2 size={11} /> {task.repo}
+          </span>
+        )}
         {task.branch && task.runState === 'idle' && (
           <span className="flex min-w-0 items-center gap-1 truncate font-mono">
             <GitBranch size={11} /> {task.branch.replace(/^aide\//, '')}

@@ -168,3 +168,132 @@ Request changes only for real problems: bugs, missing parts of the task, broken 
 or clear violations of the project instructions. Do not request changes for style
 preferences. Each comment must be specific and actionable (file, problem, fix).`
 }
+
+// ---------- multi-repo dispatch ----------
+
+/** Structured output of the orchestrator when the project folder holds several repos. */
+export function dispatchSchema(repos: string[]) {
+  return {
+    type: 'object',
+    properties: {
+      summary: { type: 'string', description: 'One sentence: what will be done across the repositories.' },
+      assignments: {
+        type: 'array',
+        description: 'One entry per repository that needs changes.',
+        items: {
+          type: 'object',
+          properties: {
+            repo: { type: 'string', enum: repos },
+            title: { type: 'string', description: 'Short task title for this repository (max ~8 words).' },
+            tier: { type: 'string', enum: TIERS.map((t) => t.id) },
+            workerIndex: { type: 'integer', minimum: 0 },
+            summary: { type: 'string', description: 'One sentence: what changes in this repository.' },
+            instructions: { type: 'string', description: 'Self-contained step-by-step instructions for the worker in this repository.' }
+          },
+          required: ['repo', 'title', 'tier', 'workerIndex', 'summary', 'instructions'],
+          additionalProperties: false
+        }
+      }
+    },
+    required: ['summary', 'assignments'],
+    additionalProperties: false
+  }
+}
+
+export interface RepoAssignment {
+  repo: string
+  title: string
+  tier: Tier
+  workerIndex: number
+  summary: string
+  instructions: string
+}
+
+export interface DispatchPlan {
+  summary: string
+  assignments: RepoAssignment[]
+}
+
+export function dispatchPrompt(
+  task: Task,
+  repos: string[],
+  workers: AgentConfig[],
+  feedback?: string,
+  feedbackImages?: string[]
+): string {
+  const roster = workers
+    .map((w, i) => `  ${i}. ${w.label ?? w.model} (${w.provider}/${w.model}), tier: ${w.tier ?? 'standard'}`)
+    .join('\n')
+  const tiers = TIERS.map((t) => `  - ${t.id}: ${t.hint}`).join('\n')
+  return `You are the orchestrator of a team of coding agents. You do not write code yourself.
+The current directory is a project folder that is not itself a git repository. It contains
+these git repositories (paths relative to the current directory):
+${repos.map((r) => `  - ${r}`).join('\n')}
+
+Find out which of them this task needs to change. Use the project instructions (AGENTS.md /
+CLAUDE.md) when they describe the structure; otherwise look at each repository's README,
+manifest files (package.json, go.mod, pyproject.toml, Cargo.toml, …) and code, read-only, as
+much as you need. Include only repositories that really need changes.
+
+${taskBlock(task)}${followup(feedback, feedbackImages)}
+
+Each repository you pick becomes its own task, with its own worktree and its own worker, and
+the workers run at the same time without seeing each other. For each repository, choose the
+tier that matches its part of the work, then the worker from that tier (by index). Prefer a
+cheaper tier when it is enough.
+
+Complexity tiers:
+${tiers}
+
+Available workers:
+${roster}
+
+Write each assignment's instructions so that a worker who sees only that repository can do
+its part: the files involved, the approach, edge cases, and how to verify (tests or commands).
+When repositories depend on each other (API and its clients, shared types, events, env vars,
+versions), spell out the shared contract (endpoints, payload shapes, field names) identically
+in every assignment that depends on it.`
+}
+
+/** The description of a task split off from a multi-repo task. */
+export function repoTaskDescription(parent: Task, a: RepoAssignment, others: string[]): string {
+  return `${a.instructions.trim()}
+
+---
+Part of "${parent.title}" (repository: ${a.repo}).${others.length ? ` Other repositories (${others.join(', ')}) are changed in separate tasks.` : ''}
+
+Original request:
+${parent.description.trim() || parent.title}`
+}
+
+/** Keeps assignments for known repos only, one per repo (the first wins). */
+export function parseDispatch(res: { structured: unknown; finalText: string }, repos: string[]): DispatchPlan {
+  const s = (res.structured ?? extractJson(res.finalText)) as Partial<DispatchPlan> | null
+  const seen = new Set<string>()
+  const assignments: DispatchPlan['assignments'] = []
+  for (const raw of Array.isArray(s?.assignments) ? s.assignments : []) {
+    const a = (raw ?? {}) as Partial<DispatchPlan['assignments'][number]>
+    const repoPath = typeof a.repo === 'string' ? a.repo.trim().replace(/^\.\//, '').replace(/\/+$/, '') : ''
+    if (!repos.includes(repoPath) || seen.has(repoPath) || typeof a.instructions !== 'string' || !a.instructions.trim()) continue
+    seen.add(repoPath)
+    assignments.push({
+      repo: repoPath,
+      title: typeof a.title === 'string' ? a.title : '',
+      tier: TIERS.some((t) => t.id === a.tier) ? (a.tier as Tier) : 'standard',
+      workerIndex: Number(a.workerIndex ?? -1),
+      summary: typeof a.summary === 'string' ? a.summary : '',
+      instructions: a.instructions
+    })
+  }
+  return { summary: typeof s?.summary === 'string' ? s.summary : '', assignments }
+}
+
+function extractJson(text: string): unknown {
+  const m = text.match(/\{[\s\S]*\}/)
+  if (!m) return null
+  try {
+    return JSON.parse(m[0])
+  } catch {
+    return null
+  }
+}

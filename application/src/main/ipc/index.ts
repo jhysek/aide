@@ -20,6 +20,9 @@ export function registerIpc(): void {
   const handle = (channel: string, fn: (...args: any[]) => unknown) =>
     ipcMain.handle(channel, (_e, ...args) => fn(...args))
 
+  /** The git repo a task works in (its project folder for tasks that never ran). */
+  const taskRepo = (task: { projectId: string; repo: string | null }) => repos.repoRoot(repo.getProject(task.projectId).path, task.repo)
+
   // ---------- repos ----------
   /** Resolves a repo path from the renderer; it must be one of the project's known repos. */
   const resolveRepo = (projectId: string, repoPath: string) => {
@@ -94,7 +97,7 @@ export function registerIpc(): void {
     killTerminal(`project:${id}`)
     repo.removeProject(id)
   })
-  handle(IPC.projectsContext, (id: string) => loadProjectContext(repo.getProject(id).path))
+  handle(IPC.projectsContext, (id: string) => loadProjectContext(repo.getProject(id).path, { withRepos: true }))
   handle(IPC.projectsInitGit, async (id: string) => {
     const { path } = repo.getProject(id)
     await git(path, ['init'])
@@ -153,8 +156,7 @@ export function registerIpc(): void {
   handle(IPC.tasksRemove, async (id: string) => {
     cancelTask(id)
     const task = repo.getTask(id)
-    const project = repo.getProject(task.projectId)
-    await removeWorktree(project.path, task.worktreePath, task.branch, true).catch(() => {})
+    await removeWorktree(taskRepo(task), task.worktreePath, task.branch, true).catch(() => {})
     killTerminal(`worktree:${id}`)
     repo.removeTask(id)
     removeTaskAttachments(id)
@@ -202,18 +204,18 @@ export function registerIpc(): void {
     const task = repo.getTask(id)
     if (!task.worktreePath) {
       if (task.appliedCommit) {
-        return parseNumstat(await appliedDiff(repo.getProject(task.projectId).path, task.appliedCommit, true))
+        return parseNumstat(await appliedDiff(taskRepo(task), task.appliedCommit, true))
       }
       return { files: [], insertions: 0, deletions: 0, hasChanges: false }
     }
-    return diffSummary(repo.getProject(task.projectId).path, task.worktreePath)
+    return diffSummary(taskRepo(task), task.worktreePath)
   })
   handle(IPC.tasksDiff, async (id: string) => {
     const task = repo.getTask(id)
     if (!task.worktreePath) {
-      return task.appliedCommit ? appliedDiff(repo.getProject(task.projectId).path, task.appliedCommit) : ''
+      return task.appliedCommit ? appliedDiff(taskRepo(task), task.appliedCommit) : ''
     }
-    return fullDiff(repo.getProject(task.projectId).path, task.worktreePath)
+    return fullDiff(taskRepo(task), task.worktreePath)
   })
 
   handle(IPC.tasksApply, async (id: string, opts?: { stash?: boolean }) => {
@@ -222,7 +224,7 @@ export function registerIpc(): void {
     const project = repo.getProject(task.projectId)
     if (!task.worktreePath || !task.branch) return { ok: false, reason: 'error', message: 'This task has no worktree.' }
     const result = await applyToMain({
-      repo: project.path,
+      repo: taskRepo(task),
       worktree: task.worktreePath,
       branch: task.branch,
       title: isBlankTitle(task.title) ? fallbackTitle(task.description) : task.title,
@@ -232,7 +234,7 @@ export function registerIpc(): void {
     })
     if (result.ok) {
       killTerminal(`worktree:${id}`)
-      await removeWorktree(project.path, task.worktreePath, task.branch, true)
+      await removeWorktree(taskRepo(task), task.worktreePath, task.branch, true)
       repo.updateTask(id, {
         column: 'done',
         runState: 'idle',
@@ -252,7 +254,7 @@ export function registerIpc(): void {
     try {
       const task = repo.getTask(id)
       if (!task.worktreePath || !task.branch) return empty
-      return await checkConflicts(repo.getProject(task.projectId).path, task.worktreePath, task.branch)
+      return await checkConflicts(taskRepo(task), task.worktreePath, task.branch)
     } catch {
       return empty
     }
@@ -264,7 +266,7 @@ export function registerIpc(): void {
     const project = repo.getProject(task.projectId)
     if (!task.worktreePath || !task.branch) return { ok: false, reason: 'error', message: 'This task has no worktree.' }
     const result = await copyToMain({
-      repo: project.path,
+      repo: taskRepo(task),
       worktree: task.worktreePath,
       branch: task.branch,
       title: task.title,
@@ -289,7 +291,7 @@ export function registerIpc(): void {
     }
     const task = repo.getTask(id)
     if (!task.worktreePath) return { conflicts: [] }
-    const conflicts = await mergeMainIntoWorktree(repo.getProject(task.projectId).path, task.worktreePath)
+    const conflicts = await mergeMainIntoWorktree(taskRepo(task), task.worktreePath)
     repo.updateTask(id, {
       runState: 'waiting',
       statusText: conflicts.length
@@ -302,9 +304,8 @@ export function registerIpc(): void {
   handle(IPC.tasksDiscard, async (id: string) => {
     cancelTask(id)
     const task = repo.getTask(id)
-    const project = repo.getProject(task.projectId)
     killTerminal(`worktree:${id}`)
-    await removeWorktree(project.path, task.worktreePath, task.branch, true)
+    await removeWorktree(taskRepo(task), task.worktreePath, task.branch, true)
     repo.updateTask(id, { worktreePath: null, branch: null, runState: 'idle', statusText: 'Changes discarded' })
   })
 

@@ -72,9 +72,9 @@ export async function createWorktree(
   taskId: string,
   title: string
 ): Promise<{ path: string; branch: string }> {
-  if (!(await isGitRepo(repo))) throw new GitError('Project folder is not a git repository. Run `git init` and make a first commit.')
+  if (!(await isGitRepo(repo))) throw new GitError(`${repo} is not a git repository. Run \`git init\` and make a first commit.`)
   const hasCommit = await git(repo, ['rev-parse', '--verify', 'HEAD']).then(() => true, () => false)
-  if (!hasCommit) throw new GitError('Repository has no commits yet. Make a first commit so tasks can branch from it.')
+  if (!hasCommit) throw new GitError(`Repository ${repo} has no commits yet. Make a first commit so tasks can branch from it.`)
 
   ensureExcluded(repo)
   const path = join(repo, '.aide', 'worktrees', taskId)

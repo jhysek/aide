@@ -1,6 +1,6 @@
 import { randomBytes } from 'node:crypto'
-import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
-import { isAbsolute, join, relative, resolve } from 'node:path'
+import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { basename, isAbsolute, join, relative, resolve } from 'node:path'
 import {
   IMAGE_MIME_TYPES,
   MAX_IMAGES_PER_PROMPT,
@@ -93,6 +93,21 @@ export function removeAttachmentFile(path: string): void {
 export function removeTaskAttachments(taskId: string): void {
   if (!/^[A-Za-z0-9_-]+$/.test(taskId)) return
   rmSync(join(getRoot(), taskId), { recursive: true, force: true })
+}
+
+/** Copies attachments to another task's folder, so deleting either task keeps the other's images. */
+export function copyAttachments(toTaskId: string, attachments: TaskAttachment[]): TaskAttachment[] {
+  if (!/^[A-Za-z0-9_-]+$/.test(toTaskId)) throw new Error('Invalid task id.')
+  const dir = join(getRoot(), toTaskId)
+  const copied: TaskAttachment[] = []
+  for (const att of attachments) {
+    if (!insideRoot(att.path) || !existsSync(att.path)) continue
+    mkdirSync(dir, { recursive: true })
+    const path = join(dir, basename(att.path))
+    copyFileSync(att.path, path)
+    copied.push({ ...att, path })
+  }
+  return copied
 }
 
 export function readAsDataUrl(att: TaskAttachment): string {

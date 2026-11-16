@@ -18,6 +18,8 @@ export function initDb(userDataDir: string): DB {
   if (!cols.some((c) => c.name === 'attachments')) {
     sqlite.exec("ALTER TABLE tasks ADD COLUMN attachments TEXT NOT NULL DEFAULT '[]'")
   }
+  if (!cols.some((c) => c.name === 'repo')) sqlite.exec('ALTER TABLE tasks ADD COLUMN repo TEXT')
+  if (!cols.some((c) => c.name === 'parent_id')) sqlite.exec('ALTER TABLE tasks ADD COLUMN parent_id TEXT')
   db = drizzle(sqlite, { schema })
   return db
 }

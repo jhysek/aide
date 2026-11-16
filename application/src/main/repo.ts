@@ -97,23 +97,35 @@ export function getTask(id: string): Task {
   return normalizeTask(t)
 }
 
-function insertTask(input: { projectId: string; title: string; description: string }, db = getDb()): Task {
+export interface NewTask {
+  projectId: string
+  title: string
+  description: string
+  column?: Column
+  repo?: string | null
+  parentId?: string | null
+}
+
+function insertTask(input: NewTask, db = getDb()): Task {
   const now = Date.now()
-  const backlog = db
+  const column = input.column ?? 'backlog'
+  const siblings = db
     .select()
     .from(tasks)
-    .where(and(eq(tasks.projectId, input.projectId), eq(tasks.column, 'backlog')))
+    .where(and(eq(tasks.projectId, input.projectId), eq(tasks.column, column)))
     .all()
-  const minOrder = backlog.reduce((m, t) => Math.min(m, t.order), 0)
+  const minOrder = siblings.reduce((m, t) => Math.min(m, t.order), 0)
   const task: Task = {
     id: nanoid(10),
     projectId: input.projectId,
     title: input.title,
     description: input.description,
-    column: 'backlog',
+    column,
     runState: 'idle',
     statusText: null,
     order: minOrder - 1, // new tasks go to the top
+    repo: input.repo ?? null,
+    parentId: input.parentId ?? null,
     branch: null,
     worktreePath: null,
     appliedCommit: null,
@@ -125,7 +137,7 @@ function insertTask(input: { projectId: string; title: string; description: stri
   return task
 }
 
-export function createTask(input: { projectId: string; title: string; description: string }): Task {
+export function createTask(input: NewTask): Task {
   const task = insertTask(input)
   emit.taskChanged(task)
   return task

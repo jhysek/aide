@@ -4,6 +4,7 @@ import { toast } from 'sonner'
 import {
   ArrowUpRight,
   ChevronDown,
+  FolderGit2,
   GitBranch,
   Maximize2,
   MessageSquareReply,
@@ -167,6 +168,12 @@ function DrawerContent({ task, expanded }: { task: Task; expanded: boolean }) {
           <div className="flex items-center gap-2 text-[11px] text-muted">
             <span className="rounded-md border border-line px-1.5 py-0.5">{COLUMN_LABEL[task.column]}</span>
             {task.runState !== 'idle' && <RunStateBadge state={task.runState} />}
+            {task.repo && task.repo !== '.' && (
+              <span className="flex shrink-0 items-center gap-1 font-mono text-faint" title={`Repository: ${task.repo}`}>
+                <FolderGit2 size={11} />
+                {task.repo}
+              </span>
+            )}
             {task.branch && (
               <span className="flex min-w-0 items-center gap-1 truncate font-mono text-faint">
                 <GitBranch size={11} />

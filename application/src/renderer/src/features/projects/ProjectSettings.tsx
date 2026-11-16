@@ -142,7 +142,19 @@ function SettingsBody({ project, onClose }: { project: Project; onClose: () => v
         <Section title="General">
           <Label>Name</Label>
           <Input value={draft.name} onChange={(e) => setDraft({ ...draft, name: e.target.value })} />
-          {ctx && !ctx.isGitRepo && (
+          {ctx && !ctx.isGitRepo && (ctx.repos ?? []).some((r) => r !== '.') && (
+            <div className="mt-3 flex items-start gap-3 rounded-xl border border-line bg-raised/60 p-3 text-[12px]">
+              <GitBranch size={15} className="mt-0.5 text-muted" />
+              <span className="flex-1 text-muted">
+                This folder contains {(ctx.repos ?? []).length} git {(ctx.repos ?? []).length === 1 ? 'repository' : 'repositories'}:{' '}
+                <span className="font-mono text-fg">{(ctx.repos ?? []).join(', ')}</span>.{' '}
+                {(ctx.repos ?? []).length > 1
+                  ? 'For each task, the orchestrator decides which repositories need changes and creates one task per repository, each with its own worker and worktree.'
+                  : 'Tasks run in a worktree of this repository.'}
+              </span>
+            </div>
+          )}
+          {ctx && !ctx.isGitRepo && !(ctx.repos ?? []).some((r) => r !== '.') && (
             <div className="mt-3 flex items-center gap-3 rounded-xl border border-waiting/30 bg-waiting/[0.07] p-3 text-[12px]">
               <GitBranch size={15} className="text-waiting" />
               <span className="flex-1 text-muted">This folder is not a git repository. Tasks run in git worktrees, so git is required.</span>

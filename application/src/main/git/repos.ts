@@ -1,7 +1,7 @@
 import { existsSync, readdirSync } from 'node:fs'
 import { basename, join, resolve } from 'node:path'
 import type { RepoActionResult, RepoFile, RepoStatus } from '@shared/types'
-import { GitError, commitArgs, git } from './worktrees'
+import { GitError, commitArgs, git, isGitRepo } from './worktrees'
 import { terminalEnv } from '../env'
 import { spawn } from 'node:child_process'
 
@@ -32,6 +32,29 @@ export function scanRepos(root: string): string[] {
   }
   walk('.', 0)
   return found.sort((a, b) => (a === '.' ? -1 : b === '.' ? 1 : a.localeCompare(b)))
+}
+
+/** Absolute path of a task's repo; tasks without a repo yet (legacy rows) use the project folder. */
+export function repoRoot(projectPath: string, repo: string | null): string {
+  return !repo || repo === '.' ? projectPath : join(projectPath, repo)
+}
+
+export type TaskTargets =
+  | { kind: 'single'; repo: string }
+  | { kind: 'multi'; repos: string[] }
+  | { kind: 'none' }
+
+/**
+ * Where a new task can work. A project folder that is a git repo is used as is (nested repos
+ * stay out of scope, as before). A plain folder of repos needs the orchestrator to pick, unless
+ * there is only one.
+ */
+export async function taskTargets(projectPath: string): Promise<TaskTargets> {
+  if (await isGitRepo(projectPath)) return { kind: 'single', repo: '.' }
+  const found = scanRepos(projectPath).filter((r) => r !== '.')
+  if (!found.length) return { kind: 'none' }
+  if (found.length === 1) return { kind: 'single', repo: found[0] }
+  return { kind: 'multi', repos: found }
 }
 
 /** Repos strictly inside `repoPath` (relative to it), which the parent repo must not track. */

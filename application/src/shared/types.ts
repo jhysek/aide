@@ -148,6 +148,13 @@ export interface Task {
   /** Short human-readable status line, e.g. "Worker: Sonnet 5.5 is editing files". */
   statusText: string | null
   order: number
+  /**
+   * Git repo the task works in, relative to the project folder ('.' = the project itself).
+   * Null until the task first runs; in a folder of several repos the orchestrator picks it.
+   */
+  repo: string | null
+  /** Set on tasks the orchestrator split off from a multi-repo task. */
+  parentId: string | null
   branch: string | null
   worktreePath: string | null
   /** Set once the worktree changes were applied to the main branch. */
@@ -228,6 +235,8 @@ export interface ProjectContextFiles {
   claudeMd: string | null
   agentsMd: string | null
   isGitRepo: boolean
+  /** Git repos inside the project folder (relative paths, '.' = the folder itself). Only for the project context. */
+  repos?: string[]
 }
 
 export interface DiffSummary {
