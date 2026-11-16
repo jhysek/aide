@@ -60,7 +60,7 @@ export function CommandPalette() {
                       New task
                     </Item>
                   )}
-                  <Item icon={<SquareTerminal size={14} />} onSelect={run(() => toggleTerminal())} shortcut="⌃`">
+                  <Item icon={<SquareTerminal size={14} />} onSelect={run(() => toggleTerminal())} shortcut="⌘T">
                     Toggle terminal
                   </Item>
                   {activeProjectId && (

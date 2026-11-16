@@ -20,6 +20,13 @@ import { CommandPalette } from './CommandPalette'
 
 function useShortcuts() {
   useEffect(() => {
+    const onTerminalKey = (e: KeyboardEvent) => {
+      if (e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 't') {
+        e.preventDefault()
+        e.stopPropagation()
+        if (!e.repeat) useStore.getState().toggleTerminal()
+      }
+    }
     const onKey = (e: KeyboardEvent) => {
       const s = useStore.getState()
       const meta = e.metaKey || e.ctrlKey
@@ -29,6 +36,17 @@ function useShortcuts() {
       } else if (e.ctrlKey && e.key === '`') {
         e.preventDefault()
         s.toggleTerminal()
+      } else if (e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey && (e.key === 'ArrowLeft' || e.key === 'ArrowRight') && s.activeProjectId) {
+        const target = e.target as HTMLElement | null
+        const tag = target?.tagName
+        if (tag !== 'INPUT' && tag !== 'TEXTAREA' && tag !== 'SELECT' && !target?.isContentEditable && !target?.closest('.xterm')) {
+          const tabs: ProjectTab[] = ['tasks', 'chat', 'repos']
+          const current = s.projectTab[s.activeProjectId] ?? 'tasks'
+          const direction = e.key === 'ArrowRight' ? 1 : -1
+          const next = tabs[(tabs.indexOf(current) + direction + tabs.length) % tabs.length]
+          e.preventDefault()
+          s.setProjectTab(s.activeProjectId, next)
+        }
       } else if (meta && e.shiftKey && e.key.toLowerCase() === 'e' && s.selectedTaskId) {
         e.preventDefault()
         s.toggleDrawerExpanded()
@@ -49,8 +67,12 @@ function useShortcuts() {
         if (tag !== 'INPUT' && tag !== 'TEXTAREA' && !(e.target as HTMLElement)?.closest('.xterm')) s.selectTask(null)
       }
     }
+    window.addEventListener('keydown', onTerminalKey, true)
     window.addEventListener('keydown', onKey)
-    return () => window.removeEventListener('keydown', onKey)
+    return () => {
+      window.removeEventListener('keydown', onTerminalKey, true)
+      window.removeEventListener('keydown', onKey)
+    }
   }, [])
 }
 

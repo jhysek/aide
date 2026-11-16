@@ -219,7 +219,7 @@ export function TerminalPanel() {
           onClick={() => toggle()}
           className="ml-auto flex h-7 items-center gap-1.5 rounded-lg px-2 text-[11px] text-muted hover:bg-white/[0.05] hover:text-fg"
         >
-          <Kbd>⌃`</Kbd>
+          <Kbd>⌘T</Kbd>
           {open ? <ChevronDown size={14} /> : <ChevronUp size={14} />}
         </button>
       </div>
