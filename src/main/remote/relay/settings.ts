@@ -2,7 +2,7 @@ import { eq } from 'drizzle-orm'
 import type { RemoteAccessSettings } from '@shared/remoteAccess'
 import { getDb, schema } from '../../db'
 
-export const DEFAULT_RELAY_URL = 'wss://relay.aide.dev/v1/ws'
+export const DEFAULT_RELAY_URL = 'wss://relay.sidepreneur.dev/v1/ws'
 export function validateRelayUrl(value: unknown): string {
   try {
     if (typeof value !== 'string' || value.length > 2048 || value !== value.trim()) throw Error()

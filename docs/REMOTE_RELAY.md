@@ -6,7 +6,7 @@ on the phone; no address entry is needed there. Codes expire after five minutes
 and authorize one pairing. Cancelled, expired and disconnected offers require a
 new code. Treat the displayed QR as a temporary credential.
 
-The default endpoint is `wss://relay.aide.dev/v1/ws` (deployment placeholder).
+The default endpoint is `wss://relay.sidepreneur.dev/v1/ws`.
 Developers can override it with `AIDE_RELAY_URL`. Self-hosted endpoints must use
 `wss://host[:port]/v1/ws`; unencrypted `ws` is accepted only on loopback for local
 development. TLS verification is always enabled. Changing relays keeps old
