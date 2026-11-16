@@ -7,6 +7,7 @@ import { copyAttachments } from '../attachments'
 import { repoRoot, taskTargets } from '../git/repos'
 import { commitAll, createWorktree, diffSummary, fullDiff, mergeMainIntoWorktree } from '../git/worktrees'
 import * as repo from '../repo'
+import { setKeepAwake } from '../sleepGuard'
 import { loadProjectContext, projectInstructions } from './context'
 import { pickWorker } from './routing'
 import { isBlankTitle } from './titleText'
@@ -40,6 +41,7 @@ interface Control {
 }
 
 const active = new Map<string, Control>()
+const syncKeepAwake = () => setKeepAwake(active.size > 0)
 
 export function isRunning(taskId: string): boolean {
   return active.has(taskId)
@@ -193,7 +195,11 @@ export function startTask(taskId: string, opts: StartOptions = {}): void {
   if (active.has(taskId)) return
   const ctl: Control = { cancelled: false, current: null, exhausted: new Set() }
   active.set(taskId, ctl)
-  void runPipeline(ctl, taskId, opts).finally(() => active.delete(taskId))
+  syncKeepAwake()
+  void runPipeline(ctl, taskId, opts).finally(() => {
+    active.delete(taskId)
+    syncKeepAwake()
+  })
 }
 
 async function runPipeline(ctl: Control, taskId: string, opts: StartOptions): Promise<void> {

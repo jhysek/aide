@@ -7,6 +7,7 @@ import { registerIpc } from './ipc'
 import { recoverStaleChatTurns, recoverStaleRuns } from './repo'
 import { cancelAllChats } from './chat/service'
 import { cancelAll } from './orchestration/pipeline'
+import { stopKeepAwake } from './sleepGuard'
 import { killAllTerminals } from './terminal/ptyManager'
 
 function createWindow(): void {
@@ -64,6 +65,7 @@ app.whenReady().then(() => {
 app.on('before-quit', () => {
   cancelAllChats()
   cancelAll()
+  stopKeepAwake()
   killAllTerminals()
 })
 
