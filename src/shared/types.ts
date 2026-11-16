@@ -50,6 +50,8 @@ export interface ProjectSettings {
   hiddenRepos?: string[]
   /** Deploy commands keyed by repository path relative to the project. */
   deployCommands?: Record<string, string>
+  /** Free-text descriptions keyed by repository path relative to the project ('.' = root). Shown to agents. */
+  repoDescriptions?: Record<string, string>
   /** How many folder levels below the project folder are searched for git repos (1 = direct subfolders). Undefined = DEFAULT_REPO_SCAN_DEPTH. */
   repoScanDepth?: number
 }

@@ -1,6 +1,7 @@
 import { existsSync, readdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { TIERS, type AgentConfig, type Task, type Tier } from '@shared/types'
+import { getRepoDescription } from '@shared/repoDescriptions'
 import type { RepoOverview } from '../git/repos'
 
 export const ORCHESTRATOR_SCHEMA = {
@@ -70,6 +71,25 @@ function taskBlock(task: Task): string {
   return `<task>\nTitle: ${task.title}\n\n${task.description.trim() || '(no description)'}\n</task>${imagesBlock((task.attachments ?? []).map((a) => a.path))}`
 }
 
+const MAX_REPO_DESCRIPTION = 4000
+
+function clipDescription(text: string): string {
+  const t = text.trim()
+  return t.length > MAX_REPO_DESCRIPTION ? `${t.slice(0, MAX_REPO_DESCRIPTION)}…` : t
+}
+
+/** A user-written description of the repository an agent works in. */
+export interface RepoDescription {
+  repo: string
+  text: string
+}
+
+export function repoDescriptionBlock(d?: RepoDescription | null): string {
+  const text = d?.text?.trim()
+  if (!d || !text) return ''
+  return `\n\n<repository_description repo="${d.repo}">\nWritten by the user in the project settings; use it to understand what this repository is for.\n${clipDescription(text)}\n</repository_description>`
+}
+
 /** Where a task's work goes, for workers and reviewers. */
 export interface RepoContext {
   repo: string
@@ -94,7 +114,7 @@ function followup(feedback?: string, images?: string[]): string {
   return `${feedback ? `\n\n<user_followup>\n${feedback}\n</user_followup>` : ''}${imgs}`
 }
 
-export function orchestratorPrompt(task: Task, workers: AgentConfig[], feedback?: string, feedbackImages?: string[]): string {
+export function orchestratorPrompt(task: Task, workers: AgentConfig[], feedback?: string, feedbackImages?: string[], repoDescription?: RepoDescription | null): string {
   const roster = workers
     .map((w, i) => `  ${i}. ${w.label ?? w.model} (${w.provider}/${w.model}), tier: ${w.tier ?? 'standard'}`)
     .join('\n')
@@ -103,7 +123,7 @@ export function orchestratorPrompt(task: Task, workers: AgentConfig[], feedback?
 Look at the repository as much as you need (read-only), then plan the task below and pick
 the cheapest worker that can do it well.
 
-${taskBlock(task)}${followup(feedback, feedbackImages)}
+${taskBlock(task)}${repoDescriptionBlock(repoDescription)}${followup(feedback, feedbackImages)}
 
 Complexity tiers:
 ${tiers}
@@ -119,12 +139,12 @@ and how to verify the result (tests or commands to run).
 ${ORCHESTRATOR_ASK}`
 }
 
-export function workerPrompt(task: Task, plan: OrchestratorPlan | null, feedback?: string, feedbackImages?: string[], repoCtx?: RepoContext | null): string {
+export function workerPrompt(task: Task, plan: OrchestratorPlan | null, feedback?: string, feedbackImages?: string[], repoCtx?: RepoContext | null, repoDescription?: RepoDescription | null): string {
   return `You are a coding agent working in a dedicated git worktree for this task.
 Make the changes directly in the files. Do not commit, do not switch branches, and do not
 push. Your changes are committed automatically and then reviewed.
 ${repoBlock(repoCtx)}
-${taskBlock(task)}${followup(feedback, feedbackImages)}
+${taskBlock(task)}${repoDescriptionBlock(repoDescription)}${followup(feedback, feedbackImages)}
 ${plan ? `\n<plan from="orchestrator">\n${plan.instructions}\n</plan>\n` : ''}
 ${WORKER_ASK}
 
@@ -132,8 +152,8 @@ When you are done, reply with a short summary of what you changed and how you ve
 }
 
 /** Prefixes a prompt with task context for a worker that switched provider and has no session to resume. */
-export function switchedProviderPrompt(task: Task, prompt: string, repoCtx?: RepoContext | null): string {
-  return `${workerPrompt(task, null, undefined, undefined, repoCtx)}
+export function switchedProviderPrompt(task: Task, prompt: string, repoCtx?: RepoContext | null, repoDescription?: RepoDescription | null): string {
+  return `${workerPrompt(task, null, undefined, undefined, repoCtx, repoDescription)}
 
 Note: a different agent already started on this task. Its work is committed in this worktree; check \`git log\` and \`git diff\` to see what exists before continuing.
 
@@ -158,7 +178,8 @@ export function humanFeedbackPrompt(
   comment: string,
   ctx: { applied: boolean; resumed: boolean },
   images?: string[],
-  repoCtx?: RepoContext | null
+  repoCtx?: RepoContext | null,
+  repoDescription?: RepoDescription | null
 ): string {
   const notes = [
     ctx.applied
@@ -168,7 +189,7 @@ export function humanFeedbackPrompt(
   ].filter(Boolean)
   return `The user followed up on the task below and asks for the following:
 
-${taskBlock(task)}
+${taskBlock(task)}${repoDescriptionBlock(repoDescription)}
 ${repoBlock(repoCtx)}${notes.length ? `\n${notes.join('\n')}\n` : ''}
 ${comment}${imagesBlock(images ?? [], FOLLOWUP_IMAGES_LABEL)}
 
@@ -210,13 +231,14 @@ export function reviewerPrompt(
   feedback?: string,
   applied?: boolean,
   feedbackImages?: string[],
-  repoCtx?: RepoContext | null
+  repoCtx?: RepoContext | null,
+  repoDescription?: RepoDescription | null
 ): string {
   const clipped = diff.length > MAX_DIFF ? `${diff.slice(0, MAX_DIFF)}\n… (diff truncated; read the files for the rest)` : diff
   return `You are a senior code reviewer. Review the changes a worker made for the task below.
 You can read files in the repository (this is the task's worktree) for context.
 ${repoBlock(repoCtx)}
-${taskBlock(task)}${followup(feedback, feedbackImages)}
+${taskBlock(task)}${repoDescriptionBlock(repoDescription)}${followup(feedback, feedbackImages)}
 ${applied ? '\nThe original task is already on main; this diff only contains the follow-up changes. Review it against the follow-up request.\n' : ''}
 <worker_summary>
 ${workerSummary.trim() || '(none)'}
@@ -288,7 +310,8 @@ export function dispatchPrompt(
   repos: RepoOverview[],
   workers: AgentConfig[],
   feedback?: string,
-  feedbackImages?: string[]
+  feedbackImages?: string[],
+  descriptions?: Record<string, string>
 ): string {
   const roster = workers
     .map((w, i) => `  ${i}. ${w.label ?? w.model} (${w.provider}/${w.model}), tier: ${w.tier ?? 'standard'}`)
@@ -298,12 +321,13 @@ export function dispatchPrompt(
 The current directory is a project folder that is not itself a git repository. It contains
 these git repositories (paths relative to the current directory):
 <repositories>
-${repos.length ? repos.map(overviewLine).join('\n') : '(none: the project folder contains no repository yet)'}
+${repos.length ? repos.map((r) => overviewLine(r, descriptions)).join('\n') : '(none: the project folder contains no repository yet)'}
 </repositories>
 Hidden repositories are deliberately left out of this list and must not be changed.
 
-Find out which of them this task needs to change. Use the project instructions (AGENTS.md /
-CLAUDE.md) when they describe the structure; otherwise look at each repository's README,
+Find out which of them this task needs to change. Use the repository descriptions above
+(written by the user) first, then the project instructions (AGENTS.md / CLAUDE.md) when they
+describe the structure; otherwise look at each repository's README,
 manifest files (package.json, go.mod, pyproject.toml, Cargo.toml, …) and code, read-only, as
 much as you need. Include only repositories that really need changes.
 
@@ -338,11 +362,13 @@ repository is wanted or what it should be called, ask via "question" instead.
 ${ORCHESTRATOR_ASK}`
 }
 
-function overviewLine(r: RepoOverview): string {
+function overviewLine(r: RepoOverview, descriptions?: Record<string, string>): string {
   const parts = [`branch ${r.branch ?? 'unknown'}`, r.origin ? `origin ${r.origin}` : 'no origin']
   if (!r.hasCommits) parts.push('no commits yet')
   if (r.manifests.length) parts.push(`manifests: ${r.manifests.join(', ')}`)
-  return `- ${r.path} — ${parts.join(', ')}${r.description ? ` — "${r.description}"` : ''}`
+  const line = `- ${r.path} — ${parts.join(', ')}${r.description ? ` — "${r.description}"` : ''}`
+  const text = clipDescription(getRepoDescription(descriptions, r.path))
+  return text ? `${line}\n    Description: ${text.split('\n').join('\n    ')}` : line
 }
 
 /** The description of a task split off from a multi-repo task. */

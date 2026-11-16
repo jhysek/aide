@@ -1,4 +1,5 @@
 import { existsSync, mkdirSync } from 'node:fs'
+import { getRepoDescription } from '@shared/repoDescriptions'
 import { TIERS, repoScanDepth, type AgentConfig, type AgentEvent, type AgentRole, type Project, type Task, type Tier } from '@shared/types'
 import { fallbackAgent, isUsageLimitError } from '../agents/fallback'
 import { getAdapter } from '../agents/registry'
@@ -30,6 +31,7 @@ import {
   workerPrompt,
   type DispatchPlan,
   type RepoContext,
+  type RepoDescription,
   type OrchestratorPlan,
   type ReviewResult
 } from './prompts'
@@ -110,10 +112,10 @@ async function runAgent(
   task: Task,
   role: AgentRole,
   agent: AgentConfig,
-  opts: Omit<AgentRunOptions, 'model'> & { note?: string; systemAppendFor?: (a: AgentConfig) => string; repoCtx?: RepoContext | null }
+  opts: Omit<AgentRunOptions, 'model'> & { note?: string; systemAppendFor?: (a: AgentConfig) => string; repoCtx?: RepoContext | null; repoDesc?: RepoDescription | null }
 ): Promise<{ res: AgentResult; agent: AgentConfig; interrupted?: boolean }> {
   const switchTo = (to: AgentConfig, note: string): AgentConfig => {
-    const prompt = opts.resumeSessionId ? switchedProviderPrompt(task, opts.prompt, opts.repoCtx) : opts.prompt
+    const prompt = opts.resumeSessionId ? switchedProviderPrompt(task, opts.prompt, opts.repoCtx, opts.repoDesc) : opts.prompt
     opts = {
       ...opts,
       prompt,
@@ -165,11 +167,11 @@ async function runOnce(
   task: Task,
   role: AgentRole,
   agent: AgentConfig,
-  opts: Omit<AgentRunOptions, 'model'> & { note?: string; systemAppendFor?: (a: AgentConfig) => string; repoCtx?: RepoContext | null }
+  opts: Omit<AgentRunOptions, 'model'> & { note?: string; systemAppendFor?: (a: AgentConfig) => string; repoCtx?: RepoContext | null; repoDesc?: RepoDescription | null }
 ): Promise<{ res: AgentResult; runId: string; interrupted?: boolean }> {
   if (ctl.cancelled) throw new CancelledError()
   const run = repo.createRun({ taskId: task.id, role, provider: agent.provider, model: agent.model })
-  const { note, systemAppendFor: _unused, repoCtx: _ctx, ...agentOpts } = opts
+  const { note, systemAppendFor: _unused, repoCtx: _ctx, repoDesc: _desc, ...agentOpts } = opts
   if (note) repo.addRunEvent(run.id, task.id, { type: 'system', text: note })
   const who = `${roleTitle(role)} · ${label(agent)}`
   let lastStatusAt = 0
@@ -314,6 +316,7 @@ async function runPipeline(ctl: Control, taskId: string, opts: StartOptions): Pr
     const repoCtx: RepoContext | null = task.repo && task.repo !== '.'
       ? { repo: task.repo, branch: task.branch, others: visibleRepos.filter((r) => r !== task.repo), isNew: createdRepo || (await isFreshRepo(repoPath)) }
       : null
+    const repoDesc = { repo: task.repo || '.', text: getRepoDescription(project.settings.repoDescriptions, task.repo || '.') }
     const ctx = await loadProjectContext(repoPath)
     const workspace = repoPath !== project.path ? await loadProjectContext(project.path) : null
     const instructionsFor = (a: AgentConfig) => projectInstructions(a.provider, ctx, cwd, workspace)
@@ -338,17 +341,17 @@ async function runPipeline(ctl: Control, taskId: string, opts: StartOptions): Pr
     } else if (opts.feedback && previous) {
       worker = previous.worker
       sessionId = previous.sessionId
-      prompt = humanFeedbackPrompt(task, opts.feedback, { applied: wasApplied, resumed: !!previous.sessionId }, opts.feedbackImages, repoCtx)
+      prompt = humanFeedbackPrompt(task, opts.feedback, { applied: wasApplied, resumed: !!previous.sessionId }, opts.feedbackImages, repoCtx, repoDesc)
     } else if (dispatched) {
       worker = pickWorker(agents.workers, dispatched.tier, dispatched.workerIndex).worker
-      prompt = workerPrompt(task, dispatched, opts.feedback, opts.feedbackImages, repoCtx)
+      prompt = workerPrompt(task, dispatched, opts.feedback, opts.feedbackImages, repoCtx, repoDesc)
     } else if (opts.workerIndex !== undefined && agents.workers[opts.workerIndex]) {
       worker = agents.workers[opts.workerIndex]
-      prompt = workerPrompt(task, null, opts.feedback, opts.feedbackImages, repoCtx)
+      prompt = workerPrompt(task, null, opts.feedback, opts.feedbackImages, repoCtx, repoDesc)
     } else {
       const { res } = await runAgent(ctl, task, 'orchestrator', agents.orchestrator, {
         cwd,
-        prompt: orchestratorPrompt(task, agents.workers, opts.feedback, opts.feedbackImages),
+        prompt: orchestratorPrompt(task, agents.workers, opts.feedback, opts.feedbackImages, repoDesc),
         images,
         systemAppend: instructionsFor(agents.orchestrator),
         systemAppendFor: instructionsFor,
@@ -367,7 +370,7 @@ async function runPipeline(ctl: Control, taskId: string, opts: StartOptions): Pr
         type: 'system',
         text: `Plan: ${plan.summary}\nTier: ${plan.tier} → ${label(worker)}`
       })
-      prompt = workerPrompt(task, plan, opts.feedback, opts.feedbackImages, repoCtx)
+      prompt = workerPrompt(task, plan, opts.feedback, opts.feedbackImages, repoCtx, repoDesc)
     }
 
     const takeSteering = (): string => {
@@ -388,6 +391,7 @@ async function runPipeline(ctl: Control, taskId: string, opts: StartOptions): Pr
         systemAppendFor: instructionsFor,
         resumeSessionId: sessionId,
         repoCtx,
+        repoDesc,
         note: opts.feedback && fixes === 0 ? `You: ${opts.feedback}${opts.feedbackImages?.length ? `\n📎 ${opts.feedbackImages.length} image(s) attached` : ''}` : undefined
       })
       const res = ran.res
@@ -417,7 +421,7 @@ async function runPipeline(ctl: Control, taskId: string, opts: StartOptions): Pr
       const review = parseReview(
         (await runAgent(ctl, task, 'reviewer', agents.reviewer, {
           cwd,
-          prompt: reviewerPrompt(task, await fullDiff(repoPath, cwd), res.finalText, opts.feedback, wasApplied, opts.feedbackImages, repoCtx),
+          prompt: reviewerPrompt(task, await fullDiff(repoPath, cwd), res.finalText, opts.feedback, wasApplied, opts.feedbackImages, repoCtx, repoDesc),
           images,
           systemAppend: instructionsFor(agents.reviewer),
           systemAppendFor: instructionsFor,
@@ -471,7 +475,7 @@ async function dispatchTask(
   setStatus(task.id, `Orchestrator · ${label(agents.orchestrator)} is choosing repositories…`)
   const { res } = await runAgent(ctl, task, 'orchestrator', agents.orchestrator, {
     cwd: project.path,
-    prompt: dispatchPrompt(task, await describeRepos(project.path, repos), agents.workers, opts.feedback, opts.feedbackImages),
+    prompt: dispatchPrompt(task, await describeRepos(project.path, repos), agents.workers, opts.feedback, opts.feedbackImages, project.settings.repoDescriptions),
     images,
     systemAppend: instructionsFor(agents.orchestrator),
     systemAppendFor: instructionsFor,

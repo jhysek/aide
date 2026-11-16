@@ -7,6 +7,7 @@ import { Button, Input, Label, Select } from '@/components/ui'
 import { ModelPicker } from '@/components/ModelPicker'
 import { useActiveProject, useStore } from '@/store/useStore'
 import { getDeployCommand } from '@shared/deployCommands'
+import { getRepoDescription } from '@shared/repoDescriptions'
 import {
   DEFAULT_SETTINGS,
   MAX_REPO_SCAN_DEPTH,
@@ -137,7 +138,19 @@ function SettingsBody({ project, onClose }: { project: Project; onClose: () => v
 
   const save = async () => {
     const commands = Object.fromEntries(Object.entries(draft.settings.deployCommands ?? {}).filter(([, command]) => typeof command === 'string' && command.trim()))
-    const saved = { ...draft, settings: { ...draft.settings, deployCommands: Object.keys(commands).length ? commands : undefined } }
+    const descriptions = Object.fromEntries(
+      Object.entries(draft.settings.repoDescriptions ?? {})
+        .filter(([, text]) => typeof text === 'string' && text.trim())
+        .map(([repoPath, text]) => [repoPath, text.trim()])
+    )
+    const saved = {
+      ...draft,
+      settings: {
+        ...draft.settings,
+        deployCommands: Object.keys(commands).length ? commands : undefined,
+        repoDescriptions: Object.keys(descriptions).length ? descriptions : undefined
+      }
+    }
     await updateProject(saved)
     setDraft(saved)
     toast.success('Settings saved')
@@ -344,7 +357,7 @@ function SettingsBody({ project, onClose }: { project: Project; onClose: () => v
           <div className="flex gap-2">
             <Button
               variant="secondary"
-              onClick={() => setDraft((d) => ({ ...d, settings: { ...structuredClone(DEFAULT_SETTINGS), repos: d.settings.repos, hiddenRepos: d.settings.hiddenRepos, repoScanDepth: d.settings.repoScanDepth, deployCommands: d.settings.deployCommands } }))}
+              onClick={() => setDraft((d) => ({ ...d, settings: { ...structuredClone(DEFAULT_SETTINGS), repos: d.settings.repos, hiddenRepos: d.settings.hiddenRepos, repoScanDepth: d.settings.repoScanDepth, deployCommands: d.settings.deployCommands, repoDescriptions: d.settings.repoDescriptions } }))}
             >
               Reset agents to defaults
             </Button>
@@ -363,7 +376,7 @@ function SettingsBody({ project, onClose }: { project: Project; onClose: () => v
         )}
         {tab === 'repos' && (
           <>
-            <Section title="Repositories" description="Git repos found in the project folder, searched to the depth set below. Hidden repos are not shown in the Repos tab, polled, or counted in its badge. Deploy commands run in their repository's directory; clear the input to remove a command.">
+            <Section title="Repositories" description="Git repos found in the project folder, searched to the depth set below. Hidden repos are not shown in the Repos tab, polled, or counted in its badge. Descriptions are given to agents (the orchestrator uses them to decide which repos a task touches). Deploy commands run in their repository's directory; clear the input to remove a command.">
               <div className="mb-3 flex items-end gap-3">
                 <div className="w-48">
                   <Label hint="folder levels below the project folder">Search depth</Label>
@@ -404,6 +417,19 @@ function SettingsBody({ project, onClose }: { project: Project; onClose: () => v
                             </Button>
                           )}
                         </div>
+                        <label className="mt-2 block text-[12px] text-muted">
+                          Description
+                          <textarea
+                            className="mt-1 block w-full resize-y rounded-lg border border-line bg-black/30 px-3 py-2 text-[13px] text-fg placeholder:text-faint transition-colors outline-none focus:border-accent/60 focus:bg-black/40"
+                            rows={3}
+                            value={getRepoDescription(draft.settings.repoDescriptions, r)}
+                            onChange={(e) => {
+                              const text = e.target.value
+                              setDraft((d) => ({ ...d, settings: { ...d.settings, repoDescriptions: { ...d.settings.repoDescriptions, [r]: text } } }))
+                            }}
+                            placeholder="What is in this repo and what agents should know about it (purpose, stack, conventions)…"
+                          />
+                        </label>
                         <label className="mt-2 block text-[12px] text-muted">
                           Deploy command
                           <Input
