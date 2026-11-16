@@ -1,23 +1,23 @@
 import { existsSync, readdirSync } from 'node:fs'
 import { basename, join, resolve } from 'node:path'
-import type { RepoActionResult, RepoFile, RepoStatus } from '@shared/types'
+import { DEFAULT_REPO_SCAN_DEPTH, repoScanDepth, type RepoActionResult, type RepoFile, type RepoStatus } from '@shared/types'
 import { GitError, commitArgs, git, isGitRepo } from './worktrees'
 import { terminalEnv } from '../env'
 import { spawn } from 'node:child_process'
 import { StringDecoder } from 'node:string_decoder'
 
 const SKIP_DIRS = new Set(['node_modules', '.aide', '.git', 'dist', 'build', 'out', 'vendor', 'Pods', '.venv'])
-const MAX_DEPTH = 3
 
 /** Finds git repos under `root`. Returns relative paths ('.' = root itself), root first. */
-export function scanRepos(root: string): string[] {
+export function scanRepos(root: string, depth = DEFAULT_REPO_SCAN_DEPTH): string[] {
+  const maxDepth = repoScanDepth({ repoScanDepth: depth })
   const found: string[] = []
   const walk = (rel: string, depth: number): void => {
     const abs = rel === '.' ? root : join(root, rel)
     const isRepo = existsSync(join(abs, '.git'))
     if (isRepo) found.push(rel)
     // Keep descending below repos too: nested repos are listed and excluded from their parent by nestedRepos().
-    if (depth >= MAX_DEPTH) return
+    if (depth >= maxDepth) return
     let entries
     try {
       entries = readdirSync(abs, { withFileTypes: true })
@@ -49,9 +49,9 @@ export type TaskTargets =
  * stay out of scope, as before). A plain folder of repos needs the orchestrator to pick, unless
  * there is only one.
  */
-export async function taskTargets(projectPath: string): Promise<TaskTargets> {
+export async function taskTargets(projectPath: string, maxDepth?: number): Promise<TaskTargets> {
   if (await isGitRepo(projectPath)) return { kind: 'single', repo: '.' }
-  const all = scanRepos(projectPath).filter((r) => r !== '.')
+  const all = scanRepos(projectPath, maxDepth).filter((r) => r !== '.')
   // Repos inside other repos (clones in tmp/ etc.) are never task targets.
   const found = all.filter((r) => !all.some((o) => o !== r && r.startsWith(`${o}/`)))
   if (!found.length) return { kind: 'none' }

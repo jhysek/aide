@@ -148,6 +148,21 @@ describe('persistent commands and shared services', () => {
     expect(await repos.list(project.id)).toEqual([])
     expect(repo.getProject(project.id).settings.repos).toEqual([])
   })
+  it('rescans at the configured depth and preserves repository settings when saving other settings', async () => {
+    mkdirSync(join(project.path, 'apps', 'web', '.git'), { recursive: true })
+    repo.updateProject(project.id, { settings: { ...project.settings, repos: [], hiddenRepos: ['apps/web'] } })
+
+    expect(await repos.rescan(project.id)).toEqual([])
+    expect(repo.getProject(project.id).settings.repos).toEqual([])
+    const updated = await repos.setScanDepth(project.id, 2)
+    expect(updated.settings).toMatchObject({ repoScanDepth: 2, repos: ['apps/web'], hiddenRepos: ['apps/web'] })
+
+    const saved = await projects.update(project.id, { settings: { ...project.settings, autoStart: !project.settings.autoStart } })
+    expect(saved.settings).toMatchObject({ autoStart: !project.settings.autoStart, repoScanDepth: 2, repos: ['apps/web'], hiddenRepos: ['apps/web'] })
+    rmSync(join(project.path, 'apps', 'web'), { recursive: true })
+    await repos.rescan(project.id)
+    expect(repo.getProject(project.id).settings).toMatchObject({ repoScanDepth: 2, repos: [], hiddenRepos: ['apps/web'] })
+  })
   it('creates once, stores its result across restart and rejects command id reuse', async () => {
     const request = { ...input(), images: [image] }
     const first = await call('tasks.create', request, 'create')

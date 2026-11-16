@@ -35,6 +35,7 @@ export interface AideApi {
     rescan(projectId: string): Promise<RepoStatus[]>
     /** Hides or shows a repo in the Repos tab; returns the updated project. */
     setHidden(projectId: string, repoPath: string, hidden: boolean): Promise<Project>
+    setScanDepth(projectId: string, depth: number): Promise<Project>
     status(projectId: string, repoPath: string): Promise<RepoStatus>
     diff(projectId: string, repoPath: string, opts: { file?: string; staged?: boolean; untracked?: boolean }): Promise<string>
     stage(projectId: string, repoPath: string, files: string[] | 'all'): Promise<void>
@@ -108,6 +109,7 @@ export const IPC = {
   reposList: 'repos:list',
   reposRescan: 'repos:rescan',
   reposSetHidden: 'repos:setHidden',
+  reposSetScanDepth: 'repos:setScanDepth',
   reposStatus: 'repos:status',
   reposDiff: 'repos:diff',
   reposStage: 'repos:stage',

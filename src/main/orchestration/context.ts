@@ -12,12 +12,12 @@ function readIfExists(path: string): string | null {
   }
 }
 
-export async function loadProjectContext(projectPath: string, opts: { withRepos?: boolean } = {}): Promise<ProjectContextFiles> {
+export async function loadProjectContext(projectPath: string, opts: { withRepos?: boolean; scanDepth?: number } = {}): Promise<ProjectContextFiles> {
   return {
     claudeMd: readIfExists(join(projectPath, 'CLAUDE.md')),
     agentsMd: readIfExists(join(projectPath, 'AGENTS.md')),
     isGitRepo: await isGitRepo(projectPath),
-    ...(opts.withRepos ? { repos: scanRepos(projectPath) } : {})
+    ...(opts.withRepos ? { repos: scanRepos(projectPath, opts.scanDepth) } : {})
   }
 }
 

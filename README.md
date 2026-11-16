@@ -54,7 +54,7 @@ Task lifecycle:
    either the worker or you (in a worktree terminal) resolves them.
 
 **Folders of several repos.** A project folder does not have to be a git repository. If it
-holds several repos (say `api/`, `web/`, `mobile/`, found up to 3 levels deep), a new task
+holds several repos (say `api/`, `web/`, `mobile/`, found 1 level deep by default; the search depth can be set in Project settings → Repositories), a new task
 starts with the orchestrator, which reads the folder's `AGENTS.md` / `CLAUDE.md` (or the repos
 themselves) to work out which repos need changes:
 

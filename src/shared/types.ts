@@ -50,6 +50,18 @@ export interface ProjectSettings {
   hiddenRepos?: string[]
   /** Deploy commands keyed by repository path relative to the project. */
   deployCommands?: Record<string, string>
+  /** How many folder levels below the project folder are searched for git repos (1 = direct subfolders). Undefined = DEFAULT_REPO_SCAN_DEPTH. */
+  repoScanDepth?: number
+}
+
+export const DEFAULT_REPO_SCAN_DEPTH = 1
+export const MAX_REPO_SCAN_DEPTH = 5
+
+/** Effective repo scan depth: an integer in 1..MAX_REPO_SCAN_DEPTH, or the default when missing/invalid. */
+export function repoScanDepth(settings: Pick<ProjectSettings, 'repoScanDepth'>): number {
+  const d = settings.repoScanDepth
+  if (typeof d !== 'number' || !Number.isFinite(d)) return DEFAULT_REPO_SCAN_DEPTH
+  return Math.min(MAX_REPO_SCAN_DEPTH, Math.max(1, Math.trunc(d)))
 }
 
 export interface RepoFile {

@@ -14,6 +14,7 @@ export function registerIpc(): void {
     ipcMain.handle(channel, (_e, ...args) => fn(...args))
   handle(IPC.reposList, repos.list)
   handle(IPC.reposSetHidden, repos.setHidden)
+  handle(IPC.reposSetScanDepth, repos.setScanDepth)
   handle(IPC.reposRescan, repos.rescan)
   handle(IPC.reposStatus, repos.status)
   handle(IPC.reposDiff, repos.diff)

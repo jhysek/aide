@@ -1,5 +1,5 @@
 import { existsSync } from 'node:fs'
-import { TIERS, type AgentConfig, type AgentEvent, type AgentRole, type Project, type Task, type Tier } from '@shared/types'
+import { TIERS, repoScanDepth, type AgentConfig, type AgentEvent, type AgentRole, type Project, type Task, type Tier } from '@shared/types'
 import { fallbackAgent, isUsageLimitError } from '../agents/fallback'
 import { getAdapter } from '../agents/registry'
 import type { AgentProcess, AgentResult, AgentRunOptions } from '../agents/types'
@@ -280,9 +280,10 @@ async function runPipeline(ctl: Control, taskId: string, opts: StartOptions): Pr
     // and splits the task into one task per repo when it needs more than one.
     let dispatched: OrchestratorPlan | null = null
     if (!task.repo) {
-      const targets = await taskTargets(project.path)
+      const depth = repoScanDepth(project.settings)
+      const targets = await taskTargets(project.path, depth)
       if (targets.kind === 'none') {
-        throw new Error('No git repository found in the project folder (searched 3 levels deep). Initialize git in Project settings, or add repositories to the folder.')
+        throw new Error(`No git repository found in the project folder (searched ${depth} ${depth === 1 ? 'level' : 'levels'} deep). Initialize git in Project settings, raise the search depth in Project settings → Repositories, or add repositories to the folder.`)
       }
       if (targets.kind === 'single') {
         task = repo.updateTask(taskId, { repo: targets.repo })

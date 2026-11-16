@@ -3,6 +3,7 @@ import type { Service } from './types'
 import { basename } from 'node:path'
 import * as repo from '../repo'
 import * as repos from '../git/repos'
+import { repoScanDepth } from '@shared/types'
 import { loadProjectContext } from '../orchestration/context'
 import { cancelTask } from '../orchestration/pipeline'
 import { git } from '../git/worktrees'
@@ -13,7 +14,7 @@ export const projects: Service<Omit<AideApi['projects'], 'create'>> = {
   list: () => repo.listProjects(),
   update: (id: string, patch) => {
     // The repo list is owned by the main process; a stale renderer copy must not overwrite it.
-    if (patch.settings) patch = { ...patch, settings: { ...patch.settings, repos: repo.getProject(id).settings.repos, hiddenRepos: repo.getProject(id).settings.hiddenRepos } }
+    if (patch.settings) patch = { ...patch, settings: { ...patch.settings, repos: repo.getProject(id).settings.repos, hiddenRepos: repo.getProject(id).settings.hiddenRepos, repoScanDepth: repo.getProject(id).settings.repoScanDepth } }
     return repo.updateProject(id, patch)
   },
   remove: (id: string) => {
@@ -22,7 +23,10 @@ export const projects: Service<Omit<AideApi['projects'], 'create'>> = {
     killTerminal(`project:${id}`)
     repo.removeProject(id)
   },
-  context: (id: string) => loadProjectContext(repo.getProject(id).path, { withRepos: true }),
+  context: (id: string) => {
+    const project = repo.getProject(id)
+    return loadProjectContext(project.path, { withRepos: true, scanDepth: repoScanDepth(project.settings) })
+  },
   initGit: async (id: string) => {
     const { path } = repo.getProject(id)
     await git(path, ['init'])

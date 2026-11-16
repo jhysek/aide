@@ -7,6 +7,7 @@ import { getDeployCommand } from '@shared/deployCommands'
 import { emit } from '../events'
 import * as repo from '../repo'
 import * as gitRepos from '../git/repos'
+import { MAX_REPO_SCAN_DEPTH, repoScanDepth } from '@shared/types'
 
 /** Resolve only repositories registered on the project. */
 export function resolveRepo(projectId: string, repoPath: string) {
@@ -37,7 +38,7 @@ export function statusAll(projectId: string) {
 
 export function rescan(projectId: string) {
   const project = repo.getProject(projectId)
-  repo.updateProject(projectId, { settings: { ...project.settings, repos: gitRepos.scanRepos(project.path) } })
+  repo.updateProject(projectId, { settings: { ...project.settings, repos: gitRepos.scanRepos(project.path, repoScanDepth(project.settings)) } })
   return statusAll(projectId)
 }
 
@@ -61,7 +62,7 @@ export function assertRepoFile(projectId: string, repoPath: string, file?: strin
 export const repos: Service<AideApi['repos']> = {
   list: (projectId: string) => {
     const project = repo.getProject(projectId)
-    const scanned = gitRepos.scanRepos(project.path)
+    const scanned = gitRepos.scanRepos(project.path, repoScanDepth(project.settings))
     const known = project.settings.repos
     // Persist only when the list changed, so new/removed repos show up on a plain refresh too.
     if (!known || known.length !== scanned.length || known.some((r, i) => r !== scanned[i])) {
@@ -75,6 +76,11 @@ export const repos: Service<AideApi['repos']> = {
     if (hidden && !(project.settings.repos ?? []).includes(p)) throw new Error('Unknown repository.')
     const rest = (project.settings.hiddenRepos ?? []).filter((r) => r !== p)
     return repo.updateProject(projectId, { settings: { ...project.settings, hiddenRepos: hidden ? [...rest, p].sort() : rest } })
+  },
+  setScanDepth: (projectId: string, depth: number) => {
+    if (!Number.isInteger(depth) || depth < 1 || depth > MAX_REPO_SCAN_DEPTH) throw new ServiceError('invalid_request', `Search depth must be a whole number from 1 to ${MAX_REPO_SCAN_DEPTH}.`)
+    const project = repo.getProject(projectId)
+    return repo.updateProject(projectId, { settings: { ...project.settings, repoScanDepth: depth, repos: gitRepos.scanRepos(project.path, depth) } })
   },
   rescan: (projectId: string) => rescan(projectId),
   status: (projectId: string, p: string) => {

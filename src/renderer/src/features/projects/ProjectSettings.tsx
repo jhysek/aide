@@ -1,7 +1,7 @@
 import { useEffect, useState, type ReactNode } from 'react'
 import { AnimatePresence, motion } from 'motion/react'
 import { toast } from 'sonner'
-import { Bot, Eye, FileText, EyeOff, GitBranch, ImageIcon, Network, Plus, Trash2, X } from 'lucide-react'
+import { Bot, Eye, FileText, EyeOff, GitBranch, ImageIcon, Network, Plus, RefreshCw, Trash2, X } from 'lucide-react'
 import { cn } from '@/lib/cn'
 import { Button, Input, Label, Select } from '@/components/ui'
 import { ModelPicker } from '@/components/ModelPicker'
@@ -9,6 +9,8 @@ import { useActiveProject, useStore } from '@/store/useStore'
 import { getDeployCommand } from '@shared/deployCommands'
 import {
   DEFAULT_SETTINGS,
+  MAX_REPO_SCAN_DEPTH,
+  repoScanDepth,
   TIERS,
   type Project,
   type ProjectContextFiles,
@@ -61,9 +63,42 @@ function SettingsBody({ project, onClose }: { project: Project; onClose: () => v
   // Repository lists are managed separately; keep them in step with the settings draft.
   const repos = project.settings.repos
   const hiddenRepos = project.settings.hiddenRepos
+  const scanDepth = project.settings.repoScanDepth
   useEffect(() => {
-    setDraft((d) => ({ ...d, settings: { ...d.settings, repos, hiddenRepos } }))
-  }, [repos, hiddenRepos])
+    setDraft((d) => ({ ...d, settings: { ...d.settings, repos, hiddenRepos, repoScanDepth: scanDepth } }))
+  }, [repos, hiddenRepos, scanDepth])
+  const [scanBusy, setScanBusy] = useState(false)
+  const changeDepth = async (depth: number) => {
+    setScanBusy(true)
+    try {
+      const updated = await window.aide.repos.setScanDepth(project.id, depth)
+      useStore.setState((s) => ({ projects: s.projects.map((x) => (x.id === updated.id ? updated : x)) }))
+    } catch (e) {
+      toast.error('Could not change search depth', { description: String(e) })
+    } finally {
+      setScanBusy(false)
+    }
+  }
+  const rescan = async () => {
+    setScanBusy(true)
+    try {
+      await window.aide.repos.rescan(project.id)
+      const current = (await window.aide.projects.list()).find((p) => p.id === project.id)
+      if (current) {
+        useStore.setState((s) => ({
+          projects: s.projects.map((p) => p.id === project.id
+            ? { ...p, settings: { ...p.settings, repos: current.settings.repos, hiddenRepos: current.settings.hiddenRepos } }
+            : p)
+        }))
+        const n = (current.settings.repos ?? []).length
+        toast.success(`Found ${n} ${n === 1 ? 'repository' : 'repositories'}`)
+      }
+    } catch (e) {
+      toast.error('Could not rescan repositories', { description: String(e) })
+    } finally {
+      setScanBusy(false)
+    }
+  }
   const [tab, setTab] = useState<'general' | 'repos'>('general')
   useEffect(() => {
     if (tab !== 'repos') return
@@ -309,7 +344,7 @@ function SettingsBody({ project, onClose }: { project: Project; onClose: () => v
           <div className="flex gap-2">
             <Button
               variant="secondary"
-              onClick={() => setDraft((d) => ({ ...d, settings: { ...structuredClone(DEFAULT_SETTINGS), repos: d.settings.repos, hiddenRepos: d.settings.hiddenRepos, deployCommands: d.settings.deployCommands } }))}
+              onClick={() => setDraft((d) => ({ ...d, settings: { ...structuredClone(DEFAULT_SETTINGS), repos: d.settings.repos, hiddenRepos: d.settings.hiddenRepos, repoScanDepth: d.settings.repoScanDepth, deployCommands: d.settings.deployCommands } }))}
             >
               Reset agents to defaults
             </Button>
@@ -328,9 +363,24 @@ function SettingsBody({ project, onClose }: { project: Project; onClose: () => v
         )}
         {tab === 'repos' && (
           <>
-            <Section title="Repositories" description="Git repos found in the project folder. Hidden repos are not shown in the Repos tab, polled, or counted in its badge. Deploy commands run in their repository's directory; clear the input to remove a command.">
+            <Section title="Repositories" description="Git repos found in the project folder, searched to the depth set below. Hidden repos are not shown in the Repos tab, polled, or counted in its badge. Deploy commands run in their repository's directory; clear the input to remove a command.">
+              <div className="mb-3 flex items-end gap-3">
+                <div className="w-48">
+                  <Label hint="folder levels below the project folder">Search depth</Label>
+                  <Select value={String(repoScanDepth(project.settings))} onChange={(v) => void changeDepth(Number(v))} className="w-full" disabled={scanBusy}>
+                    {Array.from({ length: MAX_REPO_SCAN_DEPTH }, (_, i) => i + 1).map((n) => (
+                      <option key={n} value={n}>
+                        {n}
+                      </option>
+                    ))}
+                  </Select>
+                </div>
+                <Button size="sm" disabled={scanBusy} onClick={() => void rescan()}>
+                  <RefreshCw size={12} className={scanBusy ? 'animate-spin' : undefined} /> Rescan
+                </Button>
+              </div>
               {allRepos.length === 0 ? (
-                <p className="text-[12px] text-faint">No repositories found. Use Rescan in the Repos tab.</p>
+                <p className="text-[12px] text-faint">No repositories found. Increase the search depth or use Rescan.</p>
               ) : (
                 <div className="space-y-1.5">
                   {allRepos.map((r) => {

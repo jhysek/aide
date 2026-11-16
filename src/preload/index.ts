@@ -26,6 +26,7 @@ const api: AideApi = {
     list: invoke(IPC.reposList) as AideApi['repos']['list'],
     rescan: invoke(IPC.reposRescan) as AideApi['repos']['rescan'],
     setHidden: invoke(IPC.reposSetHidden) as AideApi['repos']['setHidden'],
+    setScanDepth: invoke(IPC.reposSetScanDepth) as AideApi['repos']['setScanDepth'],
     status: invoke(IPC.reposStatus) as AideApi['repos']['status'],
     diff: invoke(IPC.reposDiff) as AideApi['repos']['diff'],
     stage: invoke(IPC.reposStage) as AideApi['repos']['stage'],

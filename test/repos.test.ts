@@ -31,16 +31,31 @@ describe('scanRepos', () => {
     init(join(tmp, 'apps', 'web'))
     mkdirSync(join(tmp, 'node_modules', 'pkg', '.git'), { recursive: true })
     mkdirSync(join(tmp, '.hidden', 'x', '.git'), { recursive: true })
-    expect(scanRepos(tmp)).toEqual(['.', 'api', 'apps/web'])
+    expect(scanRepos(tmp, 2)).toEqual(['.', 'api', 'apps/web'])
   })
   it('finds repos nested inside non-root repos and works without a root repo', () => {
     init(join(tmp, 'api'))
     init(join(tmp, 'api', 'sub'))
-    expect(scanRepos(tmp)).toEqual(['api', 'api/sub'])
+    expect(scanRepos(tmp, 2)).toEqual(['api', 'api/sub'])
   })
   it('finds a repository moved into application when the project root is not a repo', () => {
     init(join(tmp, 'application'))
     expect(scanRepos(tmp)).toEqual(['application'])
+  })
+  it('defaults to depth 1 and goes deeper on request', () => {
+    init(join(tmp, 'api'))
+    init(join(tmp, 'api', 'sub'))
+    init(join(tmp, 'apps', 'web'))
+    expect(scanRepos(tmp)).toEqual(['api'])
+    expect(scanRepos(tmp, 2)).toEqual(['api', 'api/sub', 'apps/web'])
+  })
+  it('clamps out-of-range depth', () => {
+    init(join(tmp, 'api'))
+    init(join(tmp, 'a', 'b', 'c', 'd', 'e'))
+    init(join(tmp, 'a', 'b', 'c', 'd', 'e', 'f'))
+    expect(scanRepos(tmp, 0)).toEqual(['api'])
+    expect(scanRepos(tmp, NaN)).toEqual(['api'])
+    expect(scanRepos(tmp, 99)).toEqual(['a/b/c/d/e', 'api'])
   })
   it('keeps the project root when application is only a subfolder', () => {
     init(tmp)

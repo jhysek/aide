@@ -4,7 +4,7 @@ import { toast } from 'sonner'
 import { Button } from '@/components/ui'
 import { cn } from '@/lib/cn'
 import { useStore } from '@/store/useStore'
-import type { Project, RepoStatus } from '@shared/types'
+import { repoScanDepth, type Project, type RepoStatus } from '@shared/types'
 import { getDeployCommand } from '@shared/deployCommands'
 import { RepoDetail } from './RepoDetail'
 import { DeployOutputDialog, type DeployState } from './DeployOutputDialog'
@@ -62,8 +62,8 @@ export function ReposView({ project }: { project: Project }) {
         setRepos(list)
         const settings = useStore.getState().projects.find((p) => p.id === project.id)?.settings
         const known = (settings?.repos ?? []).filter((r) => !settings?.hiddenRepos?.includes(r))
-        // Only touch the store when the list changed (a new hiddenRepos array would retrigger the poll effect).
-        if (known.length !== list.length || list.some((r) => !known.includes(r.path))) await syncProject()
+        // A rescan can change hidden repositories too, which are absent from the status list.
+        if (doRescan || known.length !== list.length || list.some((r) => !known.includes(r.path))) await syncProject()
       } catch (e) {
         if (!opts?.silent || opts?.rescan) toast.error(opts?.rescan ? 'Rescan failed' : 'Could not read repositories', { description: String(e) })
       } finally {
@@ -169,7 +169,7 @@ export function ReposView({ project }: { project: Project }) {
           )}
           {visibleRepos?.length === 0 && (
             <div className="rounded-xl border border-line bg-white/[0.02] p-5 text-[12.5px] leading-relaxed text-muted">
-              No visible git repositories in <span className="font-mono text-fg">{project.path}</span> (scanned up to 3 levels deep; hidden repos are listed in Project settings → Repositories).
+              No visible git repositories in <span className="font-mono text-fg">{project.path}</span> (searched {repoScanDepth(project.settings)} {repoScanDepth(project.settings) === 1 ? 'level' : 'levels'} deep; change the search depth or see hidden repos in Project settings → Repositories).
               If the project folder itself should be a repo, initialize git from project settings, then press Rescan.
               <div className="mt-3">
                 <Button size="sm" onClick={() => void rescan()}>
