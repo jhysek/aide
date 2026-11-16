@@ -1,5 +1,6 @@
 import { dirname } from 'node:path'
 import { parseClaudeLine, type ClaudeParseState } from './parsers'
+import { refineErrorMessage } from './diagnostics'
 import { spawnLines } from './process'
 import type { AgentAdapter } from './types'
 
@@ -56,7 +57,9 @@ export const claudeAdapter: AgentAdapter = {
         isError,
         cancelled,
         rateLimited: isError && !!state.rateLimited,
-        errorMessage: isError ? (stderr.trim() || state.finalText || `claude exited with ${exitCode}`) : undefined
+        errorMessage: isError
+          ? refineErrorMessage(stderr.trim() || state.finalText || `claude exited with ${exitCode}`)
+          : undefined
       }
     })
     return { result, cancel: proc.kill }

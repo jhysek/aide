@@ -2,6 +2,7 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { parseCodexLine, type CodexParseState } from './parsers'
+import { refineErrorMessage } from './diagnostics'
 import { spawnLines } from './process'
 import type { AgentAdapter } from './types'
 
@@ -21,6 +22,9 @@ export const codexAdapter: AgentAdapter = {
     } else {
       args.push('--sandbox', sandbox, '-C', opts.cwd)
     }
+    // The workspace-write sandbox blocks network by default (npm install fails with ENOTFOUND).
+    // Enable it explicitly; the filesystem sandbox and approval policy stay unchanged.
+    if (!opts.readOnly) args.push('-c', 'sandbox_workspace_write.network_access=true')
     // The global --search flag is not forwarded to exec; override its config explicitly.
     if (opts.readOnly && opts.webSearch) args.push('-c', 'web_search="live"')
     // `--image` takes multiple values: keep it before a `--` flag, never next to the stdin `-`.
@@ -87,7 +91,7 @@ export const codexAdapter: AgentAdapter = {
         isError,
         cancelled,
         errorMessage: isError
-          ? (state.errorMessage || stderr.trim() || `codex exited with ${exitCode}`)
+          ? refineErrorMessage(state.errorMessage || stderr.trim() || `codex exited with ${exitCode}`)
           : undefined
       }
     })
