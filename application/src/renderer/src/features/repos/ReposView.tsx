@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { ArrowDown, ArrowUp, Check, EyeOff, GitBranch, Loader2, RefreshCw, Search } from 'lucide-react'
+import { ArrowDown, ArrowUp, Check, EyeOff, GitBranch, Loader2, RefreshCw, ScrollText, Search } from 'lucide-react'
 import { toast } from 'sonner'
 import { Button } from '@/components/ui'
 import { cn } from '@/lib/cn'
@@ -7,6 +7,9 @@ import { useStore } from '@/store/useStore'
 import type { Project, RepoStatus } from '@shared/types'
 import { getDeployCommand } from '@shared/deployCommands'
 import { RepoDetail } from './RepoDetail'
+import { DeployOutputDialog, type DeployState } from './DeployOutputDialog'
+
+const MAX_OUTPUT = 1024 * 1024
 
 export const needsAttention = (r: RepoStatus) =>
   !r.error && (r.files.length > 0 || r.ahead > 0 || (!r.upstream && r.hasCommits && !r.detached && r.hasOrigin))
@@ -15,7 +18,8 @@ export function ReposView({ project }: { project: Project }) {
   const [repos, setRepos] = useState<RepoStatus[] | null>(null)
   const [selected, setSelected] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
-  const [deploying, setDeploying] = useState<Set<string>>(() => new Set())
+  const [deploys, setDeploys] = useState<Record<string, DeployState>>({})
+  const [outputRepo, setOutputRepo] = useState<string | null>(null)
   const inFlight = useRef(false)
   const pending = useRef(false)
   const pendingRescan = useRef(false)
@@ -96,16 +100,30 @@ export function ReposView({ project }: { project: Project }) {
 
   const rescan = () => refresh({ rescan: true })
 
+  useEffect(() => window.aide.on.deployOutput(({ projectId, repoPath, data }) => {
+    if (projectId !== project.id) return
+    setDeploys((d) => {
+      const cur = d[repoPath]
+      if (!cur || cur.status !== 'running') return d
+      const output = cur.output + data
+      return { ...d, [repoPath]: { ...cur, output: output.length > MAX_OUTPUT ? output.slice(-MAX_OUTPUT) : output } }
+    })
+  }), [project.id])
+
   const deploy = async (r: RepoStatus) => {
-    setDeploying((current) => new Set(current).add(r.path))
+    setDeploys((d) => ({ ...d, [r.path]: { output: '', status: 'running' } }))
+    setOutputRepo(r.path)
+    const show = { label: 'Show output', onClick: () => setOutputRepo(r.path) }
+    const finish = (status: 'ok' | 'failed', message: string) => setDeploys((d) => ({ ...d, [r.path]: { output: message, status } }))
     try {
       const result = await window.aide.repos.deploy(project.id, r.path)
-      if (result.ok) toast.success(`Deployed ${r.name}`, { description: result.message })
-      else toast.error(`Deployment failed for ${r.name}`, { description: result.message })
+      finish(result.ok ? 'ok' : 'failed', result.message ?? '')
+      if (result.ok) toast.success(`Deployed ${r.name}`, { action: show })
+      else toast.error(`Deployment failed for ${r.name}`, { action: show })
     } catch (e) {
-      toast.error(`Deployment failed for ${r.name}`, { description: String(e) })
+      finish('failed', String(e))
+      toast.error(`Deployment failed for ${r.name}`, { action: show })
     } finally {
-      setDeploying((current) => { const next = new Set(current); next.delete(r.path); return next })
       void refresh({ silent: true })
     }
   }
@@ -161,7 +179,7 @@ export function ReposView({ project }: { project: Project }) {
             </div>
           )}
           {visibleRepos?.map((r) => (
-            <RepoCard key={r.path} repo={r} active={r.path === selected} onClick={() => setSelected(r.path === selected ? null : r.path)} onHide={() => void hide(r)} canDeploy={!!getDeployCommand(project.settings.deployCommands, r.path).trim()} deploying={deploying.has(r.path)} onDeploy={() => void deploy(r)} />
+            <RepoCard key={r.path} repo={r} active={r.path === selected} onClick={() => setSelected(r.path === selected ? null : r.path)} onHide={() => void hide(r)} canDeploy={!!getDeployCommand(project.settings.deployCommands, r.path).trim()} deploying={deploys[r.path]?.status === 'running'} hasOutput={!!deploys[r.path]} onShowOutput={() => setOutputRepo(r.path)} onDeploy={() => void deploy(r)} />
           ))}
         </div>
       </div>
@@ -170,6 +188,7 @@ export function ReposView({ project }: { project: Project }) {
           <RepoDetail key={current.path} projectId={project.id} repo={current} onChanged={refresh} />
         </div>
       )}
+      <DeployOutputDialog name={visibleRepos?.find((r) => r.path === outputRepo)?.name ?? outputRepo} state={outputRepo ? deploys[outputRepo] : undefined} onClose={() => setOutputRepo(null)} />
     </div>
   )
 }
@@ -212,7 +231,7 @@ export function RepoBadges({ repo }: { repo: RepoStatus }) {
   )
 }
 
-function RepoCard({ repo, active, onClick, onHide, canDeploy, deploying, onDeploy }: { repo: RepoStatus; active: boolean; onClick: () => void; onHide: () => void; canDeploy: boolean; deploying: boolean; onDeploy: () => void }) {
+function RepoCard({ repo, active, onClick, onHide, canDeploy, deploying, hasOutput, onShowOutput, onDeploy }: { repo: RepoStatus; active: boolean; onClick: () => void; onHide: () => void; canDeploy: boolean; deploying: boolean; hasOutput: boolean; onShowOutput: () => void; onDeploy: () => void }) {
   return (
     <div
       role="button"
@@ -237,6 +256,11 @@ function RepoCard({ repo, active, onClick, onHide, canDeploy, deploying, onDeplo
         <div className="min-w-0 flex-1">
           {repo.error ? <div className="text-[11px] text-failed">{repo.error}</div> : <RepoBadges repo={repo} />}
         </div>
+        {hasOutput && (
+          <Button size="sm" variant="ghost" title="Show deploy output" onClick={(e) => { e.stopPropagation(); onShowOutput() }}>
+            <ScrollText size={12} />
+          </Button>
+        )}
         {canDeploy && (
           <Button size="sm" disabled={deploying || !!repo.error} onClick={(e) => { e.stopPropagation(); onDeploy() }}>
             {deploying && <Loader2 size={12} className="animate-spin" />} {deploying ? 'Deploying…' : 'Deploy'}

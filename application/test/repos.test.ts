@@ -144,6 +144,16 @@ describe('deploy', () => {
     expect(result.message).toContain('warning')
   })
 
+  it('streams output incrementally through the callback', async () => {
+    init(tmp)
+    const seen: string[] = []
+    const result = await deploy('project', '.', tmp, `printf 'a'; sleep 0.05; printf 'b' >&2`, (d) => seen.push(d))
+    expect(result.ok).toBe(true)
+    expect(seen.join('')).toContain('a')
+    expect(seen.join('')).toContain('b')
+    expect(seen.length).toBeGreaterThanOrEqual(2)
+  })
+
   it('reports failures, empty commands, and unavailable repositories', async () => {
     init(tmp)
     const failed = await deploy('project', '.', tmp, `printf 'out'; printf 'bad' >&2; exit 7`)

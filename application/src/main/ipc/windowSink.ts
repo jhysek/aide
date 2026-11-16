@@ -9,7 +9,8 @@ const channels = {
   runEvent: IPC.evRunEvent,
   runChanged: IPC.evRunChanged,
   terminalData: IPC.evTerminalData,
-  terminalExit: IPC.evTerminalExit
+  terminalExit: IPC.evTerminalExit,
+  deployOutput: IPC.evDeployOutput
 }
 let unsubscribe: (() => void) | undefined
 export function registerWindowSink(): void {

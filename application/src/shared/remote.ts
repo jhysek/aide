@@ -47,6 +47,7 @@ export interface EventPayloads {
   runChanged: Run
   terminalData: { id: string; data: string }
   terminalExit: { id: string; code: number }
+  deployOutput: { projectId: string; repoPath: string; data: string }
 }
 export type AideEvent = {
   [K in keyof EventPayloads]: { seq: number; type: K; payload: EventPayloads[K]; projectId?: string; localOnly?: boolean }

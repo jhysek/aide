@@ -91,6 +91,7 @@ export interface AideApi {
     runEvent(cb: (payload: RunEvent & { taskId: string }) => void): () => void
     runChanged(cb: (run: Run) => void): () => void
     terminalData(cb: (payload: { id: string; data: string }) => void): () => void
+    deployOutput(cb: (payload: { projectId: string; repoPath: string; data: string }) => void): () => void
     terminalExit(cb: (payload: { id: string; code: number }) => void): () => void
   }
 }
@@ -147,5 +148,6 @@ export const IPC = {
   evRunEvent: 'ev:runEvent',
   evRunChanged: 'ev:runChanged',
   evTerminalData: 'ev:terminalData',
-  evTerminalExit: 'ev:terminalExit'
+  evTerminalExit: 'ev:terminalExit',
+  evDeployOutput: 'ev:deployOutput'
 } as const

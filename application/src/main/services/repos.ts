@@ -4,6 +4,7 @@ import { isAbsolute, join, relative, resolve } from 'node:path'
 import { realpathSync } from 'node:fs'
 import { ServiceError } from './errors'
 import { getDeployCommand } from '@shared/deployCommands'
+import { emit } from '../events'
 import * as repo from '../repo'
 import * as gitRepos from '../git/repos'
 
@@ -94,6 +95,6 @@ export const repos: Service<AideApi['repos']> = {
   deploy: (projectId: string, p: string) => {
     const r = resolveRepo(projectId, p)
     const command = getDeployCommand(repo.getProject(projectId).settings.deployCommands, p)
-    return gitRepos.deploy(projectId, p, r.abs, command)
+    return gitRepos.deploy(projectId, p, r.abs, command, (data) => emit.deployOutput(projectId, p, data))
   }
 }

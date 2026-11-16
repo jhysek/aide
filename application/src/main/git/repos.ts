@@ -4,6 +4,7 @@ import type { RepoActionResult, RepoFile, RepoStatus } from '@shared/types'
 import { GitError, commitArgs, git, isGitRepo } from './worktrees'
 import { terminalEnv } from '../env'
 import { spawn } from 'node:child_process'
+import { StringDecoder } from 'node:string_decoder'
 
 const SKIP_DIRS = new Set(['node_modules', '.aide', '.git', 'dist', 'build', 'out', 'vendor', 'Pods', '.venv'])
 const MAX_DEPTH = 3
@@ -201,7 +202,7 @@ export async function push(abs: string): Promise<RepoActionResult> {
 
 const deployments = new Set<string>()
 
-export async function deploy(projectId: string, repoPath: string, abs: string, command: string): Promise<RepoActionResult> {
+export async function deploy(projectId: string, repoPath: string, abs: string, command: string, onOutput?: (data: string) => void): Promise<RepoActionResult> {
   if (!command.trim()) return { ok: false, message: 'No deploy command configured.' }
   const key = JSON.stringify([projectId, repoPath])
   if (deployments.has(key)) return { ok: false, message: 'Deployment is already running for this repository.' }
@@ -226,8 +227,17 @@ export async function deploy(projectId: string, repoPath: string, abs: string, c
           truncated = true
         }
       }
-      child.stdout.on('data', retain)
-      child.stderr.on('data', retain)
+      const stream = (s: NodeJS.ReadableStream) => {
+        const decoder = new StringDecoder('utf8')
+        s.on('data', (chunk: Buffer) => {
+          retain(chunk)
+          const text = decoder.write(chunk)
+          if (text) onOutput?.(text)
+        })
+        s.on('end', () => { const rest = decoder.end(); if (rest) onOutput?.(rest) })
+      }
+      stream(child.stdout)
+      stream(child.stderr)
       child.on('error', (err) => { spawnError = err })
       child.on('close', (code, signal) => {
         const output = Buffer.concat(chunks).toString('utf8').trim()

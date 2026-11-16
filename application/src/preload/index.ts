@@ -76,7 +76,8 @@ const api: AideApi = {
     runEvent: subscribe(IPC.evRunEvent),
     runChanged: subscribe(IPC.evRunChanged),
     terminalData: subscribe(IPC.evTerminalData),
-    terminalExit: subscribe(IPC.evTerminalExit)
+    terminalExit: subscribe(IPC.evTerminalExit),
+    deployOutput: subscribe(IPC.evDeployOutput)
   }
 }
 
