@@ -1,0 +1,290 @@
+import type { AideApi } from '@shared/api'
+import type { TaskStartResult } from '@shared/remote'
+import type { Service } from './types'
+import { fallbackTitle, generateTitle } from '../orchestration/titles'
+import { isBlankTitle } from '../orchestration/titleText'
+import { MAX_ATTACHMENTS_PER_TASK, type Column, type ImageUpload, type Task } from '@shared/types'
+import * as repo from '../repo'
+import { readAsDataUrl, removeAttachmentFile, removeTaskAttachments, saveImages, validateImages } from '../attachments'
+import { cancelTask, isRunning, startTask } from '../orchestration/pipeline'
+import { appliedDiff, applyToMain, checkConflicts, copyToMain, diffSummary, fullDiff, mergeMainIntoWorktree, parseNumstat, removeWorktree } from '../git/worktrees'
+import { authorizeOperation, checkpointOperation } from './operationContext'
+import { withRepositoryLock, withTaskLock } from './taskLock'
+import { ServiceError } from './errors'
+import { killTerminal } from '../terminal/ptyManager'
+import { repoRoot } from '../git/repos'
+
+/** The git repo a task works in (its project folder for tasks that never ran). */
+function taskRepo(task: Pick<Task, 'projectId' | 'repo'>): string {
+  return repoRoot(repo.getProject(task.projectId).path, task.repo)
+}
+
+const operations: Service<Omit<AideApi['tasks'], 'start' | 'requestChanges'>> & {
+  start(...args: Parameters<AideApi['tasks']['start']>): TaskStartResult
+  requestChanges(...args: Parameters<AideApi['tasks']['requestChanges']>): TaskStartResult
+} = {
+  list: (projectId: string) => repo.listTasks(projectId),
+  create: (input) => {
+    const { images, ...fields } = input as { projectId: string; title: string; description: string; images?: ImageUpload[] }
+    repo.getProject(fields.projectId)
+    const hasTitle = !!fields.title?.trim()
+    if (!hasTitle && !fields.description?.trim()) throw new ServiceError('invalid_request', 'A task needs a title or a description')
+    if (images?.length) validateImages(images) // before creating, so a bad image leaves no half-made task
+    let task = repo.createTask(hasTitle ? fields : { ...fields, title: fallbackTitle(fields.description) })
+    checkpointOperation({ taskId: task.id })
+    if (images?.length) task = repo.updateTask(task.id, { attachments: saveImages(task.id, images, 'task') })
+    if (!hasTitle) generateTitle(task.id)
+    return task
+  },
+  addAttachments: (id: string, images: ImageUpload[]) => {
+    const task = repo.getTask(id)
+    if (task.attachments.length + images.length > MAX_ATTACHMENTS_PER_TASK) {
+      throw new Error(`A task can have at most ${MAX_ATTACHMENTS_PER_TASK} images.`)
+    }
+    return repo.updateTask(id, { attachments: [...task.attachments, ...saveImages(id, images, 'task')] })
+  },
+  removeAttachment: (id: string, attachmentId: string) => {
+    const task = repo.getTask(id)
+    const att = task.attachments.find((a) => a.id === attachmentId)
+    if (!att) return task
+    const updated = repo.updateTask(id, { attachments: task.attachments.filter((a) => a.id !== attachmentId) })
+    removeAttachmentFile(att.path)
+    return updated
+  },
+  attachmentData: (id: string, attachmentId: string) => {
+    const att = repo.getTask(id).attachments.find((a) => a.id === attachmentId)
+    if (!att) throw new Error('Attachment not found.')
+    return readAsDataUrl(att)
+  },
+  update: (id: string, patch) => {
+    const updatedPatch = { ...patch }
+    if (typeof updatedPatch.title === 'string') {
+      updatedPatch.title = updatedPatch.title.trim()
+      if (isBlankTitle(updatedPatch.title)) delete updatedPatch.title
+    }
+    return repo.updateTask(id, updatedPatch)
+  },
+  remove: async (id: string) => {
+    cancelTask(id)
+    const task = repo.getTask(id)
+    await removeWorktree(taskRepo(task), task.worktreePath, task.branch, true).catch(() => {})
+    killTerminal(`worktree:${id}`)
+    repo.removeTask(id)
+    removeTaskAttachments(id)
+  },
+  move: (id: string, column: Column, orderedIds: string[]) => {
+    const before = repo.getTask(id)
+    if (!orderedIds.includes(id) || new Set(orderedIds).size !== orderedIds.length) {
+      throw new ServiceError('invalid_request', 'Invalid task order.')
+    }
+    for (const orderedId of orderedIds) {
+      const task = assertTaskInProject(orderedId, before.projectId)
+      if (orderedId !== id && task.column !== column) throw new ServiceError('conflict', 'Task order contains a task from another column.')
+    }
+    const expectedIds = new Set(repo.listTasks(before.projectId).filter((t) => t.column === column || t.id === id).map((t) => t.id))
+    if (expectedIds.size !== orderedIds.length || orderedIds.some((taskId) => !expectedIds.has(taskId))) {
+      throw new ServiceError('conflict', 'Column has changed. Refresh the task order.')
+    }
+    repo.reorderColumn(column, orderedIds)
+    // All reordered cards must reach other clients as well.
+    for (const orderedId of orderedIds) if (orderedId !== id) repo.updateTask(orderedId, {})
+    const running = isRunning(id)
+    if (column === before.column) return repo.updateTask(id, {})
+
+    switch (column) {
+      case 'in_progress': {
+        const project = repo.getProject(before.projectId)
+        if (project.settings.autoStart && !running) {
+          startTask(id)
+          return repo.getTask(id)
+        }
+        return repo.updateTask(id, {})
+      }
+      case 'backlog':
+        if (running) cancelTask(id)
+        return repo.updateTask(id, { runState: 'idle', statusText: running ? 'Stopped' : before.statusText })
+      case 'review':
+        if (running) cancelTask(id)
+        return repo.updateTask(id, { runState: 'waiting', statusText: running ? 'Stopped, waiting for you' : before.statusText })
+      case 'done':
+        if (running) cancelTask(id)
+        return repo.updateTask(id, { runState: 'idle' })
+    }
+  },
+  start: (id: string, opts?: { workerIndex?: number }) => {
+    assertIdle(id)
+    const startedAt = Date.now()
+    startTask(id, opts)
+    const result = { taskId: id, startedAt, runState: repo.getTask(id).runState }
+    checkpointOperation(result)
+    return result
+  },
+  cancel: (id: string) => cancelTask(id),
+  requestChanges: (id: string, comment: string, images?: ImageUpload[]) => {
+    assertIdle(id)
+    if (images) validateImages(images)
+    const saved = images?.length ? saveImages(id, images, 'followup') : []
+    const startedAt = Date.now()
+    startTask(id, {
+      feedback: comment?.trim() || 'See the attached image(s).',
+      feedbackImages: saved.map((a) => a.path)
+    })
+    const result = { taskId: id, startedAt, runState: repo.getTask(id).runState }
+    checkpointOperation(result)
+    return result
+  },
+  diffSummary: async (id: string) => {
+    const task = repo.getTask(id)
+    if (!task.worktreePath) {
+      if (task.appliedCommit) {
+        return parseNumstat(await appliedDiff(taskRepo(task), task.appliedCommit, true))
+      }
+      return { files: [], insertions: 0, deletions: 0, hasChanges: false }
+    }
+    return diffSummary(taskRepo(task), task.worktreePath)
+  },
+  diff: async (id: string) => {
+    const task = repo.getTask(id)
+    if (!task.worktreePath) {
+      return task.appliedCommit ? appliedDiff(taskRepo(task), task.appliedCommit) : ''
+    }
+    return fullDiff(taskRepo(task), task.worktreePath)
+  },
+  apply: async (id: string, opts?: { stash?: boolean }) => {
+    if (isRunning(id)) return { ok: false, reason: 'error', message: 'Agents are still working on this task. Stop them first.' }
+    const task = repo.getTask(id)
+    const project = repo.getProject(task.projectId)
+    if (!task.worktreePath || !task.branch) return { ok: false, reason: 'error', message: 'This task has no worktree.' }
+    const result = await applyToMain({
+      repo: taskRepo(task),
+      worktree: task.worktreePath,
+      branch: task.branch,
+      title: isBlankTitle(task.title) ? fallbackTitle(task.description) : task.title,
+      taskId: task.id,
+      strategy: project.settings.applyStrategy,
+      stash: !!opts?.stash
+    })
+    if (result.ok) {
+      checkpointOperation(result)
+      killTerminal(`worktree:${id}`)
+      await removeWorktree(taskRepo(task), task.worktreePath, task.branch, true)
+      repo.updateTask(id, {
+        column: 'done',
+        runState: 'idle',
+        appliedCommit: result.commit,
+        statusText: `Applied to main as ${result.commit}`,
+        worktreePath: null,
+        branch: null
+      })
+    } else if (result.reason === 'conflict') {
+      repo.updateTask(id, { runState: 'waiting', statusText: `Conflicts with main in ${result.files.length} file(s)` })
+    }
+    return result
+  },
+  conflicts: async (id: string) => {
+    const empty = { withMain: [] as string[], inWorktree: [] as string[] }
+    try {
+      const task = repo.getTask(id)
+      if (!task.worktreePath || !task.branch) return empty
+      return await checkConflicts(taskRepo(task), task.worktreePath, task.branch)
+    } catch {
+      return empty
+    }
+  },
+  copyToMain: async (id: string, opts?: { stash?: boolean }) => {
+    if (isRunning(id)) return { ok: false, reason: 'error', message: 'Agents are still working on this task. Stop them first.' }
+    const task = repo.getTask(id)
+    if (!task.worktreePath || !task.branch) return { ok: false, reason: 'error', message: 'This task has no worktree.' }
+    const result = await copyToMain({
+      repo: taskRepo(task),
+      worktree: task.worktreePath,
+      branch: task.branch,
+      title: task.title,
+      stash: !!opts?.stash
+    })
+    if (result.ok) {
+      const n = result.conflicts.length
+      repo.updateTask(id, {
+        runState: 'waiting',
+        statusText: n
+          ? `Copied to main checkout (uncommitted) with ${n} conflict(s) — resolve and commit in your main repo`
+          : 'Copied to main checkout (uncommitted) — review and commit in your main repo'
+      })
+    }
+    return result
+  },
+  resolveConflicts: async (id: string, mode: 'agent' | 'manual') => {
+    assertIdle(id)
+    if (mode === 'agent') {
+      startTask(id, { resolveConflicts: true })
+      return { conflicts: [] }
+    }
+    const task = repo.getTask(id)
+    if (!task.worktreePath) return { conflicts: [] }
+    const conflicts = await mergeMainIntoWorktree(taskRepo(task), task.worktreePath)
+    repo.updateTask(id, {
+      runState: 'waiting',
+      statusText: conflicts.length
+        ? `Resolve ${conflicts.length} conflict(s) in the worktree terminal, run \`git add\` on the resolved files, then Apply again`
+        : 'Main merged cleanly. Ready to apply.'
+    })
+    return { conflicts }
+  },
+  discard: async (id: string) => {
+    cancelTask(id)
+    const task = repo.getTask(id)
+    killTerminal(`worktree:${id}`)
+    await removeWorktree(taskRepo(task), task.worktreePath, task.branch, true)
+    repo.updateTask(id, { worktreePath: null, branch: null, runState: 'idle', statusText: 'Changes discarded' })
+  },
+  runs: (id: string) => repo.listRuns(id),
+  events: (runId: string) => repo.listRunEvents(runId)
+}
+
+function assertIdle(id: string): void {
+  if (isRunning(id)) throw new ServiceError('busy', 'Agents are already working on this task. Stop them first.')
+}
+
+export function assertTaskInProject(taskId: string, projectId: string) {
+  repo.getProject(projectId)
+  const task = repo.getTask(taskId)
+  if (task.projectId !== projectId) throw new ServiceError('forbidden', 'Task does not belong to this project.')
+  return task
+}
+
+export function assertRunInTask(runId: string, taskId: string) {
+  const run = repo.listRuns(taskId).find((r) => r.id === runId)
+  if (!run) throw new ServiceError('not_found', 'Run not found in this task.')
+  return run
+}
+
+function serialized<A extends [string, ...any[]], R>(fn: (...args: A) => R, writesMain = false) {
+  return (...args: A): Promise<Awaited<R>> => withTaskLock(args[0], () => {
+    authorizeOperation()
+    const run = () => {
+      authorizeOperation()
+      // Recheck after every lock: the device, project or task may have changed.
+      repo.getProject(repo.getTask(args[0]).projectId)
+      return fn(...args)
+    }
+    return writesMain
+      ? withRepositoryLock(taskRepo(repo.getTask(args[0])), run)
+      : run()
+  })
+}
+
+export const tasks = {
+  ...operations,
+  update: serialized(operations.update),
+  addAttachments: serialized(operations.addAttachments),
+  removeAttachment: serialized(operations.removeAttachment),
+  start: serialized(operations.start),
+  cancel: serialized(operations.cancel),
+  requestChanges: serialized(operations.requestChanges),
+  apply: serialized(operations.apply, true),
+  copyToMain: serialized(operations.copyToMain, true),
+  resolveConflicts: serialized(operations.resolveConflicts),
+  discard: serialized(operations.discard),
+  move: serialized(operations.move),
+  remove: serialized(operations.remove)
+}

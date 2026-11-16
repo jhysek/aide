@@ -1,3 +1,5 @@
+import { ServiceError } from '../services/errors'
+import { checkpointOperation } from '../services/operationContext'
 import type { AgentEvent, ChatActivity, ChatMessage, ChatSnapshot, Project } from '@shared/types'
 import type { AgentProcess } from '../agents/types'
 import { getAdapter } from '../agents/registry'
@@ -19,15 +21,16 @@ export function chatHistory(projectId: string): ChatSnapshot {
 
 /** Reserve synchronously; return acceptance before context loading or CLI execution. */
 export function sendChat(projectId: string, content: string): ChatSnapshot {
-  if (typeof content !== 'string' || !content.trim()) throw new Error('Enter a message to send.')
-  if (content.length > 32_000) throw new Error('Messages must be at most 32,000 characters.')
+  if (typeof content !== 'string' || !content.trim()) throw new ServiceError('invalid_request', 'Enter a message to send.')
+  if (content.length > 32_000) throw new ServiceError('invalid_request', 'Messages must be at most 32,000 characters.')
   const project = repo.getProject(projectId)
-  if (active.has(projectId)) throw new Error('This project already has a running chat. Stop it or wait for the reply.')
+  if (active.has(projectId)) throw new ServiceError('busy', 'This project already has a running chat. Stop it or wait for the reply.')
   const turn: ActiveTurn = { messageId: '' }
   active.set(projectId, turn)
   try {
     const messages = repo.recordChatTurn(projectId, content.trim(), project.settings.chatAgent ?? project.settings.agents.orchestrator)
     turn.messageId = messages[1].id
+    checkpointOperation({ projectId, messageId: turn.messageId })
     for (const message of messages) emit.chatChanged(message)
     setImmediate(() => { void execute(project, turn) })
     return { messages, activeMessageId: turn.messageId }

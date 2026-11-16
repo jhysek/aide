@@ -193,18 +193,43 @@ export const useStore = create<State>((set, get) => ({
   },
 
   async moveTask(id, column, orderedIds) {
+    const before = get().tasks
     // Optimistic: reflect the new order immediately, the main process confirms via taskChanged.
-    set((s) => {
-      const tasks = { ...s.tasks }
-      orderedIds.forEach((tid, i) => {
-        if (tasks[tid]) tasks[tid] = { ...tasks[tid], column, order: i }
-      })
-      return { tasks }
+    const optimistic = { ...before }
+    orderedIds.forEach((tid, i) => {
+      if (optimistic[tid]) optimistic[tid] = { ...optimistic[tid], column, order: i }
     })
+    set({ tasks: optimistic })
     try {
       await api.tasks.move(id, column, orderedIds)
     } catch (e) {
       toast.error('Could not move task', { description: String(e) })
+      const projectId = before[id]?.projectId
+      if (!projectId) return
+      const atRefresh = get().tasks
+      try {
+        const refreshed = await api.tasks.list(projectId)
+        set((s) => {
+          const tasks = { ...s.tasks }
+          // Replace this project's snapshot, preserving events received during the reload.
+          for (const task of Object.values(atRefresh)) {
+            if (task.projectId === projectId && tasks[task.id] === task) delete tasks[task.id]
+          }
+          for (const task of refreshed) {
+            if (s.tasks[task.id] === atRefresh[task.id]) tasks[task.id] = task
+          }
+          return { tasks }
+        })
+      } catch {
+        // If refreshing also fails, undo only this move's optimistic writes.
+        set((s) => {
+          const tasks = { ...s.tasks }
+          for (const tid of orderedIds) {
+            if (optimistic[tid] && tasks[tid] === optimistic[tid]) tasks[tid] = before[tid]
+          }
+          return { tasks }
+        })
+      }
     }
   },
 

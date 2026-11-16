@@ -1,0 +1,76 @@
+import * as repo from '../repo'
+import { tasks, assertTaskInProject, assertRunInTask } from '../services/tasks'
+import { chat } from '../services/chat'
+import { repos, resolveRepo, statusAll, assertRepoFile } from '../services/repos'
+import { ServiceError } from '../services/errors'
+import { commandStatus, lookupCommand } from './commands'
+import { snapshot, resume } from './sync'
+import { requireProject, type Device, type Permission } from './devices'
+import * as v from './validation'
+
+interface Context { device: Device }
+export interface Operation {
+  kind: 'query' | 'mutation'
+  permission: Permission
+  validate: v.Validator<Record<string, unknown>>
+  authorize: (params: any, context: Context) => void
+  run: (params: any, context: Context) => unknown
+}
+function operation<P extends Record<string, unknown>>(kind: Operation['kind'], validate: v.Validator<P>, run: (params: P, context: Context) => unknown, authorize?: (params: P, context: Context) => void): Operation {
+  return { kind, permission: kind === 'query' ? 'read' : 'control', validate,
+    authorize: (params: P, context) => {
+      if (typeof params.projectId === 'string') requireProject(context.device, params.projectId)
+      if (typeof params.taskId === 'string') {
+        if (typeof params.projectId !== 'string') v.invalid('A task requires a project.')
+        assertTaskInProject(params.taskId, params.projectId)
+      }
+      authorize?.(params, context)
+    }, run }
+}
+const project = { projectId: v.id }
+const task = { ...project, taskId: v.id }
+const stash = v.optional(v.object({ stash: v.optional(v.boolean) }))
+const columns = v.enumeration(['backlog', 'in_progress', 'review', 'done'] as const)
+const repoParams = { ...project, repoPath: v.string(4096, true) }
+const knownRepo = (p: { projectId: string; repoPath: string }) => { resolveRepo(p.projectId, p.repoPath) }
+
+/** Deliberate allowlist, independent of AideApi. Local dialogs, arbitrary shell,
+ * terminal, deploy/push, destructive removal and project settings stay local.
+ */
+export const operations: Readonly<Record<string, Operation>> = Object.freeze({
+  'projects.list': operation('query', v.object({}), (_p, { device }) => snapshot(device).projects),
+  'tasks.list': operation('query', v.object(project), (p) => tasks.list(p.projectId)),
+  'tasks.get': operation('query', v.object(task), (p) => assertTaskInProject(p.taskId, p.projectId)),
+  'tasks.runs': operation('query', v.object(task), (p) => tasks.runs(p.taskId)),
+  'tasks.events': operation('query', v.object({ ...task, runId: v.id }), (p) => tasks.events(p.runId), (p) => { assertRunInTask(p.runId, p.taskId) }),
+  'tasks.diffSummary': operation('query', v.object(task), (p) => tasks.diffSummary(p.taskId)),
+  'tasks.diff': operation('query', v.object(task), (p) => tasks.diff(p.taskId)),
+  'tasks.conflicts': operation('query', v.object(task), (p) => tasks.conflicts(p.taskId)),
+  'tasks.attachmentData': operation('query', v.object({ ...task, attachmentId: v.id }), (p) => tasks.attachmentData(p.taskId, p.attachmentId), (p) => {
+    if (!repo.getTask(p.taskId).attachments.some((a) => a.id === p.attachmentId)) throw new ServiceError('not_found', 'Attachment not found in this task.')
+  }),
+  'chat.history': operation('query', v.object(project), (p) => chat.history(p.projectId)),
+  // Remote reads do not trigger discovery or modify project metadata.
+  'repos.list': operation('query', v.object(project), (p) => statusAll(p.projectId)),
+  'repos.status': operation('query', v.object(repoParams), (p) => repos.status(p.projectId, p.repoPath), knownRepo),
+  'repos.diff': operation('query', v.object({ ...repoParams, opts: v.optional(v.object({ file: v.optional(v.string(4096, true)), staged: v.optional(v.boolean), untracked: v.optional(v.boolean) })) }), (p) => repos.diff(p.projectId, p.repoPath, p.opts ?? {}), (p) => assertRepoFile(p.projectId, p.repoPath, p.opts?.file)),
+  'sync.snapshot': operation('query', v.object({ projectId: v.optional(v.id) }), (p, { device }) => snapshot(device, p.projectId)),
+  'sync.resume': operation('query', v.object({ epoch: v.id, sinceSeq: v.integer }), (p, { device }) => resume(device, p.epoch, p.sinceSeq)),
+  'commands.status': operation('query', v.object({ commandId: v.id }), (p, { device }) => commandStatus(device.id, p.commandId), (p, { device }) => {
+    const row = lookupCommand(device.id, p.commandId)
+    if (!row) throw new ServiceError('not_found', 'Command not found.')
+    if (row.projectId) requireProject(device, row.projectId)
+  }),
+  'tasks.create': operation('mutation', v.object({ ...project, title: v.string(200), description: v.string(100_000), images: v.optional(v.images) }), (p) => tasks.create(p)),
+  'tasks.update': operation('mutation', v.object({ ...task, patch: v.object({ title: v.optional(v.string(200)), description: v.optional(v.string(100_000)) }) }), (p) => tasks.update(p.taskId, p.patch)),
+  'tasks.move': operation('mutation', v.object({ ...task, column: columns, orderedIds: v.array(v.id, 10_000) }), (p) => tasks.move(p.taskId, p.column, p.orderedIds)),
+  'tasks.start': operation('mutation', v.object({ ...task, opts: v.optional(v.object({ workerIndex: v.optional(v.integer) })) }), (p) => tasks.start(p.taskId, p.opts)),
+  'tasks.cancel': operation('mutation', v.object(task), (p) => tasks.cancel(p.taskId)),
+  'tasks.requestChanges': operation('mutation', v.object({ ...task, comment: v.string(100_000), images: v.optional(v.images) }), (p) => tasks.requestChanges(p.taskId, p.comment, p.images)),
+  'tasks.apply': operation('mutation', v.object({ ...task, opts: stash }), (p) => tasks.apply(p.taskId, p.opts)),
+  'tasks.resolveConflicts': operation('mutation', v.object({ ...task, mode: v.enumeration(['agent', 'manual'] as const) }), (p) => tasks.resolveConflicts(p.taskId, p.mode)),
+  'chat.send': operation('mutation', v.object({ ...project, content: v.string(32_000, true) }), (p) => chat.send(p.projectId, p.content)),
+  'chat.cancel': operation('mutation', v.object({ ...project, messageId: v.id }), (p) => chat.cancel(p.projectId, p.messageId), (p) => {
+    if (!repo.listChatMessages(p.projectId).some((m) => m.id === p.messageId)) throw new ServiceError('not_found', 'Message not found in this project.')
+  })
+})

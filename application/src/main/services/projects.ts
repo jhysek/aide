@@ -1,0 +1,41 @@
+import type { AideApi } from '@shared/api'
+import type { Service } from './types'
+import { basename } from 'node:path'
+import * as repo from '../repo'
+import * as repos from '../git/repos'
+import { loadProjectContext } from '../orchestration/context'
+import { cancelTask } from '../orchestration/pipeline'
+import { git } from '../git/worktrees'
+import { killTerminal } from '../terminal/ptyManager'
+import { cancelChat } from '../chat/service'
+
+export const projects: Service<Omit<AideApi['projects'], 'create'>> = {
+  list: () => repo.listProjects(),
+  update: (id: string, patch) => {
+    // The repo list is owned by the main process; a stale renderer copy must not overwrite it.
+    if (patch.settings) patch = { ...patch, settings: { ...patch.settings, repos: repo.getProject(id).settings.repos, hiddenRepos: repo.getProject(id).settings.hiddenRepos } }
+    return repo.updateProject(id, patch)
+  },
+  remove: (id: string) => {
+    cancelChat(id)
+    for (const t of repo.listTasks(id)) cancelTask(t.id)
+    killTerminal(`project:${id}`)
+    repo.removeProject(id)
+  },
+  context: (id: string) => loadProjectContext(repo.getProject(id).path, { withRepos: true }),
+  initGit: async (id: string) => {
+    const { path } = repo.getProject(id)
+    await git(path, ['init'])
+    await git(path, ['add', '-A'])
+    const email = (await git(path, ['config', 'user.email']).catch(() => '')).trim()
+    const identity = email ? [] : ['-c', 'user.name=aide', '-c', 'user.email=aide@localhost']
+    await git(path, [...identity, 'commit', '--allow-empty', '-m', 'Initial commit'])
+  }
+}
+
+export function createFromPath(path: string) {
+  const existing = repo.listProjects().find((p) => p.path === path)
+  if (existing) return existing
+  const created = repo.createProject(basename(path), path)
+  return repo.updateProject(created.id, { settings: { ...created.settings, repos: repos.scanRepos(path) } })
+}

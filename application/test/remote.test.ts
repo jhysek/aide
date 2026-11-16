@@ -1,0 +1,364 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { mkdtempSync, mkdirSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { eq } from 'drizzle-orm'
+import type { Project } from '../src/shared/types'
+import type { TaskStartResult } from '../src/shared/remote'
+
+vi.mock('../src/main/orchestration/pipeline', () => ({ startTask: vi.fn(), cancelTask: vi.fn(), isRunning: vi.fn(() => false) }))
+vi.mock('../src/main/terminal/ptyManager', () => ({ killTerminal: vi.fn() }))
+vi.mock('../src/main/orchestration/titles', () => ({ fallbackTitle: (s: string) => s.slice(0, 50), generateTitle: vi.fn() }))
+vi.mock('../src/main/git/worktrees', async (original) => ({ ...await original<typeof import('../src/main/git/worktrees')>(), applyToMain: vi.fn(), removeWorktree: vi.fn() }))
+vi.mock('../src/main/agents/registry', () => ({ getAdapter: vi.fn() }))
+vi.mock('../src/main/orchestration/context', () => ({ loadProjectContext: vi.fn(() => new Promise(() => {})), projectInstructions: vi.fn() }))
+
+import { getDb, initDb, schema } from '../src/main/db'
+import * as repo from '../src/main/repo'
+import { initAttachments } from '../src/main/attachments'
+import { dispatch } from '../src/main/remote/dispatcher'
+import { paramsHash, lookupCommand } from '../src/main/remote/commands'
+import { registerDevice, revokeDevice } from '../src/main/remote/devices'
+import { tasks } from '../src/main/services/tasks'
+import { projects } from '../src/main/services/projects'
+import { repos } from '../src/main/services/repos'
+import { withRepositoryLock, withTaskLock } from '../src/main/services/taskLock'
+import { startTask, isRunning } from '../src/main/orchestration/pipeline'
+import { applyToMain, removeWorktree } from '../src/main/git/worktrees'
+import { cancelAllChats, chatHistory } from '../src/main/chat/service'
+import { MAX_IMAGE_BYTES } from '../src/shared/types'
+
+let dir: string
+let project: Project
+let other: Project
+const image = { name: 'a.png', mimeType: 'image/png', data: new Uint8Array([1, 2, 3]) }
+const input = () => ({ projectId: project.id, title: 'Task', description: '' })
+const call = (op: string, params: unknown = {}, commandId?: string, deviceId = 'phone') => dispatch({ deviceId, op, params, ...(commandId ? { commandId } : {}) })
+const taskParams = (taskId: string) => ({ projectId: project.id, taskId })
+function deferred<T>() {
+  let resolve!: (value: T) => void
+  const promise = new Promise<T>((r) => { resolve = r })
+  return { promise, resolve }
+}
+const tick = () => new Promise<void>((r) => setImmediate(r))
+
+beforeEach(() => {
+  vi.clearAllMocks()
+  vi.mocked(isRunning).mockReturnValue(false)
+  dir = mkdtempSync(join(tmpdir(), 'aide-remote-'))
+  initDb(dir)
+  initAttachments(join(dir, 'attachments'))
+  project = repo.createProject('Alpha', join(dir, 'alpha'))
+  other = repo.createProject('Other', join(dir, 'other'))
+  mkdirSync(project.path)
+  repo.updateProject(project.id, { settings: { ...project.settings, repos: ['.'] } })
+  registerDevice({ id: 'phone', name: 'Phone', canRead: true, canControl: true, projectIds: [project.id] })
+  registerDevice({ id: 'reader', name: 'Reader', canRead: true, canControl: false })
+})
+afterEach(() => {
+  cancelAllChats()
+  getDb().$client.close()
+  rmSync(dir, { recursive: true, force: true })
+})
+
+describe('remote allowlist and authorization', () => {
+  it.each([null, [], {}, { deviceId: 123, op: 'projects.list', params: {} }, { deviceId: 'phone', op: 'projects.list', params: {}, extra: 1 }])('rejects a malformed envelope: %j', async (request) => {
+    expect(await dispatch(request)).toMatchObject({ ok: false, error: { code: 'invalid_request' } })
+  })
+  it.each(['missing', 'terminal.ensure', 'repos.push', 'projects.create', 'tasks.copyToMain', 'tasks.remove', 'repos.deploy', 'toString', '__proto__'])('does not expose %s', async (op) => {
+    expect(await call(op)).toMatchObject({ ok: false, error: { code: 'invalid_request' } })
+  })
+  it.each([
+    ['tasks.list', { projectId: 3 }],
+    ['tasks.list', { projectId: 'p', extra: true }],
+    ['projects.list', { anything: 1 }],
+    ['tasks.update', { projectId: 'p', taskId: 't', patch: { column: 'done' } }],
+    ['tasks.start', { projectId: 'p', taskId: 't', opts: { workerIndex: -1 } }],
+    ['tasks.move', { projectId: 'p', taskId: 't', column: 'backlog', orderedIds: new Array(1) }],
+    ['sync.resume', { epoch: 'e', sinceSeq: 0.5 }]
+  ])('rejects invalid or extra params for %s', async (op, params) => {
+    expect(await call(op, params, 'bad')).toMatchObject({ ok: false, error: { code: 'invalid_request' } })
+    expect(lookupCommand('phone', 'bad')).toBeUndefined()
+  })
+  it('requires a command id and a registered, unrevoked device', async () => {
+    expect(await call('tasks.create', input())).toMatchObject({ error: { code: 'invalid_request' } })
+    expect(await call('projects.list', {}, undefined, 'unknown')).toMatchObject({ error: { code: 'unauthorized' } })
+    revokeDevice('phone')
+    expect(await call('projects.list')).toMatchObject({ error: { code: 'unauthorized' } })
+  })
+  it('rechecks access before delivering an asynchronous response', async () => {
+    const response = call('repos.status', { projectId: project.id, repoPath: '.' })
+    revokeDevice('phone')
+    expect(await response).toMatchObject({ error: { code: 'unauthorized' } })
+  })
+  it.each(['projects.list', 'sync.snapshot', 'sync.resume'])('does not deliver stale global scope from %s', async (op) => {
+    const response = call(op, op === 'sync.resume' ? { epoch: 'previous', sinceSeq: 0 } : {})
+    getDb().update(schema.remoteDevices).set({ projectIds: [] }).where(eq(schema.remoteDevices.id, 'phone')).run()
+    expect(await response).toMatchObject({ ok: false, error: { code: 'forbidden' } })
+  })
+  it('checks permissions, project, task, run, attachment and message ownership', async () => {
+    expect(await call('tasks.create', input(), 'create', 'reader')).toMatchObject({ error: { code: 'forbidden' } })
+    expect(await call('tasks.list', { projectId: other.id })).toMatchObject({ error: { code: 'forbidden' } })
+    const alien = repo.createTask({ projectId: other.id, title: 'secret', description: '' })
+    const own = repo.createTask(input())
+    const run = repo.createRun({ taskId: alien.id, role: 'worker', provider: 'codex', model: 'm' })
+    expect(await call('tasks.get', taskParams(alien.id))).toMatchObject({ error: { code: 'forbidden' } })
+    expect(await call('tasks.events', { ...taskParams(own.id), runId: run.id })).toMatchObject({ error: { code: 'not_found' } })
+    expect(await call('tasks.attachmentData', { ...taskParams(own.id), attachmentId: 'alien' })).toMatchObject({ error: { code: 'not_found' } })
+    const messages = repo.recordChatTurn(other.id, 'secret', other.settings.agents.orchestrator)
+    expect(await call('chat.cancel', { projectId: project.id, messageId: messages[1].id }, 'stop')).toMatchObject({ error: { code: 'not_found' } })
+    expect(await call('projects.list')).toMatchObject({ ok: true, result: [{ id: project.id }] })
+  })
+  it('rejects unknown repos, file traversal and symlinks for desktop and remote', async () => {
+    expect(await call('repos.status', { projectId: project.id, repoPath: 'missing' })).toMatchObject({ error: { code: 'not_found' } })
+    expect(await call('repos.status', { projectId: project.id, repoPath: '../other' })).toMatchObject({ error: { code: 'forbidden' } })
+    writeFileSync(join(dir, 'secret'), 'secret')
+    symlinkSync(join(dir, 'secret'), join(project.path, 'link'))
+    for (const file of ['../secret', join(dir, 'secret'), 'link', ':(top)*']) {
+      expect(await call('repos.diff', { projectId: project.id, repoPath: '.', opts: { file, untracked: true } })).toMatchObject({ error: { code: 'forbidden' } })
+      expect(() => repos.diff(project.id, '.', { file, untracked: true })).toThrow('outside')
+    }
+    symlinkSync(dir, join(project.path, 'outside'))
+    repo.updateProject(project.id, { settings: { ...project.settings, repos: ['.', 'outside'] } })
+    expect(await call('repos.status', { projectId: project.id, repoPath: 'outside' })).toMatchObject({ error: { code: 'forbidden' } })
+    expect(await call('repos.list', { projectId: project.id })).toMatchObject({ error: { code: 'forbidden' } })
+    expect(() => repos.status(project.id, 'outside')).toThrow('outside')
+  })
+})
+
+describe('persistent commands and shared services', () => {
+  it('migrates legacy task metadata while preserving interrupted command recovery', () => {
+    const task = repo.createTask(input())
+    getDb().insert(schema.remoteCommands).values({ deviceId: 'phone', commandId: 'migration', op: 'tasks.start', paramsHash: paramsHash('tasks.start', taskParams(task.id)), projectId: project.id, taskId: task.id, status: 'pending', result: { taskId: task.id }, createdAt: Date.now() }).run()
+    getDb().$client.exec('ALTER TABLE tasks DROP COLUMN repo')
+    getDb().$client.exec('ALTER TABLE tasks DROP COLUMN parent_id')
+    getDb().$client.close()
+    initDb(dir)
+    expect(repo.getTask(task.id)).toMatchObject({ repo: null, parentId: null })
+    expect(lookupCommand('phone', 'migration')).toMatchObject({ status: 'interrupted', result: { taskId: task.id } })
+  })
+  it('discovers changed repositories on desktop refresh while remote listing stays read-only', async () => {
+    repo.updateProject(project.id, { settings: { ...project.settings, repos: [] } })
+    mkdirSync(join(project.path, 'api', '.git'), { recursive: true })
+    expect(await call('repos.list', { projectId: project.id })).toEqual({ ok: true, result: [] })
+    expect(repo.getProject(project.id).settings.repos).toEqual([])
+    expect(await repos.list(project.id)).toMatchObject([{ path: 'api' }])
+    expect(repo.getProject(project.id).settings.repos).toEqual(['api'])
+    rmSync(join(project.path, 'api'), { recursive: true })
+    expect(await repos.list(project.id)).toEqual([])
+    expect(repo.getProject(project.id).settings.repos).toEqual([])
+  })
+  it('creates once, stores its result across restart and rejects command id reuse', async () => {
+    const request = { ...input(), images: [image] }
+    const first = await call('tasks.create', request, 'create')
+    expect(first).toMatchObject({ ok: true, result: { projectId: project.id, attachments: [{ mimeType: 'image/png' }] } })
+    expect(await call('tasks.create', request, 'create')).toEqual(first)
+    expect(repo.listTasks(project.id)).toHaveLength(1)
+    expect(await call('tasks.create', { ...request, title: 'Different' }, 'create')).toMatchObject({ error: { code: 'conflict' } })
+    expect(await call('tasks.create', { ...request, images: [{ ...image, data: new Uint8Array([3]) }] }, 'create')).toMatchObject({ error: { code: 'conflict' } })
+    getDb().update(schema.remoteCommands).set({ completedAt: Date.now() - 30 * 24 * 60 * 60 * 1000 }).run()
+    getDb().$client.close()
+    initDb(dir)
+    expect(await call('tasks.create', request, 'create')).toEqual(first)
+    expect(repo.listTasks(project.id)).toHaveLength(1)
+  })
+  it('hashes canonical parameters and image contents independently of key order', () => {
+    expect(paramsHash('op', { z: { b: 2, a: 1 }, images: [image], omitted: undefined }))
+      .toBe(paramsHash('op', { images: [{ data: Buffer.from(image.data), mimeType: image.mimeType, name: image.name }], z: { a: 1, b: 2 } }))
+  })
+  it('recovers pending receipts as interrupted, preserves evidence and never re-executes them', async () => {
+    getDb().insert(schema.remoteCommands).values({ deviceId: 'phone', commandId: 'lost', op: 'tasks.create', paramsHash: paramsHash('tasks.create', input()), projectId: project.id, status: 'pending', result: { taskId: 'known-task' }, createdAt: Date.now() }).run()
+    getDb().$client.close()
+    initDb(dir)
+    const state = { commandId: 'lost', op: 'tasks.create', status: 'interrupted', result: { taskId: 'known-task' } }
+    const redelivery = await call('tasks.create', input(), 'lost')
+    expect(redelivery).toMatchObject({ ok: false, error: { code: 'interrupted' }, state })
+    expect(redelivery).not.toHaveProperty('result')
+    expect(await call('commands.status', { commandId: 'lost' })).toMatchObject({ ok: true, result: state })
+    expect(repo.listTasks(project.id)).toEqual([])
+    expect(await call('commands.status', { commandId: 'lost' }, undefined, 'reader')).toMatchObject({ error: { code: 'not_found' } })
+    getDb().update(schema.remoteDevices).set({ projectIds: [] }).where(eq(schema.remoteDevices.id, 'phone')).run()
+    expect(await call('commands.status', { commandId: 'lost' })).toMatchObject({ error: { code: 'forbidden' } })
+  })
+  it('deduplicates live pending delivery and stores failures', async () => {
+    const task = repo.createTask(input())
+    const gate = deferred<void>()
+    const blocker = withTaskLock(task.id, () => gate.promise)
+    const start = call('tasks.start', taskParams(task.id), 'start')
+    const redelivery = await call('tasks.start', taskParams(task.id), 'start')
+    expect(redelivery).toMatchObject({ ok: false, error: { code: 'pending' }, state: { commandId: 'start', op: 'tasks.start', status: 'pending' } })
+    expect(redelivery).not.toHaveProperty('result')
+    expect(startTask).not.toHaveBeenCalled()
+    gate.resolve()
+    await blocker
+    const first = await start
+    expect(await call('tasks.start', taskParams(task.id), 'start')).toEqual(first)
+    expect(startTask).toHaveBeenCalledOnce()
+    const invalid = { ...input(), title: '', description: '' }
+    const failure = await call('tasks.create', invalid, 'bad')
+    expect(failure).toMatchObject({ error: { code: 'invalid_request' } })
+    expect(await call('tasks.create', invalid, 'bad')).toEqual(failure)
+    expect(lookupCommand('phone', 'bad')?.status).toBe('failed')
+  })
+  it.each(['tasks.start', 'tasks.requestChanges'])('%s records a synchronous registration receipt independently of agent runs', async (op) => {
+    const task = repo.createTask(input())
+    const previousRun = repo.createRun({ taskId: task.id, role: 'worker', provider: 'codex', model: 'old' })
+    vi.mocked(startTask).mockImplementationOnce((id) => {
+      repo.updateTask(id, { runState: 'running', column: 'in_progress' })
+    })
+    const params = { ...taskParams(task.id), ...(op === 'tasks.requestChanges' ? { comment: 'Follow up' } : {}) }
+    const before = Date.now()
+    const first = await call(op, params, 'registration')
+    expect(first).toEqual({ ok: true, result: { taskId: task.id, startedAt: expect.any(Number), runState: 'running' } })
+    expect(lookupCommand('phone', 'registration')?.result).toEqual(first.ok ? first.result : null)
+    const receipt = lookupCommand('phone', 'registration')?.result as TaskStartResult
+    expect(receipt.startedAt).toBeGreaterThanOrEqual(before)
+    expect(receipt.startedAt).toBeLessThanOrEqual(Date.now())
+    expect(repo.listRuns(task.id)).toEqual([previousRun])
+    // The first agent run is only created after registration has returned.
+    repo.createRun({ taskId: task.id, role: 'worker', provider: 'codex', model: 'new' })
+    repo.updateTask(task.id, { runState: 'waiting' })
+    expect(await call(op, params, 'registration')).toEqual(first)
+    expect(startTask).toHaveBeenCalledOnce()
+  })
+  it('starts a follow-up with images once and refuses busy starts from both entry points', async () => {
+    const task = repo.createTask(input())
+    const request = { ...taskParams(task.id), comment: 'Fix this', images: [image] }
+    const first = await call('tasks.requestChanges', request, 'followup')
+    expect(await call('tasks.requestChanges', request, 'followup')).toEqual(first)
+    expect(startTask).toHaveBeenCalledOnce()
+    expect(startTask).toHaveBeenCalledWith(task.id, expect.objectContaining({ feedback: 'Fix this', feedbackImages: [expect.stringContaining('followup-')] }))
+    expect(readdirSync(join(dir, 'attachments', task.id))).toHaveLength(1)
+    vi.mocked(isRunning).mockReturnValue(true)
+    expect(await call('tasks.start', taskParams(task.id), 'busy')).toMatchObject({ error: { code: 'busy' } })
+    await expect(tasks.start(task.id)).rejects.toThrow('already working')
+    await expect(tasks.requestChanges(task.id, 'again', [image])).rejects.toThrow('already working')
+    expect(readdirSync(join(dir, 'attachments', task.id))).toHaveLength(1)
+  })
+  it.each([
+    { ...image, mimeType: 'image/svg+xml' },
+    { ...image, data: new Uint8Array(MAX_IMAGE_BYTES + 1) },
+    { ...image, data: new Uint8Array() },
+    { ...image, extra: true }
+  ])('rejects bad images before creating anything', async (badImage) => {
+    expect(await call('tasks.create', { ...input(), images: [badImage] }, 'image')).toMatchObject({ error: { code: 'invalid_request' } })
+    expect(repo.listTasks(project.id)).toEqual([])
+    const task = repo.createTask(input())
+    expect(await call('tasks.requestChanges', { ...taskParams(task.id), comment: 'fix', images: [badImage] }, 'followup')).toMatchObject({ error: { code: 'invalid_request' } })
+    expect(startTask).not.toHaveBeenCalled()
+    expect(readdirSync(join(dir, 'attachments'))).toEqual([])
+    expect(lookupCommand('phone', 'image')).toBeUndefined()
+  })
+  it('serializes desktop and remote apply, deduplicates retries and retains busy/no-worktree results', async () => {
+    const task = repo.createTask(input())
+    repo.updateTask(task.id, { worktreePath: '/worktree', branch: 'task' })
+    const gate = deferred<Awaited<ReturnType<typeof applyToMain>>>()
+    vi.mocked(applyToMain).mockReturnValueOnce(gate.promise).mockResolvedValue({ ok: false, reason: 'dirty', files: ['changed'] })
+    const desktop = tasks.apply(task.id)
+    await tick()
+    const remote = call('tasks.apply', taskParams(task.id), 'apply')
+    await tick()
+    expect(applyToMain).toHaveBeenCalledOnce()
+    gate.resolve({ ok: false, reason: 'conflict', files: ['conflict'] })
+    await desktop
+    const first = await remote
+    expect(applyToMain).toHaveBeenCalledTimes(2)
+    expect(await call('tasks.apply', taskParams(task.id), 'apply')).toEqual(first)
+    expect(applyToMain).toHaveBeenCalledTimes(2)
+    vi.mocked(isRunning).mockReturnValue(true)
+    expect(await call('tasks.apply', taskParams(task.id), 'busy-apply')).toMatchObject({ ok: true, result: { ok: false, reason: 'error' } })
+    vi.mocked(isRunning).mockReturnValue(false)
+    repo.updateTask(task.id, { worktreePath: null, branch: null })
+    expect(await call('tasks.apply', taskParams(task.id), 'no-worktree')).toMatchObject({ ok: true, result: { ok: false, message: 'This task has no worktree.' } })
+  })
+  it('stores the applied commit and never applies a successful command twice', async () => {
+    const task = repo.createTask(input())
+    const taskRepo = join(project.path, 'api')
+    mkdirSync(taskRepo)
+    repo.updateTask(task.id, { repo: 'api', worktreePath: '/worktree', branch: 'task' })
+    vi.mocked(applyToMain).mockResolvedValue({ ok: true, commit: 'abc123' })
+    const first = await call('tasks.apply', taskParams(task.id), 'apply')
+    expect(first).toEqual({ ok: true, result: { ok: true, commit: 'abc123' } })
+    expect(await call('tasks.apply', taskParams(task.id), 'apply')).toEqual(first)
+    expect(applyToMain).toHaveBeenCalledOnce()
+    expect(applyToMain).toHaveBeenCalledWith(expect.objectContaining({ repo: taskRepo }))
+    expect(removeWorktree).toHaveBeenCalledWith(taskRepo, '/worktree', 'task', true)
+    expect(repo.getTask(task.id)).toMatchObject({ column: 'done', appliedCommit: 'abc123', worktreePath: null })
+  })
+  it('retains partial results and old failed receipts across restart', async () => {
+    const task = repo.createTask(input())
+    repo.updateTask(task.id, { worktreePath: '/worktree', branch: 'task' })
+    vi.mocked(applyToMain).mockResolvedValue({ ok: true, commit: 'applied-before-cleanup' })
+    vi.mocked(removeWorktree).mockRejectedValueOnce(new Error('Cleanup failed'))
+    const failure = await call('tasks.apply', taskParams(task.id), 'partial-apply')
+    expect(failure).toMatchObject({ ok: false, error: { code: 'internal' } })
+    getDb().update(schema.remoteCommands).set({ completedAt: Date.now() - 30 * 24 * 60 * 60 * 1000 }).run()
+    getDb().$client.close()
+    initDb(dir)
+    expect(await call('commands.status', { commandId: 'partial-apply' })).toMatchObject({ ok: true, result: { status: 'failed', result: { ok: true, commit: 'applied-before-cleanup' } } })
+    expect(await call('tasks.apply', taskParams(task.id), 'partial-apply')).toEqual(failure)
+    expect(applyToMain).toHaveBeenCalledOnce()
+  })
+  it('serializes apply from different tasks sharing the main checkout', async () => {
+    const a = repo.createTask(input())
+    const b = repo.createTask(input())
+    for (const task of [a, b]) repo.updateTask(task.id, { worktreePath: '/worktree', branch: task.id })
+    const gate = deferred<Awaited<ReturnType<typeof applyToMain>>>()
+    vi.mocked(applyToMain).mockReturnValueOnce(gate.promise).mockResolvedValue({ ok: true, commit: 'second' })
+    const desktop = tasks.apply(a.id)
+    await tick()
+    const remote = call('tasks.apply', taskParams(b.id), 'second-apply')
+    await tick()
+    expect(applyToMain).toHaveBeenCalledOnce()
+    gate.resolve({ ok: true, commit: 'first' })
+    await desktop
+    expect(await remote).toMatchObject({ ok: true, result: { ok: true, commit: 'second' } })
+    expect(applyToMain).toHaveBeenCalledTimes(2)
+  })
+  it('rechecks revocation after waiting for another task to release the repository', async () => {
+    const task = repo.createTask(input())
+    repo.updateTask(task.id, { worktreePath: '/worktree', branch: task.id })
+    const gate = deferred<void>()
+    const blocker = withRepositoryLock(project.path, () => gate.promise)
+    const apply = call('tasks.apply', taskParams(task.id), 'queued-apply')
+    await tick()
+    revokeDevice('phone')
+    gate.resolve()
+    await blocker
+    expect(await apply).toMatchObject({ error: { code: 'unauthorized' } })
+    expect(applyToMain).not.toHaveBeenCalled()
+  })
+  it.each(['revoke', 'scope', 'delete'] as const)('rechecks %s after waiting for a task lock', async (action) => {
+    const task = repo.createTask(input())
+    const gate = deferred<void>()
+    const blocker = withTaskLock(task.id, () => gate.promise)
+    const start = call('tasks.start', taskParams(task.id), 'queued')
+    if (action === 'revoke') revokeDevice('phone')
+    else if (action === 'scope') getDb().update(schema.remoteDevices).set({ projectIds: [] }).where(eq(schema.remoteDevices.id, 'phone')).run()
+    else await projects.remove(project.id)
+    gate.resolve()
+    await blocker
+    expect(await start).toMatchObject({ error: { code: action === 'revoke' ? 'unauthorized' : action === 'scope' ? 'forbidden' : 'not_found' } })
+    expect(startTask).not.toHaveBeenCalled()
+  })
+  it('rejects stale/cross-project/cross-column task orders without changing any card', async () => {
+    const task = repo.createTask(input())
+    const own = repo.createTask(input())
+    const alien = repo.createTask({ ...input(), projectId: other.id })
+    expect(await call('tasks.move', { ...taskParams(task.id), column: 'review', orderedIds: [task.id, alien.id] }, 'alien')).toMatchObject({ error: { code: 'forbidden' } })
+    expect(await call('tasks.move', { ...taskParams(task.id), column: 'review', orderedIds: [task.id, own.id] }, 'column')).toMatchObject({ error: { code: 'conflict' } })
+    expect(await call('tasks.move', { ...taskParams(task.id), column: 'backlog', orderedIds: [task.id] }, 'stale')).toMatchObject({ error: { code: 'conflict' } })
+    expect(repo.getTask(task.id).column).toBe('backlog')
+    expect(repo.getTask(alien.id).column).toBe('backlog')
+  })
+  it('chat shares its synchronous busy rule and repeated send never creates another turn', async () => {
+    const params = { projectId: project.id, content: 'Hello' }
+    const first = await call('chat.send', params, 'chat')
+    expect(await call('chat.send', params, 'chat')).toEqual(first)
+    expect(await call('chat.send', params, 'another-chat')).toMatchObject({ error: { code: 'busy' } })
+    expect(chatHistory(project.id).messages).toHaveLength(2)
+    const messageId = chatHistory(project.id).activeMessageId!
+    await call('chat.cancel', { projectId: project.id, messageId }, 'cancel-chat')
+    expect(chatHistory(project.id).activeMessageId).toBeNull()
+  })
+})

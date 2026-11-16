@@ -62,16 +62,20 @@ export function createProject(name: string, path: string): Project {
     createdAt: Date.now()
   }
   getDb().insert(projects).values(project).run()
+  emit.projectChanged?.(project)
   return project
 }
 
 export function updateProject(id: string, patch: { name?: string; settings?: ProjectSettings }): Project {
   getDb().update(projects).set(patch).where(eq(projects.id, id)).run()
-  return getProject(id)
+  const project = getProject(id)
+  emit.projectChanged?.(project)
+  return project
 }
 
 export function removeProject(id: string): void {
   getDb().delete(projects).where(eq(projects.id, id)).run()
+  emit.projectRemoved?.(id)
 }
 
 // ---------- tasks ----------

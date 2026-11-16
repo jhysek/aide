@@ -68,7 +68,56 @@ export const chatMessages = sqliteTable('chat_messages', {
   index('chat_status').on(table.status)
 ])
 
+export const remoteDevices = sqliteTable('remote_devices', {
+  id: text('id').primaryKey(),
+  name: text('name').notNull(),
+  canRead: integer('can_read', { mode: 'boolean' }).notNull(),
+  canControl: integer('can_control', { mode: 'boolean' }).notNull(),
+  projectIds: text('project_ids', { mode: 'json' }).$type<string[] | null>(),
+  revokedAt: integer('revoked_at'),
+  createdAt: integer('created_at').notNull()
+})
+
+export const remoteCommands = sqliteTable('remote_commands', {
+  commandId: text('command_id').notNull(),
+  deviceId: text('device_id').notNull(),
+  op: text('op').notNull(),
+  paramsHash: text('params_hash').notNull(),
+  projectId: text('project_id'),
+  taskId: text('task_id'),
+  status: text('status').$type<import('@shared/remote').CommandStatus>().notNull(),
+  result: text('result', { mode: 'json' }).$type<unknown>(),
+  error: text('error', { mode: 'json' }).$type<import('@shared/remote').RemoteError | null>(),
+  createdAt: integer('created_at').notNull(),
+  completedAt: integer('completed_at')
+}, (table) => [uniqueIndex('remote_device_command').on(table.deviceId, table.commandId)])
+
 export const DDL = `
+CREATE TABLE IF NOT EXISTS remote_devices (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  can_read INTEGER NOT NULL,
+  can_control INTEGER NOT NULL,
+  project_ids TEXT,
+  revoked_at INTEGER,
+  created_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS remote_commands (
+  command_id TEXT NOT NULL,
+  device_id TEXT NOT NULL,
+  op TEXT NOT NULL,
+  params_hash TEXT NOT NULL,
+  project_id TEXT,
+  task_id TEXT,
+  status TEXT NOT NULL,
+  result TEXT,
+  error TEXT,
+  created_at INTEGER NOT NULL,
+  completed_at INTEGER
+);
+CREATE UNIQUE INDEX IF NOT EXISTS remote_device_command ON remote_commands(device_id, command_id);
+CREATE INDEX IF NOT EXISTS remote_command_completed ON remote_commands(completed_at);
+
 CREATE TABLE IF NOT EXISTS projects (
   id TEXT PRIMARY KEY,
   name TEXT NOT NULL,

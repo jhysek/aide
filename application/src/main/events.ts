@@ -1,19 +1,55 @@
-import { BrowserWindow } from 'electron'
-import { IPC } from '@shared/api'
-import type { ChatMessage, Run, RunEvent, Task } from '@shared/types'
+import { randomUUID } from 'node:crypto'
+import { eq } from 'drizzle-orm'
+import type { AideEvent, EventPayloads, EventReplay } from '@shared/remote'
+import { getDb, schema } from './db'
 
-function send(channel: string, payload: unknown): void {
-  for (const win of BrowserWindow.getAllWindows()) {
-    if (!win.isDestroyed()) win.webContents.send(channel, payload)
+export const epoch = randomUUID()
+export const EVENT_BUFFER_SIZE = 2000
+let seq = 0
+// Only evicted replayable events make a cursor incomplete. Local events leave
+// intentional holes in the sequence and must not advance this watermark.
+let evictedThrough = 0
+const buffer: AideEvent[] = []
+const listeners = new Set<(event: AideEvent) => void>()
+export const currentSeq = (): number => seq
+
+export function subscribe(listener: (event: AideEvent) => void): () => void {
+  listeners.add(listener)
+  return () => { listeners.delete(listener) }
+}
+
+export function eventsSince(sinceSeq: number, sessionId: string = epoch): EventReplay {
+  if (sessionId !== epoch || !Number.isSafeInteger(sinceSeq) || sinceSeq < 0 || sinceSeq > seq || sinceSeq < evictedThrough) {
+    return { epoch, seq, gap: true }
+  }
+  return { epoch, seq, gap: false, events: structuredClone(buffer.filter((event) => event.seq > sinceSeq)) }
+}
+
+function projectForTask(taskId: string): string | undefined {
+  return getDb().select({ projectId: schema.tasks.projectId }).from(schema.tasks).where(eq(schema.tasks.id, taskId)).get()?.projectId
+}
+
+function publish<K extends keyof EventPayloads>(type: K, payload: EventPayloads[K], projectId?: string, localOnly = false): void {
+  const event = { seq: ++seq, type, payload, projectId, localOnly } as AideEvent
+  if (!localOnly) {
+    buffer.push(structuredClone(event))
+    if (buffer.length > EVENT_BUFFER_SIZE) evictedThrough = buffer.shift()!.seq
+  }
+  for (const listener of listeners) {
+    // A disconnected transport/window must not turn a committed DB mutation into a failure.
+    // Terminal payloads contain only primitives; avoid structuredClone on this hot path.
+    try { listener(localOnly ? { ...event, payload: { ...event.payload } } as AideEvent : structuredClone(event)) } catch (error) { console.error('Event listener failed', error) }
   }
 }
 
 export const emit = {
-  chatChanged: (message: ChatMessage) => send(IPC.evChatChanged, message),
-  taskChanged: (task: Task) => send(IPC.evTaskChanged, task),
-  taskRemoved: (id: string, projectId: string) => send(IPC.evTaskRemoved, { id, projectId }),
-  runEvent: (ev: RunEvent & { taskId: string }) => send(IPC.evRunEvent, ev),
-  runChanged: (run: Run) => send(IPC.evRunChanged, run),
-  terminalData: (id: string, data: string) => send(IPC.evTerminalData, { id, data }),
-  terminalExit: (id: string, code: number) => send(IPC.evTerminalExit, { id, code })
+  projectChanged: (project: EventPayloads['projectChanged']) => publish('projectChanged', project, project.id),
+  projectRemoved: (id: string) => publish('projectRemoved', { id }, id),
+  chatChanged: (message: EventPayloads['chatChanged']) => publish('chatChanged', message, message.projectId),
+  taskChanged: (task: EventPayloads['taskChanged']) => publish('taskChanged', task, task.projectId),
+  taskRemoved: (id: string, projectId: string) => publish('taskRemoved', { id, projectId }, projectId),
+  runEvent: (ev: EventPayloads['runEvent']) => publish('runEvent', ev, projectForTask(ev.taskId)),
+  runChanged: (run: EventPayloads['runChanged']) => publish('runChanged', run, projectForTask(run.taskId)),
+  terminalData: (id: string, data: string) => publish('terminalData', { id, data }, undefined, true),
+  terminalExit: (id: string, code: number) => publish('terminalExit', { id, code }, undefined, true)
 }
