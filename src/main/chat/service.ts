@@ -7,6 +7,7 @@ import { loadProjectContext, projectInstructions } from '../orchestration/contex
 import * as repo from '../repo'
 import { emit } from '../events'
 import { buildChatPrompt, CHAT_RESPONSE_SCHEMA, validateChatResponse } from './prompt'
+import { watchWorkspaceGit } from '../orchestration/workspace'
 
 interface ActiveTurn {
   messageId: string
@@ -56,12 +57,14 @@ function activityForEvent(event: AgentEvent): Omit<ChatActivity, 'ts'> | null {
 async function execute(project: Project, turn: ActiveTurn): Promise<void> {
   const current = () => active.get(project.id) === turn
   let lastActivity = ''
+  let checkWorkspaceGit = () => null as string | null
   try {
     if (!current()) return
     const context = await loadProjectContext(project.path)
     if (!current()) return
     const agent = project.settings.chatAgent ?? project.settings.agents.orchestrator
     const prompt = buildChatPrompt(project, repo.listTasks(project.id), repo.listChatMessages(project.id))
+    checkWorkspaceGit = watchWorkspaceGit(project.path)
     turn.process = getAdapter(agent.provider).run({
       cwd: project.path, model: agent.model, prompt,
       systemAppend: projectInstructions(agent.provider, context, project.path).slice(0, 32_000),
@@ -90,6 +93,8 @@ async function execute(project: Project, turn: ActiveTurn): Promise<void> {
   } catch (error) {
     if (current()) publish(repo.endChatTurn(turn.messageId, 'failed', String(error instanceof Error ? error.message : error).slice(0, 4000)))
   } finally {
+    const warning = checkWorkspaceGit()
+    if (warning) publish(repo.addChatActivity(turn.messageId, { kind: 'error', text: warning, ts: Date.now() }, true))
     if (current()) active.delete(project.id)
   }
 }

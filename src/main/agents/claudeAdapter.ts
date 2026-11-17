@@ -14,7 +14,7 @@ export const claudeAdapter: AgentAdapter = {
       args.push('--tools', tools, '--permission-mode', 'dontAsk')
       if (opts.webSearch) args.push('--allowedTools', tools)
     } else {
-      // Workers run in an isolated git worktree. Auto mode lets them edit and run commands
+      // Workers edit a task worktree or workspace files. Auto mode lets them edit and run commands
       // without prompting, while a classifier still blocks risky actions.
       args.push('--permission-mode', 'auto')
     }

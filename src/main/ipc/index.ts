@@ -33,7 +33,6 @@ export function registerIpc(): void {
   handle(IPC.projectsUpdate, projects.update)
   handle(IPC.projectsRemove, projects.remove)
   handle(IPC.projectsContext, projects.context)
-  handle(IPC.projectsInitGit, projects.initGit)
   handle(IPC.projectsSearchFiles, projects.searchFiles)
   handle(IPC.models, models)
   handle(IPC.usage, usage)

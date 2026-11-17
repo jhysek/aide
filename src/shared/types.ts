@@ -1,5 +1,8 @@
 export type Provider = 'claude' | 'codex'
 
+/** Loose files in a project folder that is not itself a repository. */
+export const WORKSPACE_TARGET = '@workspace'
+
 export type Column = 'backlog' | 'in_progress' | 'review' | 'done'
 export const COLUMNS: { id: Column; title: string }[] = [
   { id: 'backlog', title: 'Backlog' },
@@ -180,7 +183,7 @@ export interface Task {
   statusText: string | null
   order: number
   /**
-   * Git repo the task works in, relative to the project folder ('.' = the project itself).
+   * Git repo relative to the project folder ('.' = root repo), or WORKSPACE_TARGET for loose files.
    * Null until the task first runs; in a folder of several repos the orchestrator picks it.
    */
   repo: string | null

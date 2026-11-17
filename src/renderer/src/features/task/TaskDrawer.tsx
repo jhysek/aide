@@ -22,7 +22,7 @@ import { Button, Dialog, ProviderDot, RunStateBadge } from '@/components/ui'
 import { FileMentionTextarea } from '@/components/FileMentionTextarea'
 import { AttachButton, filesToUploads, ThumbStrip, useImageDropHandlers, usePendingImages } from '@/components/ImageAttachments'
 import { useStore } from '@/store/useStore'
-import type { DiffSummary, Task } from '@shared/types'
+import { WORKSPACE_TARGET, type DiffSummary, type Task } from '@shared/types'
 import { Timeline } from './Timeline'
 import { DiffView } from './DiffView'
 import { ConflictPanel } from './ConflictPanel'
@@ -173,9 +173,9 @@ function DrawerContent({ task, expanded }: { task: Task; expanded: boolean }) {
             <span className="rounded-md border border-line px-1.5 py-0.5">{COLUMN_LABEL[task.column]}</span>
             {task.runState !== 'idle' && <RunStateBadge state={task.runState} />}
             {task.repo && task.repo !== '.' && (
-              <span className="flex shrink-0 items-center gap-1 font-mono text-faint" title={`Repository: ${task.repo}`}>
+              <span className="flex shrink-0 items-center gap-1 font-mono text-faint" title={task.repo === WORKSPACE_TARGET ? 'Workspace files outside repositories' : `Repository: ${task.repo}`}>
                 <FolderGit2 size={11} />
-                {task.repo}
+                {task.repo === WORKSPACE_TARGET ? 'Workspace (no git)' : task.repo}
               </span>
             )}
             {task.branch && (
@@ -257,6 +257,9 @@ function DrawerContent({ task, expanded }: { task: Task; expanded: boolean }) {
 
           {/* actions */}
           <div className="mt-3 flex flex-wrap items-center gap-1.5">
+            {!done && !running && task.repo === WORKSPACE_TARGET && task.column === 'review' && (
+              <Button variant="gradient" onClick={() => void window.aide.tasks.apply(task.id)}>Mark done</Button>
+            )}
             {!done && !running && (task.column === 'review' ? !!task.worktreePath : hasChanges) && (
               <Button variant="gradient" onClick={() => set({ applyTaskId: task.id })}>
                 <ArrowUpRight size={14} /> Apply to main

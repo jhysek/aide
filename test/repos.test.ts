@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process'
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
@@ -90,6 +90,23 @@ describe('repoStatus', () => {
 })
 
 describe('stage / commit / push', () => {
+  it('refuses git operations in a plain workspace even when its parent is a repository', async () => {
+    init(tmp)
+    commitFile(tmp)
+    const root = join(tmp, 'workspace')
+    mkdirSync(root)
+    writeFileSync(join(root, 'docs.md'), 'Keep outside git')
+    expect((await repoStatus(root)).error).toBeTruthy()
+    await expect(stage(root, 'all')).rejects.toThrow('not a git repository root')
+    await expect(unstage(root, 'all')).rejects.toThrow('not a git repository root')
+    await expect(fileDiff(root)).rejects.toThrow('not a git repository root')
+    await expect(commit(root, 'docs')).rejects.toThrow('not a git repository root')
+    expect((await push(root)).ok).toBe(false)
+    expect((await deploy('project', '.', root, 'touch should-not-exist')).ok).toBe(false)
+    expect(existsSync(join(root, 'should-not-exist'))).toBe(false)
+    expect(sh(tmp, 'diff', '--cached')).toBe('')
+    expect(existsSync(join(root, '.git'))).toBe(false)
+  })
   it('stages, unstages, diffs and commits', async () => {
     init(tmp)
     commitFile(tmp)

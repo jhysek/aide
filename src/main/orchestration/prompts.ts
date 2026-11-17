@@ -1,9 +1,10 @@
 import { existsSync, readdirSync } from 'node:fs'
 import { join } from 'node:path'
-import { TIERS, type AgentConfig, type DispatchPlan, type RepoAssignment, type Task, type Tier } from '@shared/types'
+import { TIERS, WORKSPACE_TARGET, type AgentConfig, type DispatchPlan, type RepoAssignment, type Task, type Tier } from '@shared/types'
 import { getRepoDescription } from '@shared/repoDescriptions'
 import type { RepoOverview } from '../git/repos'
 import { projectPath } from '../git/paths'
+import { WORKSPACE_RULE } from './workspace'
 
 export type { DispatchPlan, RepoAssignment } from '@shared/types'
 
@@ -105,10 +106,16 @@ export interface RepoContext {
 }
 
 function repoBlock(ctx?: RepoContext | null): string {
+  if (ctx?.repo === WORKSPACE_TARGET) return `\n<workspace>
+${WORKSPACE_RULE}
+Work only on files outside every repository, directly in this workspace. Changes stay in place; there is no git worktree, commit or merge for this task. List changed file paths in your final summary so the reviewer can inspect them directly.
+Do not modify files inside these repository subfolders (including hidden repositories): ${ctx.others.join(', ') || '(none)'}.
+Do not create repositories or .git metadata anywhere; new repositories are prepared separately by aIDE. Do not follow symlinks into repositories or outside the workspace.
+</workspace>\n`
   if (!ctx || !ctx.repo || ctx.repo === '.') return ''
   const others = ctx.others.filter((o) => o !== ctx.repo)
   return `\n<repository>
-You work only in repository \`${ctx.repo}\` (a subfolder of the project folder). Your worktree is a checkout of that repository on branch \`${ctx.branch ?? 'unknown'}\`; everything you change is committed there and later merged into that repository's main branch. ${others.length ? `Other repositories in this project (${others.join(', ')}) are changed in separate tasks or not at all` : 'There are no other repositories in this project to change'} — do not try to edit them or reach outside your worktree.${ctx.isNew ? '\nThis repository was just created for this task and is empty (one initial commit, no remote). Set up the whole project structure yourself.' : ''}
+You work only in repository \`${ctx.repo}\` (a subfolder of the project folder). Your worktree is a checkout of that repository on branch \`${ctx.branch ?? 'unknown'}\`; everything you change is committed there and later merged into that repository's main branch. ${others.length ? `Other repositories in this project (${others.join(', ')}) are changed in separate tasks or not at all` : 'There are no other repositories in this project to change'} — do not try to edit them or reach outside your worktree. Never run git init or create .git in the project folder or create nested repositories in this worktree.${ctx.isNew ? '\nThis repository was just created for this task and is empty (one initial commit, no remote). Set up the whole project structure yourself.' : ''}
 </repository>\n`
 }
 
@@ -144,9 +151,10 @@ ${ORCHESTRATOR_ASK}`
 }
 
 export function workerPrompt(task: Task, plan: OrchestratorPlan | null, feedback?: string, feedbackImages?: string[], repoCtx?: RepoContext | null, repoDescription?: RepoDescription | null): string {
-  return `You are a coding agent working in a dedicated git worktree for this task.
+  return `${repoCtx?.repo === WORKSPACE_TARGET ? 'You are a coding agent editing workspace files in place. Do not use git; changes are reviewed directly from the files.' : `You are a coding agent working in a dedicated git worktree for this task.
 Make the changes directly in the files. Do not commit, do not switch branches, and do not
-push. Your changes are committed automatically and then reviewed.
+push. Your changes are committed automatically and then reviewed.`}
+Never create .git metadata or run git init in the project folder or outside the assigned repository, including nested repositories in the worktree.
 ${repoBlock(repoCtx)}
 ${taskBlock(task)}${repoDescriptionBlock(repoDescription)}${followup(feedback, feedbackImages)}
 ${plan ? `\n<plan from="orchestrator">\n${plan.instructions}\n</plan>\n` : ''}
@@ -159,7 +167,7 @@ When you are done, reply with a short summary of what you changed and how you ve
 export function switchedProviderPrompt(task: Task, prompt: string, repoCtx?: RepoContext | null, repoDescription?: RepoDescription | null): string {
   return `${workerPrompt(task, null, undefined, undefined, repoCtx, repoDescription)}
 
-Note: a different agent already started on this task. Its work is committed in this worktree; check \`git log\` and \`git diff\` to see what exists before continuing.
+Note: a different agent already started on this task. ${repoCtx?.repo === WORKSPACE_TARGET ? 'Its changes are already in the workspace; inspect the files before continuing.' : 'Its work is committed in this worktree; check `git log` and `git diff` to see what exists before continuing.'}
 
 ${prompt}`
 }
@@ -240,7 +248,7 @@ export function reviewerPrompt(
 ): string {
   const clipped = diff.length > MAX_DIFF ? `${diff.slice(0, MAX_DIFF)}\n… (diff truncated; read the files for the rest)` : diff
   return `You are a senior code reviewer. Review the changes a worker made for the task below.
-You can read files in the repository (this is the task's worktree) for context.
+${repoCtx?.repo === WORKSPACE_TARGET ? 'Inspect the workspace files directly against the task and worker summary. There is no git diff. Do not require git history, commits or a worktree.' : "You can read files in the repository (this is the task's worktree) for context."}
 ${repoBlock(repoCtx)}
 ${taskBlock(task)}${repoDescriptionBlock(repoDescription)}${followup(feedback, feedbackImages)}
 ${applied ? '\nThe original task is already on main; this diff only contains the follow-up changes. Review it against the follow-up request.\n' : ''}
@@ -268,11 +276,11 @@ export function dispatchSchema() {
       summary: { type: 'string', description: 'One sentence: what will be done across the repositories.' },
       assignments: {
         type: 'array',
-        description: 'One entry per repository that needs changes.',
+        description: 'One entry per repository that needs changes, plus @workspace for files outside all repositories.',
         items: {
           type: 'object',
           properties: {
-            repo: { type: 'string', description: 'Path of an existing repository from the list, or of the new repository to create.' },
+            repo: { type: 'string', description: 'Path of an existing repository, @workspace for loose workspace files, or path of the new repository to create.' },
             newRepo: { type: 'boolean', description: 'true only when this assignment creates a new repository.' },
             title: { type: 'string', description: 'Short task title for this repository (max ~8 words).' },
             tier: { type: 'string', enum: TIERS.map((t) => t.id) },
@@ -310,6 +318,9 @@ these git repositories (paths relative to the current directory):
 ${repos.length ? repos.map((r) => overviewLine(r, descriptions)).join('\n') : '(none: the project folder contains no repository yet)'}
 </repositories>
 Hidden repositories are deliberately left out of this list and must not be changed.
+${WORKSPACE_RULE}
+
+Use "repo": "${WORKSPACE_TARGET}" with "newRepo": false for files in the project folder that belong to no repository, e.g. docs/ or notes. The worker edits them in place without git isolation and must not touch files inside any repository subfolder. This target is available even when there are no repositories. A task may combine repository assignments with one workspace assignment. Assign loose files here unless the user wants a new repository.
 
 Find out which of them this task needs to change. Use the repository descriptions above
 (written by the user) first, then the project instructions (AGENTS.md / CLAUDE.md) when they
@@ -362,7 +373,7 @@ export function repoTaskDescription(parent: Task, a: RepoAssignment, others: str
   return `${a.instructions.trim()}
 
 ---
-Part of "${parent.title}" (repository: ${a.repo}${a.newRepo ? ', new' : ''}).${others.length ? ` Other repositories (${others.join(', ')}) are changed in separate tasks.` : ''}
+Part of "${parent.title}" (${a.repo === WORKSPACE_TARGET ? 'workspace files, no git' : `repository: ${a.repo}${a.newRepo ? ', new' : ''}`}).${others.length ? ` Other targets (${others.join(', ')}) are changed in separate tasks.` : ''}
 
 Original request:
 ${parent.description.trim() || parent.title}`
@@ -407,7 +418,9 @@ export function parseDispatch(
     const a = (raw ?? {}) as Partial<DispatchPlan['assignments'][number]>
     const repoPath = typeof a.repo === 'string' ? a.repo.trim().replace(/^(\.\/)+/, '').replace(/\/+$/, '') : ''
     if (seen.has(repoPath) || typeof a.instructions !== 'string' || !a.instructions.trim()) continue
-    const existing = repos.includes(repoPath)
+    const workspace = repoPath === WORKSPACE_TARGET
+    if (workspace && (a.newRepo === true || !opts.projectPath || existsSync(join(opts.projectPath, '.git')) || repos.includes('.'))) continue
+    const existing = workspace || repos.includes(repoPath)
     if (!existing && !(a.newRepo === true && validNewRepo(repoPath, repos, opts))) continue
     seen.add(repoPath)
     assignments.push({

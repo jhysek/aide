@@ -2,7 +2,8 @@ import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import type { ProjectContextFiles, Provider } from '@shared/types'
 import { scanRepos } from '../git/repos'
-import { isGitRepo } from '../git/worktrees'
+import { isRepositoryRoot } from '../git/worktrees'
+import { WORKSPACE_RULE } from './workspace'
 
 function readIfExists(path: string): string | null {
   try {
@@ -16,7 +17,7 @@ export async function loadProjectContext(projectPath: string, opts: { withRepos?
   return {
     claudeMd: readIfExists(join(projectPath, 'CLAUDE.md')),
     agentsMd: readIfExists(join(projectPath, 'AGENTS.md')),
-    isGitRepo: await isGitRepo(projectPath),
+    isGitRepo: await isRepositoryRoot(projectPath),
     ...(opts.withRepos ? { repos: scanRepos(projectPath, opts.scanDepth) } : {})
   }
 }
@@ -48,6 +49,7 @@ export function projectInstructions(
     return parts
   }
   const sections: string[] = []
+  if (!(workspace ?? ctx).isGitRepo) sections.push(WORKSPACE_RULE)
   const repoFiles = files(ctx, !existsSync(join(cwd, provider === 'claude' ? 'CLAUDE.md' : 'AGENTS.md')))
   if (repoFiles.length) sections.push(`Project instructions from the repository root:\n\n${repoFiles.join('\n\n')}`)
   if (workspace) {

@@ -8,7 +8,6 @@ import { loadProjectContext } from '../orchestration/context'
 import { cancelTask } from '../orchestration/pipeline'
 import { listProjectFilesCached } from '../files/projectFiles'
 import { rankFiles } from '@shared/fileSearch'
-import { git } from '../git/worktrees'
 import { killTerminal } from '../terminal/ptyManager'
 import { cancelChat } from '../chat/service'
 
@@ -28,14 +27,6 @@ export const projects: Service<Omit<AideApi['projects'], 'create'>> = {
   context: (id: string) => {
     const project = repo.getProject(id)
     return loadProjectContext(project.path, { withRepos: true, scanDepth: repoScanDepth(project.settings) })
-  },
-  initGit: async (id: string) => {
-    const { path } = repo.getProject(id)
-    await git(path, ['init'])
-    await git(path, ['add', '-A'])
-    const email = (await git(path, ['config', 'user.email']).catch(() => '')).trim()
-    const identity = email ? [] : ['-c', 'user.name=aide', '-c', 'user.email=aide@localhost']
-    await git(path, [...identity, 'commit', '--allow-empty', '-m', 'Initial commit'])
   },
   searchFiles: async (id: string, query: string, limit = 50) => {
     const project = repo.getProject(id)

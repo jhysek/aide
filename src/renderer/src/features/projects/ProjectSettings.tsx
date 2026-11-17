@@ -202,20 +202,10 @@ function SettingsBody({ project, onClose }: { project: Project; onClose: () => v
               </span>
             </div>
           )}
-          {ctx && !ctx.isGitRepo && !(ctx.repos ?? []).some((r) => r !== '.') && (
-            <div className="mt-3 flex items-center gap-3 rounded-xl border border-waiting/30 bg-waiting/[0.07] p-3 text-[12px]">
-              <GitBranch size={15} className="text-waiting" />
-              <span className="flex-1 text-muted">This folder is not a git repository. Tasks run in git worktrees, so git is required.</span>
-              <Button
-                size="sm"
-                onClick={async () => {
-                  await window.aide.projects.initGit(project.id)
-                  toast.success('Git repository initialized')
-                  void loadCtx()
-                }}
-              >
-                Initialize git
-              </Button>
+          {ctx && !ctx.isGitRepo && (
+            <div className="mt-3 flex items-center gap-3 rounded-xl border border-line bg-raised/60 p-3 text-[12px]">
+              <GitBranch size={15} className="text-muted" />
+              <span className="flex-1 text-muted">This folder is a workspace, not a repository. Tasks can edit workspace files directly (for example docs/ or notes), or create new repositories in subfolders.</span>
             </div>
           )}
         </Section>

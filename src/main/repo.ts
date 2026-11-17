@@ -271,13 +271,13 @@ export function recordChatTurn(projectId: string, content: string, agent: AgentC
   })
 }
 
-export function addChatActivity(id: string, activity: ChatActivity): ChatMessage | undefined {
+export function addChatActivity(id: string, activity: ChatActivity, allowFinished = false): ChatMessage | undefined {
   const db = getDb()
   const message = db.select().from(chatMessages).where(eq(chatMessages.id, id)).get()
-  if (!message || message.status !== 'running') return
+  if (!message || (!allowFinished && message.status !== 'running')) return
   return db.update(chatMessages).set({
     activity: [...message.activity, activity].slice(-100), updatedAt: Date.now(), revision: message.revision + 1
-  }).where(and(eq(chatMessages.id, id), eq(chatMessages.status, 'running'))).returning().get()
+  }).where(and(eq(chatMessages.id, id), ...(allowFinished ? [] : [eq(chatMessages.status, 'running')]))).returning().get()
 }
 
 /** Task inserts and the completed reply commit together. Repeated/late completions are no-ops. */

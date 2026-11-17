@@ -7,7 +7,7 @@ import { cn } from '@/lib/cn'
 import { timeAgo } from '@/lib/format'
 import { Button, RunStateBadge } from '@/components/ui'
 import { useStore } from '@/store/useStore'
-import type { Task } from '@shared/types'
+import { WORKSPACE_TARGET, type Task } from '@shared/types'
 
 const stop = (e: React.PointerEvent | React.MouseEvent) => e.stopPropagation()
 
@@ -17,7 +17,7 @@ export const TaskCardView = forwardRef<
 >(function TaskCardView({ task, selected, overlay, dragging, className, ...props }, ref) {
   const set = useStore((s) => s.set)
   const running = task.runState === 'running'
-  const canApply = !!task.worktreePath && task.column === 'review' && !running
+  const canApply = (!!task.worktreePath || task.repo === WORKSPACE_TARGET) && task.column === 'review' && !running
 
   return (
     <div
@@ -68,8 +68,8 @@ export const TaskCardView = forwardRef<
       <div className="mt-2.5 flex items-center gap-2 text-[11px] text-faint">
         {task.runState !== 'idle' && <RunStateBadge state={task.runState} />}
         {task.repo && task.repo !== '.' && (
-          <span className="flex shrink-0 items-center gap-1 font-mono" title={`Repository: ${task.repo}`}>
-            <FolderGit2 size={11} /> {task.repo}
+          <span className="flex shrink-0 items-center gap-1 font-mono" title={task.repo === WORKSPACE_TARGET ? 'Workspace files outside repositories' : `Repository: ${task.repo}`}>
+            <FolderGit2 size={11} /> {task.repo === WORKSPACE_TARGET ? 'Workspace (no git)' : task.repo}
           </span>
         )}
         {task.branch && task.runState === 'idle' && (
@@ -93,10 +93,11 @@ export const TaskCardView = forwardRef<
             className="flex-1"
             onClick={(e) => {
               stop(e)
-              set({ applyTaskId: task.id })
+              if (task.repo === WORKSPACE_TARGET) void window.aide.tasks.apply(task.id)
+              else set({ applyTaskId: task.id })
             }}
           >
-            <ArrowUpRight size={13} /> Apply to main
+            <ArrowUpRight size={13} /> {task.repo === WORKSPACE_TARGET ? 'Mark done' : 'Apply to main'}
           </Button>
         </div>
       )}

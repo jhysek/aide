@@ -170,7 +170,7 @@ export function ReposView({ project }: { project: Project }) {
           {visibleRepos?.length === 0 && (
             <div className="rounded-xl border border-line bg-white/[0.02] p-5 text-[12.5px] leading-relaxed text-muted">
               No visible git repositories in <span className="font-mono text-fg">{project.path}</span> (searched {repoScanDepth(project.settings)} {repoScanDepth(project.settings) === 1 ? 'level' : 'levels'} deep; change the search depth or see hidden repos in Project settings → Repositories).
-              If the project folder itself should be a repo, initialize git from project settings, then press Rescan.
+              Tasks can edit workspace files directly or create a new repository in a subfolder.
               <div className="mt-3">
                 <Button size="sm" onClick={() => void rescan()}>
                   <Search size={12} /> Rescan

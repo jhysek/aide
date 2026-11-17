@@ -1,7 +1,7 @@
 import { existsSync } from 'node:fs'
 import { relative } from 'node:path'
 import { getRepoDescription } from '@shared/repoDescriptions'
-import { TIERS, repoScanDepth, type AgentConfig, type AgentEvent, type AgentRole, type Project, type Task, type Tier } from '@shared/types'
+import { TIERS, WORKSPACE_TARGET, repoScanDepth, type AgentConfig, type AgentEvent, type AgentRole, type Project, type Task, type Tier } from '@shared/types'
 import { fallbackAgent, isUsageLimitError } from '../agents/fallback'
 import { getAdapter } from '../agents/registry'
 import type { AgentProcess, AgentResult, AgentRunOptions } from '../agents/types'
@@ -16,6 +16,7 @@ import { pickWorker } from './routing'
 import { prepareRepository, RepositoryPreparationError } from './repositories'
 import { isBlankTitle } from './titleText'
 import { ensureTitle, isTitlePending } from './titles'
+import { watchWorkspaceGit } from './workspace'
 import {
   conflictPrompt,
   dispatchPrompt,
@@ -193,23 +194,30 @@ async function runOnce(
     }
   }
   setStatus(task.id, `${who} is ${role === 'reviewer' ? 'reviewing' : role === 'orchestrator' ? 'planning' : 'working'}…`)
-  const proc = getAdapter(agent.provider).run({ ...agentOpts, model: agent.model }, onEvent)
-  ctl.current = proc
-  ctl.currentRole = role
-  const res = await proc.result
-  ctl.current = null
-  ctl.currentRole = null
-  const interrupted = res.cancelled && ctl.interrupted && !ctl.cancelled
-  ctl.interrupted = false
-  repo.updateRun(run.id, {
-    status: res.cancelled ? 'cancelled' : res.isError ? 'failed' : 'succeeded',
-    endedAt: Date.now(),
-    exitCode: res.exitCode,
-    cliSessionId: res.sessionId ?? capturedSession
-  })
-  if (interrupted) return { res: { ...res, sessionId: res.sessionId ?? capturedSession }, runId: run.id, interrupted: true }
-  if (res.cancelled || ctl.cancelled) throw new CancelledError()
-  return { res, runId: run.id }
+  const root = repo.getProject(task.projectId).path
+  const checkWorkspaceGit = opts.cwd === root ? watchWorkspaceGit(root) : () => null
+  try {
+    const proc = getAdapter(agent.provider).run({ ...agentOpts, model: agent.model }, onEvent)
+    ctl.current = proc
+    ctl.currentRole = role
+    const res = await proc.result
+    ctl.current = null
+    ctl.currentRole = null
+    const interrupted = res.cancelled && ctl.interrupted && !ctl.cancelled
+    ctl.interrupted = false
+    repo.updateRun(run.id, {
+      status: res.cancelled ? 'cancelled' : res.isError ? 'failed' : 'succeeded',
+      endedAt: Date.now(),
+      exitCode: res.exitCode,
+      cliSessionId: res.sessionId ?? capturedSession
+    })
+    if (interrupted) return { res: { ...res, sessionId: res.sessionId ?? capturedSession }, runId: run.id, interrupted: true }
+    if (res.cancelled || ctl.cancelled) throw new CancelledError()
+    return { res, runId: run.id }
+  } finally {
+    const warning = checkWorkspaceGit()
+    if (warning) repo.addRunEvent(run.id, task.id, { type: 'system', text: warning })
+  }
 }
 
 function roleTitle(role: AgentRole): string {
@@ -334,17 +342,23 @@ async function runPipeline(ctl: Control, taskId: string, opts: StartOptions): Pr
       }
     }
 
-    const repoPath = repoRoot(project.path, task.repo)
-    if (task.worktreePath) projectPath(project.path, relative(project.path, task.worktreePath))
-    setStatus(taskId, 'Preparing worktree…')
-    const wt = await createWorktree(repoPath, task.id, task.title, { path: task.worktreePath, branch: task.branch })
-    task = repo.updateTask(taskId, { repo: task.repo, worktreePath: wt.path, branch: wt.branch })
-    const cwd = task.worktreePath!
+    const isWorkspace = task.repo === WORKSPACE_TARGET
+    if (isWorkspace && await isRepositoryRoot(project.path)) throw new Error('Workspace tasks require a project folder that is not a git repository. Files were kept.')
+    const repoPath = isWorkspace ? project.path : repoRoot(project.path, task.repo)
+    if (!isWorkspace) {
+      if (task.worktreePath) projectPath(project.path, relative(project.path, task.worktreePath))
+      setStatus(taskId, 'Preparing worktree…')
+      const wt = await createWorktree(repoPath, task.id, task.title, { path: task.worktreePath, branch: task.branch })
+      task = repo.updateTask(taskId, { repo: task.repo, worktreePath: wt.path, branch: wt.branch })
+    }
+    const cwd = isWorkspace ? project.path : task.worktreePath!
     if (!visibleRepos) {
       const t = await taskTargets(project.path, { hidden: project.settings.hiddenRepos ?? [], depth: repoScanDepth(project.settings) }).catch(() => null)
       visibleRepos = t?.kind === 'multi' ? t.repos : []
     }
-    const repoCtx: RepoContext | null = task.repo && task.repo !== '.'
+    const repoCtx: RepoContext | null = isWorkspace
+      ? { repo: WORKSPACE_TARGET, branch: null, others: [...new Set([...scanRepos(project.path, repoScanDepth(project.settings)), ...(project.settings.hiddenRepos ?? [])])] }
+      : task.repo && task.repo !== '.'
       ? { repo: task.repo, branch: task.branch, others: visibleRepos.filter((r) => r !== task.repo), isNew: createdRepo || (await isFreshRepo(repoPath)) }
       : null
     const repoDesc = { repo: task.repo || '.', text: getRepoDescription(project.settings.repoDescriptions, task.repo || '.') }
@@ -357,7 +371,7 @@ async function runPipeline(ctl: Control, taskId: string, opts: StartOptions): Pr
     let sessionId: string | null = null
 
     const previous = lastWorker(taskId, agents.workers)
-    if (opts.resolveConflicts) {
+    if (opts.resolveConflicts && !isWorkspace) {
       setStatus(taskId, 'Merging main into the worktree…')
       const conflicts = await mergeMainIntoWorktree(repoPath, cwd)
       if (!conflicts.length) {
@@ -414,7 +428,7 @@ async function runPipeline(ctl: Control, taskId: string, opts: StartOptions): Pr
 
     let fixes = 0
     for (;;) {
-      await assertWorktree(repoPath, cwd, task.branch)
+      if (!isWorkspace) await assertWorktree(repoPath, cwd, task.branch)
       const ran = await runAgent(ctl, task, 'worker', worker, {
         cwd,
         prompt,
@@ -430,8 +444,10 @@ async function runPipeline(ctl: Control, taskId: string, opts: StartOptions): Pr
       if (agentKey(ran.agent) !== agentKey(worker)) sessionId = null
       worker = ran.agent
       sessionId = res.sessionId ?? sessionId
-      await assertWorktree(repoPath, cwd, task.branch)
-      await commitAll(cwd, `aide: ${task.title}${fixes ? ` (fix ${fixes})` : ''}`)
+      if (!isWorkspace) {
+        await assertWorktree(repoPath, cwd, task.branch)
+        await commitAll(cwd, `aide: ${task.title}${fixes ? ` (fix ${fixes})` : ''}`)
+      }
 
       if (ran.interrupted || ctl.steering.length) {
         prompt = takeSteering()
@@ -444,8 +460,8 @@ async function runPipeline(ctl: Control, taskId: string, opts: StartOptions): Pr
         return
       }
 
-      const summary = await diffSummary(repoPath, cwd)
-      if (!summary.hasChanges) {
+      const summary = isWorkspace ? null : await diffSummary(repoPath, cwd)
+      if (summary && !summary.hasChanges) {
         finishWaiting(taskId, 'Worker finished without changing any files.')
         return
       }
@@ -454,7 +470,7 @@ async function runPipeline(ctl: Control, taskId: string, opts: StartOptions): Pr
       const review = parseReview(
         (await runAgent(ctl, task, 'reviewer', agents.reviewer, {
           cwd,
-          prompt: reviewerPrompt(task, await fullDiff(repoPath, cwd), res.finalText, opts.feedback, wasApplied, opts.feedbackImages, repoCtx, repoDesc),
+          prompt: reviewerPrompt(task, isWorkspace ? 'Workspace changes are already in place. Read the files directly; no git diff is available.' : await fullDiff(repoPath, cwd), res.finalText, opts.feedback, wasApplied, opts.feedbackImages, repoCtx, repoDesc),
           images,
           systemAppend: instructionsFor(agents.reviewer),
           systemAppendFor: instructionsFor,
@@ -469,7 +485,9 @@ async function runPipeline(ctl: Control, taskId: string, opts: StartOptions): Pr
         continue
       }
       if (review.verdict === 'approve') {
-        finishWaiting(taskId, `Reviewer approved: ${review.summary}`.slice(0, 200))
+        if (isWorkspace) {
+          repo.updateTask(taskId, { column: 'done', runState: 'idle', statusText: `Workspace changes are already in place. Reviewer approved: ${review.summary}`.slice(0, 300) })
+        } else finishWaiting(taskId, `Reviewer approved: ${review.summary}`.slice(0, 200))
         return
       }
       if (fixes >= maxReviewRounds) {

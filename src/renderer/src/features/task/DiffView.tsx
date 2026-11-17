@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from 'react'
 import { Loader2 } from 'lucide-react'
 import { cn } from '@/lib/cn'
-import type { Task } from '@shared/types'
+import { WORKSPACE_TARGET, type Task } from '@shared/types'
 
 export interface FileDiff {
   path: string
@@ -28,11 +28,16 @@ export function DiffView({ task }: { task: Task }) {
 
   useEffect(() => {
     setDiff(null)
+    if (task.repo === WORKSPACE_TARGET) return
     window.aide.tasks.diff(task.id).then(setDiff, () => setDiff(''))
     // refresh when the task changes state (e.g. a worker round finished)
-  }, [task.id, task.runState, task.column])
+  }, [task.id, task.repo, task.runState, task.column])
 
   const files = useMemo(() => (diff ? parse(diff) : []), [diff])
+
+  if (task.repo === WORKSPACE_TARGET) {
+    return <div className="flex h-32 items-center justify-center px-4 text-center text-[12px] text-faint">Workspace (no git). Files are edited in place; see the agent’s summary in Activity.</div>
+  }
 
   if (diff === null) {
     return (

@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { AgentEvent, Project } from '../src/shared/types'
@@ -16,6 +16,7 @@ import { getAdapter } from '../src/main/agents/registry'
 import { loadProjectContext } from '../src/main/orchestration/context'
 import { cancelAllChats, cancelChat, chatHistory, sendChat } from '../src/main/chat/service'
 import { buildChatPrompt, chatHistoryForPrompt, validateChatResponse } from '../src/main/chat/prompt'
+import { WORKSPACE_GIT_WARNING } from '../src/main/orchestration/workspace'
 
 function deferred<T>() {
   let resolve!: (value: T) => void
@@ -49,6 +50,21 @@ afterEach(() => {
 })
 
 describe('project chat lifecycle and persistence', () => {
+  it.each(['success', 'error', 'cancelled'] as const)('warns about root .git after a %s chat run without deleting metadata', async (outcome) => {
+    mkdirSync(project.path)
+    sendChat(project.id, 'Inspect the workspace')
+    await tick()
+    mkdirSync(join(project.path, '.git'))
+    writeFileSync(join(project.path, '.git', 'keep'), 'user data')
+    if (outcome === 'cancelled') cancelChat(project.id)
+    if (outcome === 'error') calls[0].result.reject(new Error('agent failed'))
+    else calls[0].result.resolve({ ...success({ reply: 'Done', tasks: [] }), cancelled: outcome === 'cancelled' })
+    await tick()
+    const message = chatHistory(project.id).messages.at(-1)!
+    expect(message.activity).toContainEqual(expect.objectContaining({ kind: 'error', text: WORKSPACE_GIT_WARNING }))
+    expect(existsSync(join(project.path, '.git', 'keep'))).toBe(true)
+  })
+
   it('persists a separate chat model per project and uses its provider and model for new turns', async () => {
     const agents = structuredClone(project.settings.agents)
     const selected = { provider: 'codex' as const, model: 'gpt-6.1-sol', label: 'Sol 6.1' }

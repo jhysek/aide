@@ -1,6 +1,6 @@
 import { existsSync, readdirSync, readFileSync } from 'node:fs'
 import { basename, join, resolve } from 'node:path'
-import { DEFAULT_REPO_SCAN_DEPTH, repoScanDepth, type RepoActionResult, type RepoFile, type RepoStatus } from '@shared/types'
+import { DEFAULT_REPO_SCAN_DEPTH, WORKSPACE_TARGET, repoScanDepth, type RepoActionResult, type RepoFile, type RepoStatus } from '@shared/types'
 import { GitError, commitArgs, git, isRepositoryRoot } from './worktrees'
 import { projectPath as resolveProjectPath } from './paths'
 import { terminalEnv } from '../env'
@@ -37,6 +37,7 @@ export function scanRepos(root: string, depth = DEFAULT_REPO_SCAN_DEPTH): string
 
 /** Legacy root bindings are valid only while the project still has its own Git metadata. */
 export function repoRoot(projectPath: string, repo: string | null): string {
+  if (repo === WORKSPACE_TARGET) throw new GitError('Workspace files have no git repository or worktree.')
   if ((!repo || repo === '.') && !existsSync(join(projectPath, '.git'))) {
     throw new GitError(`Resolve task repository failed in ${projectPath}: the project folder is not a git repository. Restore the original repository path or reattach the task to its repository and worktree; files and history were kept.`)
   }
@@ -123,7 +124,7 @@ export async function repoStatus(absPath: string, relPath = '.', exclude: string
     hasOrigin: false,
     files: []
   }
-  if (!existsSync(join(absPath, '.git'))) return { ...base, error: 'Not a git repository (anymore).' }
+  if (!(await isRepositoryRoot(absPath))) return { ...base, error: 'Not a git repository (anymore).' }
   try {
     const out = await git(absPath, ['--no-optional-locks', 'status', '--porcelain=v2', '--branch', '-z', '-uall'])
     const parts = out.split('\0')
@@ -179,13 +180,19 @@ const isNested = (path: string, nested: string[]) => nested.some((n) => path ===
 
 const all = (files: string[] | 'all') => files === 'all'
 
+async function requireRepository(abs: string): Promise<void> {
+  if (!(await isRepositoryRoot(abs))) throw new GitError(`Git operation refused in ${abs}: not a git repository root.`)
+}
+
 export async function stage(abs: string, files: string[] | 'all', exclude: string[] = []): Promise<void> {
+  await requireRepository(abs)
   // Nested repos must never be added as embedded gitlinks.
   if (all(files)) await git(abs, ['add', '-A', '--', '.', ...exclude.map((n) => `:(exclude)${n}`)])
   else if (files.length) await git(abs, ['add', '-A', '--', ...files])
 }
 
 export async function unstage(abs: string, files: string[] | 'all'): Promise<void> {
+  await requireRepository(abs)
   const paths = all(files) ? ['.'] : files
   if (!paths.length) return
   const hasCommits = await git(abs, ['rev-parse', '--verify', 'HEAD']).then(() => true, () => false)
@@ -194,6 +201,7 @@ export async function unstage(abs: string, files: string[] | 'all'): Promise<voi
 }
 
 export async function fileDiff(abs: string, opts: { file?: string; staged?: boolean; untracked?: boolean } = {}): Promise<string> {
+  await requireRepository(abs)
   const tail = opts.file ? ['--', opts.file] : []
   if (opts.untracked && opts.file) {
     try {
@@ -207,6 +215,7 @@ export async function fileDiff(abs: string, opts: { file?: string; staged?: bool
 }
 
 export async function commit(abs: string, message: string): Promise<RepoActionResult> {
+  await requireRepository(abs)
   if (!message.trim()) return { ok: false, message: 'Commit message is empty.' }
   const staged = await git(abs, ['diff', '--cached', '--name-only'])
   if (!staged.trim()) return { ok: false, message: 'Nothing is staged.' }
@@ -252,7 +261,7 @@ export async function deploy(projectId: string, repoPath: string, abs: string, c
   if (deployments.has(key)) return { ok: false, message: 'Deployment is already running for this repository.' }
   deployments.add(key)
   try {
-    if (!existsSync(join(abs, '.git'))) return { ok: false, message: 'Repository is unavailable or no longer a git repository.' }
+    if (!(await isRepositoryRoot(abs))) return { ok: false, message: 'Repository is unavailable or no longer a git repository.' }
     return await new Promise<RepoActionResult>((resolve) => {
       const child = spawn(process.env.SHELL || '/bin/zsh', ['-c', command], { cwd: abs, env: terminalEnv(), stdio: ['ignore', 'pipe', 'pipe'] })
       const limit = 1024 * 1024

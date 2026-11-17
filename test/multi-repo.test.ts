@@ -4,6 +4,8 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { AgentEvent, Project, RepoAssignment, Task } from '../src/shared/types'
+import { WORKSPACE_TARGET } from '../src/shared/types'
+import { IPC } from '../src/shared/api'
 import type { AgentResult, AgentRunOptions } from '../src/main/agents/types'
 
 vi.mock('../src/main/events', () => ({ emit: { taskChanged: vi.fn(), taskRemoved: vi.fn(), runChanged: vi.fn(), runEvent: vi.fn(), chatChanged: vi.fn() } }))
@@ -21,6 +23,8 @@ import { dispatchPrompt, parseDispatch } from '../src/main/orchestration/prompts
 import { tasks as taskService } from '../src/main/services/tasks'
 import { repos as repoService } from '../src/main/services/repos'
 import { createWorktree, validateWorktree } from '../src/main/git/worktrees'
+import { projects as projectService } from '../src/main/services/projects'
+import { WORKSPACE_GIT_WARNING, WORKSPACE_RULE } from '../src/main/orchestration/workspace'
 
 const sh = (cwd: string, ...args: string[]) => execFileSync('git', args, { cwd, encoding: 'utf8' }).trim()
 const initRepo = (dir: string) => {
@@ -40,6 +44,9 @@ let project: Project
 let calls: AgentRunOptions[]
 /** Answers of the fake orchestrator for a dispatch (multi-repo) prompt. */
 let dispatchAnswer: unknown
+let workerAction: ((opts: AgentRunOptions) => AgentResult) | undefined
+let dispatchAction: (() => void) | undefined
+let reviewAnswer: unknown
 
 beforeEach(() => {
   vi.clearAllMocks()
@@ -53,18 +60,28 @@ beforeEach(() => {
   initRepo(join(root, 'web'))
   project = repo.createProject('ws', root)
   calls = []
+  workerAction = undefined
+  dispatchAction = undefined
+  reviewAnswer = { verdict: 'approve', summary: 'fine', comments: [] }
   vi.mocked(getAdapter).mockImplementation(() => ({
     provider: 'claude',
     run(opts: AgentRunOptions, _event: (e: AgentEvent) => void) {
       calls.push(opts)
       const props = (opts.jsonSchema as any)?.properties ?? {}
       let result: AgentResult
-      if (props.assignments) result = ok(dispatchAnswer)
-      else if (props.verdict) result = ok({ verdict: 'approve', summary: 'fine', comments: [] })
+      if (props.assignments) { dispatchAction?.(); result = ok(dispatchAnswer) }
+      else if (props.verdict) result = ok(reviewAnswer)
       else if (props.tier) result = ok({ tier: 'light', workerIndex: 2, summary: 'plan', instructions: 'do it' })
       else {
-        writeFileSync(join(opts.cwd, 'change.txt'), `changed by worker in ${opts.cwd} (run ${calls.length})\n`)
-        result = ok(null, 'done')
+        if (workerAction) result = workerAction(opts)
+        else if (opts.cwd === root) {
+          mkdirSync(join(root, 'docs'), { recursive: true })
+          writeFileSync(join(root, 'docs', 'x.md'), 'Workspace documentation\n')
+          result = ok(null, 'Updated docs/x.md')
+        } else {
+          writeFileSync(join(opts.cwd, 'change.txt'), `changed by worker in ${opts.cwd} (run ${calls.length})\n`)
+          result = ok(null, 'done')
+        }
       }
       return { result: Promise.resolve(result), cancel: vi.fn() }
     }
@@ -121,6 +138,17 @@ describe('task targets', () => {
 })
 
 describe('parseDispatch', () => {
+  it('accepts workspace files only for a plain project folder and never as a new repo', () => {
+    const parse = (path: string | undefined, newRepo = false, repos = ['api', 'web']) => parseDispatch({
+      structured: { assignments: [assignment(WORKSPACE_TARGET, { newRepo })] }, finalText: ''
+    }, repos, { projectPath: path }).assignments
+    expect(parse(root)).toMatchObject([{ repo: WORKSPACE_TARGET, newRepo: false }])
+    expect(parse(root, true)).toEqual([])
+    expect(parse(join(root, 'api'))).toEqual([])
+    expect(parse(root, false, ['.'])).toEqual([])
+    expect(parse(undefined)).toEqual([])
+    expect(parse(root, false, [])).toHaveLength(1)
+  })
   it('keeps one assignment per known repo and normalizes paths and tiers', () => {
     const plan = parseDispatch({
       structured: {
@@ -197,6 +225,95 @@ describe('workspace instructions', () => {
     const codex = projectInstructions('codex', none, dir, ws)
     expect(codex).toContain('ws agents')
     expect(codex).toContain('ws claude')
+    expect(codex).toContain(WORKSPACE_RULE)
+    expect(projectInstructions('claude', ws, root)).toContain(WORKSPACE_RULE)
+    expect(projectInstructions('codex', none, dir)).not.toContain(WORKSPACE_RULE)
+  })
+})
+
+describe('workspace tasks', () => {
+  it('does not expose project-root git initialization', () => {
+    expect(projectService).not.toHaveProperty('initGit')
+    expect(IPC).not.toHaveProperty('projectsInitGit')
+    expect(Object.values(IPC)).not.toContain('projects:initGit')
+  })
+
+  it.each([0, 2])('dispatches, reviews and finishes workspace docs with %i repositories without creating root metadata', async (count) => {
+    if (!count) for (const path of ['api', 'web']) rmSync(join(root, path), { recursive: true })
+    else repo.updateProject(project.id, { settings: { ...project.settings, hiddenRepos: ['web'] } })
+    dispatchAnswer = { summary: 'Write docs', assignments: [assignment(WORKSPACE_TARGET)] }
+    const task = repo.createTask({ projectId: project.id, title: 'Write docs', description: 'Write docs/x.md outside any repo' })
+    startTask(task.id)
+    await settle()
+    expect(repo.getTask(task.id)).toMatchObject({ repo: WORKSPACE_TARGET, column: 'done', runState: 'idle', worktreePath: null, branch: null, appliedCommit: null })
+    expect(existsSync(join(root, '.git'))).toBe(false)
+    expect(readFileSync(join(root, 'docs', 'x.md'), 'utf8')).toBe('Workspace documentation\n')
+    expect(calls[0].prompt).toContain('"repo": "@workspace"')
+    expect(calls.every((c) => c.cwd === root && c.systemAppend?.includes(WORKSPACE_RULE))).toBe(true)
+    const worker = calls.find((c) => !c.readOnly)!
+    expect(worker.prompt).toContain('no git worktree, commit or merge')
+    if (count) expect(worker.prompt).toContain('api, web')
+    const review = calls.find((c) => (c.jsonSchema as any)?.properties?.verdict)!
+    expect(review.prompt).toContain('Inspect the workspace files directly')
+    expect(await taskService.diff(task.id)).toBe('')
+    expect(await taskService.diffSummary(task.id)).toMatchObject({ hasChanges: false })
+    expect(await taskService.conflicts(task.id)).toEqual({ withMain: [], inWorktree: [] })
+    expect(await taskService.resolveConflicts(task.id, 'agent')).toEqual({ conflicts: [] })
+    expect(await taskService.apply(task.id)).toMatchObject({ ok: true })
+    expect(await taskService.copyToMain(task.id)).toMatchObject({ ok: true, conflicts: [] })
+    await taskService.requestChanges(task.id, 'Update the docs')
+    await settle()
+    expect(repo.getTask(task.id).column).toBe('done')
+    expect(calls.filter((c) => !c.readOnly).at(-1)?.prompt).toContain('Update the docs')
+    await taskService.discard(task.id)
+    await taskService.remove(task.id)
+    expect(readFileSync(join(root, 'docs', 'x.md'), 'utf8')).toBe('Workspace documentation\n')
+    expect(existsSync(join(root, '.git'))).toBe(false)
+  })
+
+  it('splits repository and workspace work, keeping repository changes isolated', async () => {
+    dispatchAnswer = { summary: 'Code and docs', assignments: [assignment('api'), assignment(WORKSPACE_TARGET)] }
+    const parent = repo.createTask({ projectId: project.id, title: 'Code and docs', description: '' })
+    startTask(parent.id)
+    const children = (await settle()).filter((t) => t.parentId === parent.id)
+    expect(children).toHaveLength(2)
+    expect(children.find((t) => t.repo === WORKSPACE_TARGET)).toMatchObject({ column: 'done', runState: 'idle', worktreePath: null })
+    expect(children.find((t) => t.repo === 'api')).toMatchObject({ column: 'review', runState: 'waiting' })
+    expect(existsSync(join(root, 'api', 'change.txt'))).toBe(false)
+    expect(existsSync(join(root, 'docs', 'x.md'))).toBe(true)
+    expect(existsSync(join(root, '.git'))).toBe(false)
+  })
+
+  it('reviews workspace files again after requested fixes', async () => {
+    dispatchAnswer = { summary: 'docs', assignments: [assignment(WORKSPACE_TARGET)] }
+    reviewAnswer = { verdict: 'changes', summary: 'Add details', comments: ['Expand docs/x.md'] }
+    let workers = 0
+    workerAction = () => {
+      mkdirSync(join(root, 'docs'), { recursive: true })
+      writeFileSync(join(root, 'docs', 'x.md'), `Version ${++workers}`)
+      if (workers === 2) reviewAnswer = { verdict: 'approve', summary: 'fixed', comments: [] }
+      return ok(null, 'Updated docs/x.md')
+    }
+    const task = repo.createTask({ projectId: project.id, title: 'Docs', description: '' })
+    startTask(task.id)
+    await settle()
+    expect(workers).toBe(2)
+    expect(repo.getTask(task.id)).toMatchObject({ column: 'done', runState: 'idle' })
+    expect(readFileSync(join(root, 'docs', 'x.md'), 'utf8')).toBe('Version 2')
+    expect(existsSync(join(root, '.git'))).toBe(false)
+  })
+
+  it.each(['dispatch', 'worker'] as const)('warns when the %s agent creates root .git and preserves it', async (role) => {
+    dispatchAnswer = { summary: 'docs', assignments: [assignment(WORKSPACE_TARGET)] }
+    const createGit = () => sh(root, 'init', '-q', '-b', 'main')
+    if (role === 'dispatch') dispatchAction = createGit
+    else workerAction = () => { createGit(); return ok(null, 'done') }
+    const task = repo.createTask({ projectId: project.id, title: 'Docs', description: '' })
+    startTask(task.id)
+    await settle()
+    const events = repo.listRuns(task.id).flatMap((run) => repo.listRunEvents(run.id).map((entry) => entry.event))
+    expect(events).toContainEqual(expect.objectContaining({ type: 'system', text: WORKSPACE_GIT_WARNING }))
+    expect(existsSync(join(root, '.git', 'HEAD'))).toBe(true)
   })
 })
 

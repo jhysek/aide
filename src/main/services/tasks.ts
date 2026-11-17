@@ -4,7 +4,7 @@ import { relative } from 'node:path'
 import type { Service } from './types'
 import { fallbackTitle, generateTitle } from '../orchestration/titles'
 import { isBlankTitle } from '../orchestration/titleText'
-import { MAX_ATTACHMENTS_PER_TASK, type Column, type ImageUpload, type Task } from '@shared/types'
+import { MAX_ATTACHMENTS_PER_TASK, WORKSPACE_TARGET, type Column, type ImageUpload, type Task } from '@shared/types'
 import * as repo from '../repo'
 import { readAsDataUrl, removeAttachmentFile, removeTaskAttachments, saveImages, validateImages } from '../attachments'
 import { cancelTask, isRunning, startTask, steerTask } from '../orchestration/pipeline'
@@ -77,7 +77,7 @@ const operations: Service<Omit<AideApi['tasks'], 'start' | 'requestChanges' | 's
   remove: async (id: string) => {
     cancelTask(id)
     const task = repo.getTask(id)
-    if (task.worktreePath || task.branch) {
+    if (task.repo !== WORKSPACE_TARGET && (task.worktreePath || task.branch)) {
       try {
         await validateTaskWorktree(task)
         await removeWorktree(taskRepo(task), task.worktreePath, task.branch, true)
@@ -166,6 +166,7 @@ const operations: Service<Omit<AideApi['tasks'], 'start' | 'requestChanges' | 's
   },
   diffSummary: async (id: string) => {
     const task = repo.getTask(id)
+    if (task.repo === WORKSPACE_TARGET) return { files: [], insertions: 0, deletions: 0, hasChanges: false }
     if (!task.worktreePath) {
       if (task.appliedCommit) {
         return parseNumstat(await appliedDiff(taskRepo(task), task.appliedCommit, true))
@@ -177,6 +178,7 @@ const operations: Service<Omit<AideApi['tasks'], 'start' | 'requestChanges' | 's
   },
   diff: async (id: string) => {
     const task = repo.getTask(id)
+    if (task.repo === WORKSPACE_TARGET) return ''
     if (!task.worktreePath) {
       return task.appliedCommit ? appliedDiff(taskRepo(task), task.appliedCommit) : ''
     }
@@ -186,6 +188,10 @@ const operations: Service<Omit<AideApi['tasks'], 'start' | 'requestChanges' | 's
   apply: async (id: string, opts?: { stash?: boolean }) => {
     if (isRunning(id)) return { ok: false, reason: 'error', message: 'Agents are still working on this task. Stop them first.' }
     const task = repo.getTask(id)
+    if (task.repo === WORKSPACE_TARGET) {
+      repo.updateTask(id, { column: 'done', runState: 'idle', statusText: 'Changes are already in the workspace.' })
+      return { ok: true, commit: '' }
+    }
     const project = repo.getProject(task.projectId)
     if (!task.worktreePath || !task.branch) return { ok: false, reason: 'error', message: 'This task has no worktree.' }
     await validateTaskWorktree(task)
@@ -219,6 +225,7 @@ const operations: Service<Omit<AideApi['tasks'], 'start' | 'requestChanges' | 's
     const empty = { withMain: [] as string[], inWorktree: [] as string[] }
     try {
       const task = repo.getTask(id)
+      if (task.repo === WORKSPACE_TARGET) return empty
       if (!task.worktreePath || !task.branch) return empty
       await validateTaskWorktree(task)
       return await checkConflicts(taskRepo(task), task.worktreePath, task.branch)
@@ -229,6 +236,7 @@ const operations: Service<Omit<AideApi['tasks'], 'start' | 'requestChanges' | 's
   copyToMain: async (id: string, opts?: { stash?: boolean }) => {
     if (isRunning(id)) return { ok: false, reason: 'error', message: 'Agents are still working on this task. Stop them first.' }
     const task = repo.getTask(id)
+    if (task.repo === WORKSPACE_TARGET) return { ok: true, conflicts: [], warning: 'Changes are already in the workspace.' }
     if (!task.worktreePath || !task.branch) return { ok: false, reason: 'error', message: 'This task has no worktree.' }
     await validateTaskWorktree(task)
     const result = await copyToMain({
@@ -251,6 +259,7 @@ const operations: Service<Omit<AideApi['tasks'], 'start' | 'requestChanges' | 's
   },
   resolveConflicts: async (id: string, mode: 'agent' | 'manual') => {
     assertIdle(id)
+    if (repo.getTask(id).repo === WORKSPACE_TARGET) return { conflicts: [] }
     if (mode === 'agent') {
       startTask(id, { resolveConflicts: true })
       return { conflicts: [] }
@@ -271,11 +280,11 @@ const operations: Service<Omit<AideApi['tasks'], 'start' | 'requestChanges' | 's
     cancelTask(id)
     const task = repo.getTask(id)
     killTerminal(`worktree:${id}`)
-    if (task.worktreePath || task.branch) {
+    if (task.repo !== WORKSPACE_TARGET && (task.worktreePath || task.branch)) {
       await validateTaskWorktree(task)
       await removeWorktree(taskRepo(task), task.worktreePath, task.branch, true)
     }
-    repo.updateTask(id, { worktreePath: null, branch: null, runState: 'idle', statusText: 'Changes discarded' })
+    repo.updateTask(id, { worktreePath: null, branch: null, runState: 'idle', statusText: task.repo === WORKSPACE_TARGET ? 'Stopped. Workspace files were kept; edits are made in place.' : 'Changes discarded' })
   },
   runs: (id: string) => repo.listRuns(id),
   events: (runId: string) => repo.listRunEvents(runId)
@@ -307,7 +316,7 @@ function serialized<A extends [string, ...any[]], R>(fn: (...args: A) => R, writ
       repo.getProject(repo.getTask(args[0]).projectId)
       return fn(...args)
     }
-    return writesMain
+    return writesMain && repo.getTask(args[0]).repo !== WORKSPACE_TARGET
       ? withRepositoryLock(taskRepo(repo.getTask(args[0])), run)
       : run()
   })

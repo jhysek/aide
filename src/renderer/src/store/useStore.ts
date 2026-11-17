@@ -163,7 +163,7 @@ export const useStore = create<State>((set, get) => ({
     get().setActiveProject(project.id)
     const ctx = await api.projects.context(project.id)
     const found = (ctx.repos ?? []).filter((r) => r !== '.')
-    if (!ctx.isGitRepo && !found.length) toast.warning('Not a git repository', { description: 'Open project settings to initialize git. Tasks need it for worktrees.' })
+    if (!ctx.isGitRepo && !found.length) toast.info('Workspace folder', { description: 'Tasks can edit workspace files directly or create repositories in subfolders.' })
     else if (!ctx.isGitRepo) toast.success(`Found ${found.length} git ${found.length === 1 ? 'repository' : 'repositories'}`, { description: found.length > 1 ? 'The orchestrator picks which ones each task changes.' : found[0] })
   },
 
