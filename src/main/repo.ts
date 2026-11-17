@@ -110,15 +110,21 @@ export interface NewTask {
   parentId?: string | null
 }
 
-function insertTask(input: NewTask, db = getDb()): Task {
-  const now = Date.now()
-  const column = input.column ?? 'backlog'
+type DbOrTx = Pick<ReturnType<typeof getDb>, 'select' | 'update' | 'insert'>
+
+/** Order that places a task above every existing task in the column. */
+function topOrder(db: DbOrTx, projectId: string, column: Column): number {
   const siblings = db
     .select()
     .from(tasks)
-    .where(and(eq(tasks.projectId, input.projectId), eq(tasks.column, column)))
+    .where(and(eq(tasks.projectId, projectId), eq(tasks.column, column)))
     .all()
-  const minOrder = siblings.reduce((m, t) => Math.min(m, t.order), 0)
+  return siblings.reduce((m, t) => Math.min(m, t.order), 0) - 1
+}
+
+function insertTask(input: NewTask, db: DbOrTx = getDb()): Task {
+  const now = Date.now()
+  const column = input.column ?? 'backlog'
   const task: Task = {
     id: nanoid(10),
     projectId: input.projectId,
@@ -127,7 +133,7 @@ function insertTask(input: NewTask, db = getDb()): Task {
     column,
     runState: 'idle',
     statusText: null,
-    order: minOrder - 1, // new tasks go to the top
+    order: topOrder(db, input.projectId, column), // new tasks go to the top
     repo: input.repo ?? null,
     dispatchPlan: null,
     parentId: input.parentId ?? null,
@@ -152,7 +158,9 @@ export function createTask(input: NewTask): Task {
 export function splitTask(parentId: string, inputs: NewTask[], statusText: string): Task[] {
   const children = getDb().transaction((tx) => {
     const children = inputs.map((input) => insertTask(input, tx))
-    tx.update(tasks).set({ column: 'done', runState: 'idle', statusText, dispatchPlan: null, updatedAt: Date.now() }).where(eq(tasks.id, parentId)).run()
+    const parent = tx.select().from(tasks).where(eq(tasks.id, parentId)).get()
+    const order = parent && parent.column !== 'done' ? topOrder(tx, parent.projectId, 'done') : parent?.order
+    tx.update(tasks).set({ column: 'done', ...(order === undefined ? {} : { order }), runState: 'idle', statusText, dispatchPlan: null, updatedAt: Date.now() }).where(eq(tasks.id, parentId)).run()
     return children
   })
   for (const child of children) emit.taskChanged(child)
@@ -161,11 +169,15 @@ export function splitTask(parentId: string, inputs: NewTask[], statusText: strin
 }
 
 export function updateTask(id: string, patch: Partial<Omit<Task, 'id' | 'projectId' | 'createdAt'>>): Task {
-  getDb()
-    .update(tasks)
-    .set({ ...patch, updatedAt: Date.now() })
-    .where(eq(tasks.id, id))
-    .run()
+  getDb().transaction((tx) => {
+    const next = { ...patch, updatedAt: Date.now() }
+    if (patch.column === 'done' && patch.order === undefined) {
+      const current = tx.select().from(tasks).where(eq(tasks.id, id)).get()
+      // Newly finished tasks go to the top of Done; tasks already there keep their place.
+      if (current && current.column !== 'done') next.order = topOrder(tx, current.projectId, 'done')
+    }
+    tx.update(tasks).set(next).where(eq(tasks.id, id)).run()
+  })
   const task = getTask(id)
   emit.taskChanged(task)
   return task

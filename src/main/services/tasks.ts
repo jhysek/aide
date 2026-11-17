@@ -100,9 +100,11 @@ const operations: Service<Omit<AideApi['tasks'], 'start' | 'requestChanges' | 's
     if (expectedIds.size !== orderedIds.length || orderedIds.some((taskId) => !expectedIds.has(taskId))) {
       throw new ServiceError('conflict', 'Column has changed. Refresh the task order.')
     }
-    repo.reorderColumn(column, orderedIds)
+    // Done is newest first: a task arriving from another column goes on top wherever it was dropped.
+    const finalIds = column === 'done' && before.column !== 'done' ? [id, ...orderedIds.filter((x) => x !== id)] : orderedIds
+    repo.reorderColumn(column, finalIds)
     // All reordered cards must reach other clients as well.
-    for (const orderedId of orderedIds) if (orderedId !== id) repo.updateTask(orderedId, {})
+    for (const orderedId of finalIds) if (orderedId !== id) repo.updateTask(orderedId, {})
     const running = isRunning(id)
     if (column === before.column) return repo.updateTask(id, {})
 

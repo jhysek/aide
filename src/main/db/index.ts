@@ -21,6 +21,20 @@ export function initDb(userDataDir: string): DB {
   if (!cols.some((c) => c.name === 'repo')) sqlite.exec('ALTER TABLE tasks ADD COLUMN repo TEXT')
   if (!cols.some((c) => c.name === 'dispatch_plan')) sqlite.exec('ALTER TABLE tasks ADD COLUMN dispatch_plan TEXT')
   if (!cols.some((c) => c.name === 'parent_id')) sqlite.exec('ALTER TABLE tasks ADD COLUMN parent_id TEXT')
+  // One-off: Done is sorted newest first by `order`; renumber existing Done tasks that way.
+  if ((sqlite.pragma('user_version', { simple: true }) as number) < 1) {
+    sqlite.transaction(() => {
+      const rows = sqlite.prepare("SELECT id, project_id FROM tasks WHERE \"column\" = 'done' ORDER BY updated_at DESC, created_at DESC").all() as { id: string; project_id: string }[]
+      const next = new Map<string, number>()
+      const update = sqlite.prepare('UPDATE tasks SET "order" = ? WHERE id = ?')
+      for (const row of rows) {
+        const index = next.get(row.project_id) ?? 0
+        update.run(index, row.id)
+        next.set(row.project_id, index + 1)
+      }
+      sqlite.pragma('user_version = 1')
+    })()
+  }
   const deviceCols = sqlite.prepare('PRAGMA table_info(remote_devices)').all() as { name: string }[]
   for (const [name, type] of Object.entries({ public_key: 'TEXT', relay_url: 'TEXT', paired_at: 'INTEGER', last_seen_at: 'INTEGER', relay_revoke_pending: 'INTEGER NOT NULL DEFAULT 0', event_seq: 'INTEGER NOT NULL DEFAULT 0' })) {
     if (!deviceCols.some((c) => c.name === name)) sqlite.exec(`ALTER TABLE remote_devices ADD COLUMN ${name} ${type}`)

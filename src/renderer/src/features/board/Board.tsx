@@ -81,7 +81,8 @@ export function Board() {
       const fromItems = prev[from].filter((id) => id !== active.id)
       const toItems = [...prev[to]]
       const overIndex = toItems.indexOf(String(over.id))
-      toItems.splice(overIndex >= 0 ? overIndex : toItems.length, 0, String(active.id))
+      // Done is newest first: tasks entering it always land on top.
+      toItems.splice(to === 'done' ? 0 : overIndex >= 0 ? overIndex : toItems.length, 0, String(active.id))
       return { ...prev, [from]: fromItems, [to]: toItems }
     })
   }
@@ -100,7 +101,7 @@ export function Board() {
     if (!final || !to || !from || !over) return reset()
 
     const overId = String(over.id)
-    if (final[to].includes(overId) && overId !== id) {
+    if ((from === to || to !== 'done') && final[to].includes(overId) && overId !== id) {
       final = { ...final, [to]: arrayMove(final[to], final[to].indexOf(id), final[to].indexOf(overId)) }
     }
     const orderedIds = final[to]
