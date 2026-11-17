@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { mkdtempSync, mkdirSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { execFileSync } from 'node:child_process'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { eq } from 'drizzle-orm'
@@ -18,7 +19,7 @@ import { getDb, initDb, schema } from '../src/main/db'
 import * as repo from '../src/main/repo'
 import { initAttachments } from '../src/main/attachments'
 import { dispatch } from '../src/main/remote/dispatcher'
-import { operations } from '../src/main/remote/operations'
+import { operations, remoteRepoAction } from '../src/main/remote/operations'
 import { getSubscriptionUsage } from '../src/main/usage'
 import { paramsHash, lookupCommand } from '../src/main/remote/commands'
 import { registerDevice, revokeDevice } from '../src/main/remote/devices'
@@ -88,7 +89,7 @@ describe('remote allowlist and authorization', () => {
   it.each([null, [], {}, { deviceId: 123, op: 'projects.list', params: {} }, { deviceId: 'phone', op: 'projects.list', params: {}, extra: 1 }])('rejects a malformed envelope: %j', async (request) => {
     expect(await dispatch(request)).toMatchObject({ ok: false, error: { code: 'invalid_request' } })
   })
-  it.each(['missing', 'terminal.ensure', 'repos.push', 'projects.create', 'tasks.copyToMain', 'tasks.remove', 'repos.deploy', 'toString', '__proto__'])('does not expose %s', async (op) => {
+  it.each(['missing', 'terminal.ensure', 'projects.create', 'tasks.copyToMain', 'tasks.remove', 'toString', '__proto__'])('does not expose %s', async (op) => {
     expect(await call(op)).toMatchObject({ ok: false, error: { code: 'invalid_request' } })
   })
   it.each([
@@ -146,6 +147,43 @@ describe('remote allowlist and authorization', () => {
     expect(await call('repos.status', { projectId: project.id, repoPath: 'outside' })).toMatchObject({ error: { code: 'forbidden' } })
     expect(await call('repos.list', { projectId: project.id })).toMatchObject({ error: { code: 'forbidden' } })
     expect(() => repos.status(project.id, 'outside')).toThrow('outside')
+  })
+})
+
+describe('remote repo push and deploy', () => {
+  const params = () => ({ projectId: project.id, repoPath: '.' })
+  it.each(['repos.push', 'repos.deploy'])('%s is a control mutation needing a commandId, known repo and control permission', async (op) => {
+    expect(operations[op]).toMatchObject({ kind: 'mutation', permission: 'control' })
+    expect(await call(op, params(), 'c1', 'reader')).toMatchObject({ ok: false, error: { code: 'forbidden' } })
+    expect(await call(op, params())).toMatchObject({ ok: false })
+    expect(await call(op, { ...params(), repoPath: 'missing' }, 'c2')).toMatchObject({ ok: false, error: { code: 'not_found' } })
+    expect(await call(op, { ...params(), repoPath: '../other' }, 'c3')).toMatchObject({ ok: false, error: { code: 'forbidden' } })
+  })
+  it('reports a missing deploy command as a successful response with ok false', async () => {
+    expect(await call('repos.deploy', params(), 'd1')).toEqual({ ok: true, result: { ok: false, message: 'No deploy command configured.' } })
+  })
+  it('runs a configured deploy command and exposes it through commands.status', async () => {
+    execFileSync('git', ['init', '-q'], { cwd: project.path })
+    repo.updateProject(project.id, { settings: { ...repo.getProject(project.id).settings, deployCommands: { '.': 'echo hi' } } })
+    const response = await call('repos.deploy', params(), 'd2')
+    expect(response).toMatchObject({ ok: true, result: { ok: true, message: expect.stringContaining('hi') } })
+    expect(await call('commands.status', { commandId: 'd2' })).toMatchObject({ ok: true, result: { status: 'succeeded' } })
+  })
+  it('adds hasDeploy to repos.list without leaking the command', async () => {
+    const list = async () => (await call('repos.list', { projectId: project.id }) as { result: Array<{ hasDeploy: boolean }> }).result
+    expect(await list()).toMatchObject([{ hasDeploy: false }])
+    repo.updateProject(project.id, { settings: { ...repo.getProject(project.id).settings, deployCommands: { '.': 'echo secret' } } })
+    const after = await list()
+    expect(after).toMatchObject([{ hasDeploy: true }])
+    expect(JSON.stringify(after)).not.toContain('secret')
+  })
+  it('truncates long messages keeping the tail', async () => {
+    const long = 'a'.repeat(100_000) + 'END'
+    const out = await remoteRepoAction({ ok: true, message: long })
+    expect(out.message.startsWith('Earlier output truncated.\n')).toBe(true)
+    expect(out.message.endsWith('aaaEND')).toBe(true)
+    expect(out.message.length).toBe(64 * 1024 + 'Earlier output truncated.\n'.length)
+    expect(await remoteRepoAction({ ok: false, message: 'short' })).toEqual({ ok: false, message: 'short' })
   })
 })
 

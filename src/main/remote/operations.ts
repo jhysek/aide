@@ -10,6 +10,8 @@ import { commandStatus, lookupCommand } from './commands'
 import { snapshot, resume } from './sync'
 import { requireProject, type Device, type Permission } from './devices'
 import * as v from './validation'
+import { getDeployCommand } from '@shared/deployCommands'
+import type { RepoActionResult } from '@shared/types'
 import { closeRemoteTerminal, openRemoteTerminal, remoteTerminalId, requireTerminalAccess, resizeRemoteTerminal, writeRemoteTerminal } from './terminal'
 
 interface Context { device: Device }
@@ -52,8 +54,19 @@ const terminalInput: v.Validator<string> = (value) => {
   return value
 }
 
+const MAX_REMOTE_MESSAGE = 64 * 1024
+const TRUNCATION_PREFIX = 'Earlier output truncated.\n'
+/** Caps the message of a repo action result for the command ledger and relay, keeping the tail. */
+export async function remoteRepoAction(result: Promise<RepoActionResult> | RepoActionResult): Promise<RepoActionResult> {
+  const r = await result
+  const message = r.message ?? ''
+  if (message.length <= MAX_REMOTE_MESSAGE) return r
+  return { ...r, message: TRUNCATION_PREFIX + message.slice(-MAX_REMOTE_MESSAGE) }
+}
+
 /** Deliberate allowlist, independent of AideApi. Local dialogs, arbitrary shell,
- * deploy/push, destructive removal and project settings stay local. Terminal
+ * destructive removal and project settings stay local. Push and deploy are
+ * available to controlling devices for registered repositories only. Terminal
  * access is available to controlling devices only when explicitly enabled.
  */
 export const operations: Readonly<Record<string, Operation>> = Object.freeze({
@@ -77,9 +90,14 @@ export const operations: Readonly<Record<string, Operation>> = Object.freeze({
   }),
   'chat.history': operation('query', v.object(project), (p) => chat.history(p.projectId)),
   // Remote reads do not trigger discovery or modify project metadata.
-  'repos.list': operation('query', v.object(project), (p) => statusAll(p.projectId)),
+  'repos.list': operation('query', v.object(project), async (p) => {
+    const deployCommands = repo.getProject(p.projectId).settings.deployCommands
+    return (await statusAll(p.projectId)).map((status) => ({ ...status, hasDeploy: getDeployCommand(deployCommands, status.path).trim() !== '' }))
+  }),
   'repos.status': operation('query', v.object(repoParams), (p) => repos.status(p.projectId, p.repoPath), knownRepo),
   'repos.diff': operation('query', v.object({ ...repoParams, opts: v.optional(v.object({ file: v.optional(v.string(4096, true)), staged: v.optional(v.boolean), untracked: v.optional(v.boolean) })) }), (p) => repos.diff(p.projectId, p.repoPath, p.opts ?? {}), (p) => assertRepoFile(p.projectId, p.repoPath, p.opts?.file)),
+  'repos.push': operation('mutation', v.object(repoParams), (p) => remoteRepoAction(repos.push(p.projectId, p.repoPath)), knownRepo),
+  'repos.deploy': operation('mutation', v.object(repoParams), (p) => remoteRepoAction(repos.deploy(p.projectId, p.repoPath)), knownRepo),
   'sync.snapshot': operation('query', v.object({ projectId: v.optional(v.id) }), (p, { device }) => snapshot(device, p.projectId)),
   'sync.resume': operation('query', v.object({ epoch: v.id, sinceSeq: v.integer }), (p, { device }) => resume(device, p.epoch, p.sinceSeq)),
   'commands.status': operation('query', v.object({ commandId: v.id }), (p, { device }) => commandStatus(device.id, p.commandId), (p, { device }) => {
