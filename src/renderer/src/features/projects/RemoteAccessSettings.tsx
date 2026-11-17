@@ -85,6 +85,13 @@ export function RemoteAccessSettings({ onClose }: { onClose: () => void }) {
               Enable remote access
               <input type="checkbox" className="h-4 w-4 accent-accent" checked={settings.enabled} disabled={busy} onChange={(e) => void save({ ...settings, enabled: e.target.checked })} />
             </label>
+            <div className="space-y-1">
+              <label className="flex items-center justify-between gap-3 font-medium">
+                Allow terminal access from paired phones
+                <input type="checkbox" className="h-4 w-4 accent-accent" checked={settings.terminal} disabled={busy} onChange={(e) => void save({ ...settings, terminal: e.target.checked })} />
+              </label>
+              <p className="text-xs text-muted">Gives a full shell as your user in the project folder.</p>
+            </div>
             <div className="space-y-2">
               <Label>Relay service</Label>
               <Select aria-label="Relay service" value={draft.relay} disabled={busy} onChange={(relay) => setDraft({ ...draft, relay: relay as Settings['relay'] })}>

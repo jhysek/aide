@@ -2,6 +2,7 @@ import { eq } from 'drizzle-orm'
 import { getDb, schema } from '../db'
 import { ServiceError } from '../services/errors'
 import * as repo from '../repo'
+import { killRemoteTerminals } from './terminal'
 
 export type Device = typeof schema.remoteDevices.$inferSelect
 export type Permission = 'read' | 'control'
@@ -12,6 +13,7 @@ export function registerDevice(input: { id: string; name: string; canRead: boole
 }
 export function revokeDevice(id: string): void {
   getDb().update(schema.remoteDevices).set({ revokedAt: Date.now() }).where(eq(schema.remoteDevices.id, id)).run()
+  killRemoteTerminals({ deviceId: id })
 }
 export function lookupDevice(id: string): Device | undefined {
   return getDb().select().from(schema.remoteDevices).where(eq(schema.remoteDevices.id, id)).get()

@@ -33,15 +33,22 @@ export function ensureTerminal(id: string, cwd: string): string {
   sessions.set(id, session)
 
   proc.onData((data) => {
+    if (sessions.get(id) !== session) return
     session.buffer += data
     if (session.buffer.length > MAX_BUFFER) session.buffer = session.buffer.slice(-MAX_BUFFER)
     emit.terminalData(id, data)
   })
   proc.onExit(({ exitCode }) => {
+    // A closed terminal can be reopened before the old process reports its exit.
+    if (sessions.has(id) && sessions.get(id) !== session) return
     sessions.delete(id)
     emit.terminalExit(id, exitCode)
   })
   return ''
+}
+
+export function hasTerminal(id: string): boolean {
+  return sessions.has(id)
 }
 
 export function writeTerminal(id: string, data: string): void {

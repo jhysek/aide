@@ -83,6 +83,53 @@ The phone matches the completed transfer by SHA-256 (base64url without padding),
 then parses its UTF-8 bytes into the original `RemoteResponse`. Above 25 MiB it
 receives `{ ok: false, error: { code: 'busy', message: 'Response too large.' } }`.
 
+## Optional remote terminal
+
+**Allow terminal access from paired phones** is off by default, including for
+settings saved by older versions. Enabling it gives controlling phones a full
+shell as the desktop user in an authorized project's folder. Disabling this
+setting or remote access kills all remote shells immediately. Removing a phone
+or project kills its shells; disconnecting a phone leaves them running.
+
+These interactive operations use the usual command/response envelopes, bypass
+the durable command ledger, and do not require `commandId`. Do not retry input
+as a durable mutation: repeated writes execute again.
+
+| Method | Params | Result |
+| --- | --- | --- |
+| `terminal.open` | `{ projectId, cols, rows }` | `{ terminalId, buffer, cwd, created }` |
+| `terminal.write` | `{ projectId, terminalId, data }` | `null` |
+| `terminal.resize` | `{ projectId, terminalId, cols, rows }` | `null` |
+| `terminal.close` | `{ projectId, terminalId }` | `null` |
+
+Dimensions are integers: columns 20–400 and rows 5–200. Input is 1–8192
+characters. IDs are server-derived as `remote:<deviceId>:<projectId>` and should
+be treated as opaque. Every call requires current control permission, project
+scope, and the terminal opt-in. Another device or project's terminal ID returns
+`forbidden`; disabled access returns `terminal_disabled` with message
+`Remote terminal is disabled in aIDE settings.` Missing shells return
+`not_found` for write/resize; close is idempotent.
+
+Opening an existing shell resizes it and returns `created: false`; otherwise it
+spawns in `project.path` with `created: true`. `buffer` contains the last 64 KiB
+of characters of scrollback. Reopen after reconnect to refresh scrollback.
+Only the owning phone receives the direct events below, using the bridge's
+persistent per-device sequence. They have no epoch/event wrapper and never
+enter the sync replay buffer:
+
+```ts
+{ kind: 'event', seq, name: 'terminal.output', data: { terminalId, data } }
+{ kind: 'event', seq, name: 'terminal.exit', data: { terminalId, code } }
+```
+
+Output is coalesced per terminal at most every 250 ms, with up to 32 KiB of
+characters per event. Larger flushes drain across successive ticks before exit
+is delivered. Pending output is capped at 256 KiB, keeping the tail prefixed
+with `\r\n[… output truncated …]\r\n`. Output is dropped while the phone has no
+session; the shell's local scrollback remains available on reopen.
+
+## State synchronization
+
 Live state events are scoped and independently encrypted for each phone:
 
 ```ts

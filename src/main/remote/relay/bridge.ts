@@ -7,6 +7,7 @@ import { desktopStatus } from '../desktopStatus'
 import { nextEventSeq, touchDevice } from './store'
 import type { AppMessage } from './vendor/protocol'
 import type { DesktopRelayClient } from './vendor/client'
+import { discardRemoteTerminalOutput } from '../terminal'
 
 export type BridgeClient = Pick<DesktopRelayClient, 'on' | 'sendApp' | 'sendTransfer' | 'hasSession'>
 export class RemoteBridge {
@@ -36,7 +37,7 @@ export class RemoteBridge {
   async event(id: string, name: string, data: unknown): Promise<boolean> {
     try {
       if (!this.allowed(id) || !this.client.hasSession(id)) return false
-      requireDevice(id, 'read')
+      requireDevice(id, name === 'terminal.output' || name === 'terminal.exit' ? 'control' : 'read')
       const seq = nextEventSeq(id)
       await this.client.sendApp(id, { kind: 'event', seq, name, data: JSON.parse(JSON.stringify(data)) } as AppMessage)
       return true
@@ -65,8 +66,9 @@ export class RemoteBridge {
     } else result = JSON.parse(bytes.toString())
     if (this.allowed(to)) await this.client.sendApp(to, { kind: 'response', requestId, result } as AppMessage)
   }
-  drop(id: string): void { this.subscriptions.get(id)?.(); this.subscriptions.delete(id) }
+  drop(id: string): void { this.subscriptions.get(id)?.(); this.subscriptions.delete(id); discardRemoteTerminalOutput(id) }
   disconnect(): void {
+    discardRemoteTerminalOutput()
     for (const id of this.subscriptions.keys()) this.drop(id)
     try { this.changed() } catch { /* Isolated UI callback. */ }
   }

@@ -9,10 +9,11 @@ import { commandStatus, lookupCommand } from './commands'
 import { snapshot, resume } from './sync'
 import { requireProject, type Device, type Permission } from './devices'
 import * as v from './validation'
+import { closeRemoteTerminal, openRemoteTerminal, remoteTerminalId, requireTerminalAccess, resizeRemoteTerminal, writeRemoteTerminal } from './terminal'
 
 interface Context { device: Device }
 export interface Operation {
-  kind: 'query' | 'mutation'
+  kind: 'query' | 'mutation' | 'interactive'
   permission: Permission
   validate: v.Validator<Record<string, unknown>>
   authorize: (params: any, context: Context) => void
@@ -35,11 +36,30 @@ const stash = v.optional(v.object({ stash: v.optional(v.boolean) }))
 const columns = v.enumeration(['backlog', 'in_progress', 'review', 'done'] as const)
 const repoParams = { ...project, repoPath: v.string(4096, true) }
 const knownRepo = (p: { projectId: string; repoPath: string }) => { resolveRepo(p.projectId, p.repoPath) }
+const dimension = (min: number, max: number): v.Validator<number> => (value) => {
+  const number = v.integer(value)
+  return number >= min && number <= max ? number : v.invalid('Invalid terminal dimensions.')
+}
+const size = { cols: dimension(20, 400), rows: dimension(5, 200) }
+const terminal = { ...project, terminalId: v.string(300, true) }
+const terminalAccess = (p: { projectId: string; terminalId?: string }, { device }: Context) => {
+  requireTerminalAccess()
+  if (p.terminalId !== undefined && p.terminalId !== remoteTerminalId(device.id, p.projectId)) throw new ServiceError('forbidden', 'Terminal belongs to another device or project.')
+}
+const terminalInput: v.Validator<string> = (value) => {
+  if (typeof value !== 'string' || value.length < 1 || value.length > 8192) v.invalid('Invalid terminal input.')
+  return value
+}
 
 /** Deliberate allowlist, independent of AideApi. Local dialogs, arbitrary shell,
- * terminal, deploy/push, destructive removal and project settings stay local.
+ * deploy/push, destructive removal and project settings stay local. Terminal
+ * access is available to controlling devices only when explicitly enabled.
  */
 export const operations: Readonly<Record<string, Operation>> = Object.freeze({
+  'terminal.open': operation('interactive', v.object({ ...project, ...size }), (p, { device }) => openRemoteTerminal(device.id, p.projectId, repo.getProject(p.projectId).path, p.cols, p.rows), terminalAccess),
+  'terminal.write': operation('interactive', v.object({ ...terminal, data: terminalInput }), (p) => writeRemoteTerminal(p.terminalId, p.data), terminalAccess),
+  'terminal.resize': operation('interactive', v.object({ ...terminal, ...size }), (p) => resizeRemoteTerminal(p.terminalId, p.cols, p.rows), terminalAccess),
+  'terminal.close': operation('interactive', v.object(terminal), (p) => closeRemoteTerminal(p.terminalId), terminalAccess),
   'desktop.status': operation('query', v.object({}), (_p, { device }) => desktopStatus(device)),
   'notifications.get': operation('query', v.object({ hint: v.id }), (p, { device }) => getNotification(device, p.hint)),
   'projects.list': operation('query', v.object({}), (_p, { device }) => snapshot(device).projects),

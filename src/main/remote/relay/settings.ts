@@ -1,6 +1,7 @@
 import { eq } from 'drizzle-orm'
 import type { RemoteAccessSettings } from '@shared/remoteAccess'
 import { getDb, schema } from '../../db'
+import { killRemoteTerminals } from '../terminal'
 
 export const DEFAULT_RELAY_URL = 'wss://relay.sidepreneur.dev/v1/ws'
 export function validateRelayUrl(value: unknown): string {
@@ -15,7 +16,7 @@ export function validateRelayUrl(value: unknown): string {
 export function validateSettings(value: unknown): RemoteAccessSettings {
   const s = value as RemoteAccessSettings
   if (!s || typeof s.enabled !== 'boolean' || !['default', 'custom'].includes(s.relay) || (s.customUrl !== null && typeof s.customUrl !== 'string')) throw Error('invalid_url')
-  const settings = { enabled: s.enabled, relay: s.relay, customUrl: s.customUrl ? validateRelayUrl(s.customUrl) : null }
+  const settings = { enabled: s.enabled, terminal: typeof s.terminal === 'boolean' ? s.terminal : false, relay: s.relay, customUrl: s.customUrl ? validateRelayUrl(s.customUrl) : null }
   relayUrl(settings)
   return settings
 }
@@ -24,10 +25,11 @@ export function relayUrl(settings: RemoteAccessSettings): string {
 }
 export function getSettings(): RemoteAccessSettings {
   const row = getDb().select().from(schema.appSettings).where(eq(schema.appSettings.key, 'remoteAccess')).get()
-  return row ? validateSettings(row.value) : { enabled: false, relay: 'default', customUrl: null }
+  return row ? validateSettings(row.value) : { enabled: false, terminal: false, relay: 'default', customUrl: null }
 }
 export function saveSettings(input: unknown): RemoteAccessSettings {
   const value = validateSettings(input)
   getDb().insert(schema.appSettings).values({ key: 'remoteAccess', value }).onConflictDoUpdate({ target: schema.appSettings.key, set: { value } }).run()
+  if (!value.enabled || !value.terminal) killRemoteTerminals()
   return value
 }

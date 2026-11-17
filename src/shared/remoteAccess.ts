@@ -1,5 +1,6 @@
 export interface RemoteAccessSettings {
   enabled: boolean
+  terminal: boolean
   relay: 'default' | 'custom'
   customUrl: string | null
 }

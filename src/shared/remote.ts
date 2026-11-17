@@ -8,7 +8,7 @@ export interface RemoteRequest {
   op: string
   params: unknown
 }
-export type RemoteErrorCode = 'invalid_request' | 'unauthorized' | 'forbidden' | 'not_found' | 'conflict' | 'busy' | 'internal' | 'pending' | 'interrupted'
+export type RemoteErrorCode = 'invalid_request' | 'unauthorized' | 'forbidden' | 'not_found' | 'conflict' | 'busy' | 'internal' | 'pending' | 'interrupted' | 'terminal_disabled'
 export interface RemoteError { code: RemoteErrorCode; message: string }
 /** A redelivered pending/interrupted mutation returns ok: false, its status as
  * error.code, and the saved state (including any checkpoint) in state. It is not

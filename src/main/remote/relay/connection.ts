@@ -10,6 +10,7 @@ import { RemoteBridge } from './bridge'
 import { RemotePush } from './push'
 import { desktopStatus } from '../desktopStatus'
 import type { ClientOptions } from './vendor/client'
+import { setRemoteTerminalSender } from '../terminal'
 
 interface Callbacks {
   status: (value: RemoteAccessStatus) => void
@@ -22,7 +23,8 @@ export class RemoteAccess {
   private push?: RemotePush
   private pushRate = { lastSent: -Infinity }
   private crypto?: CryptoSuite
-  private settings: RemoteAccessSettings = { enabled: false, relay: 'default', customUrl: null }
+  private settings: RemoteAccessSettings = { enabled: false, terminal: false, relay: 'default', customUrl: null }
+  private stopTerminalSender?: () => void
   private status: RemoteAccessStatus = { state: 'disabled', relayUrl: DEFAULT_RELAY_URL }
   private generation = 0
   private suspended = false
@@ -55,6 +57,7 @@ export class RemoteAccess {
     ++this.generation
     clearInterval(this.heartbeat)
     this.push?.stop(); this.push = undefined
+    this.stopTerminalSender?.(); this.stopTerminalSender = undefined
     this.bridge?.stop(); this.bridge = undefined
     const client = this.client; this.client = undefined
     try { client?.stop() } catch { /* Shutdown must never block agents or quitting. */ }
@@ -89,6 +92,8 @@ export class RemoteAccess {
       })
       this.client = client
       this.bridge = new RemoteBridge(client, url, this.devicesChanged)
+      const bridge = this.bridge
+      this.stopTerminalSender = setRemoteTerminalSender({ hasSession: (id) => client.hasSession(id), event: (id, name, data) => bridge.event(id, name, data) })
       this.push = new RemotePush(client, url, this.bridge, this.pushRate)
       client.on('connected', () => {
         try {

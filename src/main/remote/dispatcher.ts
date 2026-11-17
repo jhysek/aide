@@ -33,7 +33,7 @@ export async function dispatch(request: unknown): Promise<RemoteResponse> {
     const response = await operationContext.run({ authorize }, async () => op.kind === 'mutation'
       ? await executeCommand(req.deviceId, req.commandId!, req.op, params, run)
       : { ok: true as const, result: await run() ?? null })
-    // Async reads and mutations can finish after access was revoked. Keep the
+    // Operations can finish after access was revoked. Keep any
     // durable receipt, but do not deliver its data outside the current scope.
     authorize()
     if (deviceScope(device) !== deviceScope(requireDevice(req.deviceId, op.permission))) {
