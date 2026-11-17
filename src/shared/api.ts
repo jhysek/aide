@@ -30,6 +30,8 @@ export interface AideApi {
     context(id: string): Promise<ProjectContextFiles>
     /** Initializes a git repo with a first commit in the project folder. */
     initGit(id: string): Promise<void>
+    /** Files in the project folder (all repos + root, excluding git-ignored), ranked for `query`. Paths are relative to the project root; directories end with '/'. */
+    searchFiles(projectId: string, query: string, limit?: number): Promise<string[]>
   }
   repos: {
     list(projectId: string): Promise<RepoStatus[]>
@@ -110,6 +112,7 @@ export const IPC = {
   projectsRemove: 'projects:remove',
   projectsContext: 'projects:context',
   projectsInitGit: 'projects:initGit',
+  projectsSearchFiles: 'projects:searchFiles',
   reposList: 'repos:list',
   reposRescan: 'repos:rescan',
   reposSetHidden: 'repos:setHidden',

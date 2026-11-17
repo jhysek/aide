@@ -7,7 +7,7 @@ import { terminalEnv } from '../env'
 import { spawn } from 'node:child_process'
 import { StringDecoder } from 'node:string_decoder'
 
-const SKIP_DIRS = new Set(['node_modules', '.aide', '.git', 'dist', 'build', 'out', 'vendor', 'Pods', '.venv'])
+export const SKIP_DIRS = new Set(['node_modules', '.aide', '.git', 'dist', 'build', 'out', 'vendor', 'Pods', '.venv'])
 
 /** Finds git repos under `root`. Returns relative paths ('.' = root itself), root first. */
 export function scanRepos(root: string, depth = DEFAULT_REPO_SCAN_DEPTH): string[] {

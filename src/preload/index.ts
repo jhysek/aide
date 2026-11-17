@@ -35,7 +35,8 @@ const api: AideApi = {
     update: invoke(IPC.projectsUpdate) as AideApi['projects']['update'],
     remove: invoke(IPC.projectsRemove) as AideApi['projects']['remove'],
     context: invoke(IPC.projectsContext) as AideApi['projects']['context'],
-    initGit: invoke(IPC.projectsInitGit) as AideApi['projects']['initGit']
+    initGit: invoke(IPC.projectsInitGit) as AideApi['projects']['initGit'],
+    searchFiles: invoke(IPC.projectsSearchFiles) as AideApi['projects']['searchFiles']
   },
   repos: {
     list: invoke(IPC.reposList) as AideApi['repos']['list'],

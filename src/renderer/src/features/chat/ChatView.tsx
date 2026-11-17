@@ -3,7 +3,8 @@ import { useStore as useZustandStore } from 'zustand'
 import { ArrowUp, MessageSquare, Square, LoaderCircle, ArrowUpRight } from 'lucide-react'
 import { toast } from 'sonner'
 import type { AgentConfig, ChatMessage, Project } from '@shared/types'
-import { Button, Textarea } from '@/components/ui'
+import { Button } from '@/components/ui'
+import { FileMentionTextarea } from '@/components/FileMentionTextarea'
 import { ModelPicker } from '@/components/ModelPicker'
 import { useStore } from '@/store/useStore'
 import { cn } from '@/lib/cn'
@@ -91,8 +92,8 @@ export function ChatView({ project }: { project: Project }) {
             {state.error}
             {!state.loaded && <button className="ml-2 underline" onClick={() => setRetry((v) => v + 1)}>Retry</button>}
           </div>}
-          <Textarea aria-label="Message" placeholder={`Ask about ${project.name}…`} rows={3} maxLength={32_000}
-            value={state.draft} onChange={(e) => chat.draft(project.id, e.target.value)}
+          <FileMentionTextarea projectId={project.id} aria-label="Message" placeholder={`Ask about ${project.name}…`} rows={3} maxLength={32_000}
+            value={state.draft} onValueChange={(v) => chat.draft(project.id, v)}
             onCompositionStart={() => { composing.current = true }} onCompositionEnd={() => { composing.current = false }}
             onKeyDown={(e) => {
               if (e.key === 'Enter' && !e.shiftKey && !composing.current && !e.nativeEvent.isComposing && e.keyCode !== 229) {

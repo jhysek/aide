@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState } from 'react'
 import { toast } from 'sonner'
 import { ArrowUpRight, GitBranch, Trash2 } from 'lucide-react'
-import { Button, Dialog, Input, Kbd, Label, Textarea } from '@/components/ui'
+import { Button, Dialog, Input, Kbd, Label } from '@/components/ui'
+import { FileMentionTextarea } from '@/components/FileMentionTextarea'
 import { mod } from '@/lib/format'
 import { AttachButton, ThumbStrip, useImageDropHandlers, usePendingImages } from '@/components/ImageAttachments'
 import { useActiveProject, useStore } from '@/store/useStore'
@@ -51,10 +52,11 @@ export function NewTaskDialog() {
       >
         <div>
           <Label hint="Markdown, context, acceptance criteria">What should be done?</Label>
-          <Textarea
+          <FileMentionTextarea
             ref={descRef}
+            projectId={project?.id}
             value={description}
-            onChange={(e) => setDescription(e.target.value)}
+            onValueChange={setDescription}
             onPaste={drop.onPaste}
             rows={8}
             placeholder="Describe what you want done… e.g. Add a dark mode toggle to the settings page and remember the choice"

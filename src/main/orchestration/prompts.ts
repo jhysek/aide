@@ -71,7 +71,8 @@ export function imagesBlock(
 const FOLLOWUP_IMAGES_LABEL = 'The user attached these images to the follow-up (e.g. screenshots). Open and look at each one:'
 
 function taskBlock(task: Task): string {
-  return `<task>\nTitle: ${task.title}\n\n${task.description.trim() || '(no description)'}\n</task>${imagesBlock((task.attachments ?? []).map((a) => a.path))}`
+  const note = task.description.includes('@') ? '\n\n(Paths written as @path are relative to the project folder, the parent of the repositories; inside a repository worktree drop the leading `<repo>/` part.)' : ''
+  return `<task>\nTitle: ${task.title}\n\n${task.description.trim() || '(no description)'}${note}\n</task>${imagesBlock((task.attachments ?? []).map((a) => a.path))}`
 }
 
 const MAX_REPO_DESCRIPTION = 4000

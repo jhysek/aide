@@ -6,6 +6,8 @@ import * as repos from '../git/repos'
 import { repoScanDepth } from '@shared/types'
 import { loadProjectContext } from '../orchestration/context'
 import { cancelTask } from '../orchestration/pipeline'
+import { listProjectFilesCached } from '../files/projectFiles'
+import { rankFiles } from '@shared/fileSearch'
 import { git } from '../git/worktrees'
 import { killTerminal } from '../terminal/ptyManager'
 import { cancelChat } from '../chat/service'
@@ -34,6 +36,12 @@ export const projects: Service<Omit<AideApi['projects'], 'create'>> = {
     const email = (await git(path, ['config', 'user.email']).catch(() => '')).trim()
     const identity = email ? [] : ['-c', 'user.name=aide', '-c', 'user.email=aide@localhost']
     await git(path, [...identity, 'commit', '--allow-empty', '-m', 'Initial commit'])
+  },
+  searchFiles: async (id: string, query: string, limit = 50) => {
+    const project = repo.getProject(id)
+    const files = await listProjectFilesCached(id, project.path, project.settings.repos ?? [])
+    const n = Math.min(200, Math.max(1, Math.floor(Number(limit)) || 50))
+    return rankFiles(files, String(query ?? '').slice(0, 500), n)
   }
 }
 

@@ -18,7 +18,8 @@ import {
   X
 } from 'lucide-react'
 import { cn } from '@/lib/cn'
-import { Button, Dialog, ProviderDot, RunStateBadge, Textarea } from '@/components/ui'
+import { Button, Dialog, ProviderDot, RunStateBadge } from '@/components/ui'
+import { FileMentionTextarea } from '@/components/FileMentionTextarea'
 import { AttachButton, filesToUploads, ThumbStrip, useImageDropHandlers, usePendingImages } from '@/components/ImageAttachments'
 import { useStore } from '@/store/useStore'
 import type { DiffSummary, Task } from '@shared/types'
@@ -203,9 +204,10 @@ function DrawerContent({ task, expanded }: { task: Task; expanded: boolean }) {
             onKeyDown={(e) => e.key === 'Enter' && (e.target as HTMLInputElement).blur()}
             className={cn('mt-2 w-full bg-transparent font-semibold tracking-tight text-fg outline-none', expanded ? 'text-[20px]' : 'text-[16px]')}
           />
-          <Textarea
+          <FileMentionTextarea
+            projectId={task.projectId}
             value={description}
-            onChange={(e) => setDescription(e.target.value)}
+            onValueChange={setDescription}
             onBlur={saveText}
             onPaste={descDrop.onPaste}
             onDragOver={descDrop.onDragOver}
@@ -337,9 +339,10 @@ function DrawerContent({ task, expanded }: { task: Task; expanded: boolean }) {
             <div className="mt-3" onDragOver={feedbackDrop.onDragOver} onDrop={feedbackDrop.onDrop}>
               <ThumbStrip items={pending.items} onRemove={pending.remove} className="mb-2" />
               <div className="flex gap-1.5">
-              <Textarea
+              <FileMentionTextarea
+                projectId={task.projectId}
                 value={feedback}
-                onChange={(e) => setFeedback(e.target.value)}
+                onValueChange={setFeedback}
                 onPaste={feedbackDrop.onPaste}
                 rows={1}
                 autoFocus={task.runState === 'needs_input'}
