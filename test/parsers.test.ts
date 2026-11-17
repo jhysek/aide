@@ -78,6 +78,26 @@ describe('parseCodexLine', () => {
     expect(out).toEqual([{ type: 'tool', name: 'edit', input: 'update a.ts, add b.ts' }])
   })
 
+  it.each(['image_generation', 'image_generation_call', 'image_gen'])('shows %s items as image tools', (type) => {
+    const s: CodexParseState = { sessionId: null, finalText: '', isError: false }
+    expect(parseCodexLine({ type: 'item.started', item: { type, prompt: 'Blue circle' } }, s))
+      .toEqual([{ type: 'tool', name: 'image_gen', input: 'Blue circle' }])
+    expect(parseCodexLine({ type: 'item.completed', item: { type, saved_path: 'assets/circle.png', result: 'base64 image data' } }, s))
+      .toEqual([{ type: 'tool', name: 'image_gen', input: 'assets/circle.png' }])
+    expect(parseCodexLine({ type: 'item.completed', item: { type, result: 'base64 image data', prompt: {} } }, s))
+      .toEqual([{ type: 'tool', name: 'image_gen', input: '' }])
+    expect(s.isError).toBe(false)
+  })
+
+  it('ignores unknown and empty stream items', () => {
+    const s: CodexParseState = { sessionId: null, finalText: '', isError: false }
+    for (const item of [undefined, null, {}, { type: 'future_image_tool', data: {} }]) {
+      expect(parseCodexLine({ type: 'item.completed', item }, s)).toEqual([])
+    }
+    expect(parseCodexLine(null, s)).toEqual([])
+    expect(s.isError).toBe(false)
+  })
+
   it('treats a top-level provider error as failure even after an agent message', () => {
     const s: CodexParseState = { sessionId: null, finalText: '', isError: false }
     parseCodexLine({ type: 'item.completed', item: { type: 'agent_message', text: '{"reply":"ok","tasks":[]}' } }, s)

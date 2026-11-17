@@ -1,14 +1,14 @@
-import { existsSync } from 'node:fs'
-import { relative } from 'node:path'
+import { existsSync, statSync } from 'node:fs'
+import { dirname, join, relative } from 'node:path'
 import { getRepoDescription } from '@shared/repoDescriptions'
-import { TIERS, WORKSPACE_TARGET, repoScanDepth, type AgentConfig, type AgentEvent, type AgentRole, type Project, type Task, type Tier } from '@shared/types'
+import { TIERS, WORKSPACE_TARGET, repoScanDepth, type AgentConfig, type AgentEvent, type AgentRole, type ImageRequest, type Project, type Task, type Tier } from '@shared/types'
 import { fallbackAgent, isUsageLimitError } from '../agents/fallback'
 import { getAdapter } from '../agents/registry'
 import type { AgentProcess, AgentResult, AgentRunOptions } from '../agents/types'
 import { copyAttachments } from '../attachments'
 import { describeRepos, repoRoot, scanRepos, taskTargets } from '../git/repos'
 import { assertWorktree, commitAll, createWorktree, diffSummary, fullDiff, git, isRepositoryRoot, mergeMainIntoWorktree, validateWorktree } from '../git/worktrees'
-import { projectPath } from '../git/paths'
+import { canonicalPath, projectPath } from '../git/paths'
 import * as repo from '../repo'
 import { setKeepAwake } from '../sleepGuard'
 import { loadProjectContext, projectInstructions } from './context'
@@ -22,6 +22,9 @@ import {
   dispatchPrompt,
   dispatchSchema,
   fixPrompt,
+  generatedImagesBlock,
+  imageGeneratorPrompt,
+  parseImageRequests,
   parseDispatch,
   extractQuestion,
   humanFeedbackPrompt,
@@ -177,6 +180,9 @@ async function runOnce(
   const run = repo.createRun({ taskId: task.id, role, provider: agent.provider, model: agent.model })
   const { note, systemAppendFor: _unused, repoCtx: _ctx, repoDesc: _desc, ...agentOpts } = opts
   if (note) repo.addRunEvent(run.id, task.id, { type: 'system', text: note })
+  if (role === 'imageGenerator' && agent.provider === 'claude') {
+    repo.addRunEvent(run.id, task.id, { type: 'system', text: `${label(agent)} uses Claude Code, which has no native bitmap generation. If no image generation tool is available, images will be reported as missing.` })
+  }
   const who = `${roleTitle(role)} · ${label(agent)}`
   let lastStatusAt = 0
   let capturedSession: string | null = null
@@ -193,7 +199,7 @@ async function runOnce(
       setStatus(task.id, `${who} · ${ev.name} ${ev.input}`.slice(0, 160))
     }
   }
-  setStatus(task.id, `${who} is ${role === 'reviewer' ? 'reviewing' : role === 'orchestrator' ? 'planning' : 'working'}…`)
+  setStatus(task.id, `${who} is ${role === 'imageGenerator' ? 'generating images' : role === 'reviewer' ? 'reviewing' : role === 'orchestrator' ? 'planning' : 'working'}…`)
   const root = repo.getProject(task.projectId).path
   const checkWorkspaceGit = opts.cwd === root ? watchWorkspaceGit(root) : () => null
   try {
@@ -206,7 +212,7 @@ async function runOnce(
     const interrupted = res.cancelled && ctl.interrupted && !ctl.cancelled
     ctl.interrupted = false
     repo.updateRun(run.id, {
-      status: res.cancelled ? 'cancelled' : res.isError ? 'failed' : 'succeeded',
+      status: res.cancelled || ctl.cancelled ? 'cancelled' : res.isError ? 'failed' : 'succeeded',
       endedAt: Date.now(),
       exitCode: res.exitCode,
       cliSessionId: res.sessionId ?? capturedSession
@@ -214,7 +220,15 @@ async function runOnce(
     if (interrupted) return { res: { ...res, sessionId: res.sessionId ?? capturedSession }, runId: run.id, interrupted: true }
     if (res.cancelled || ctl.cancelled) throw new CancelledError()
     return { res, runId: run.id }
+  } catch (error) {
+    // A rejected CLI process must not leave a running image phase behind as the worker continues.
+    if (!(error instanceof CancelledError)) {
+      repo.updateRun(run.id, { status: ctl.cancelled ? 'cancelled' : 'failed', endedAt: Date.now() })
+    }
+    throw error
   } finally {
+    ctl.current = null
+    ctl.currentRole = null
     const warning = checkWorkspaceGit()
     if (warning) repo.addRunEvent(run.id, task.id, { type: 'system', text: warning })
   }
@@ -241,6 +255,8 @@ function lastWorker(taskId: string, workers: AgentConfig[]): { worker: AgentConf
 export interface StartOptions {
   /** Skip the orchestrator and use this worker directly. */
   workerIndex?: number
+  /** Bitmap requests passed to split children that skip the orchestrator. */
+  imageRequests?: ImageRequest[]
   /** Human feedback from the Review column: resume the last worker with it. */
   feedback?: string
   /** Absolute paths of images attached to the human feedback. */
@@ -369,6 +385,7 @@ async function runPipeline(ctl: Control, taskId: string, opts: StartOptions): Pr
     let worker: AgentConfig
     let prompt: string
     let sessionId: string | null = null
+    let imageRequests: ImageRequest[] = []
 
     const previous = lastWorker(taskId, agents.workers)
     if (opts.resolveConflicts && !isWorkspace) {
@@ -390,9 +407,11 @@ async function runPipeline(ctl: Control, taskId: string, opts: StartOptions): Pr
     } else if (dispatched) {
       worker = pickWorker(agents.workers, dispatched.tier, dispatched.workerIndex).worker
       prompt = workerPrompt(task, dispatched, opts.feedback, opts.feedbackImages, repoCtx, repoDesc)
+      imageRequests = dispatched.images
     } else if (opts.workerIndex !== undefined && agents.workers[opts.workerIndex]) {
       worker = agents.workers[opts.workerIndex]
       prompt = workerPrompt(task, null, opts.feedback, opts.feedbackImages, repoCtx, repoDesc)
+      imageRequests = parseImageRequests(opts.imageRequests)
     } else {
       const { res } = await runAgent(ctl, task, 'orchestrator', agents.orchestrator, {
         cwd,
@@ -416,6 +435,11 @@ async function runPipeline(ctl: Control, taskId: string, opts: StartOptions): Pr
         text: `Plan: ${plan.summary}\nTier: ${plan.tier} → ${label(worker)}`
       })
       prompt = workerPrompt(task, plan, opts.feedback, opts.feedbackImages, repoCtx, repoDesc)
+      imageRequests = plan.images
+    }
+
+    if (imageRequests.length && !opts.feedback && !opts.feedbackImages?.length && !opts.resolveConflicts) {
+      prompt += await generateImages(ctl, task, agents.imageGenerator, cwd, imageRequests, repoCtx, instructionsFor)
     }
 
     const takeSteering = (): string => {
@@ -423,7 +447,7 @@ async function runPipeline(ctl: Control, taskId: string, opts: StartOptions): Pr
       images.push(...msgs.flatMap((m) => m.images).filter((p) => existsSync(p)))
       return steeringPrompt(msgs)
     }
-    // Guidance sent while the orchestrator was planning goes into the first worker prompt.
+    // Guidance sent during planning or image generation goes into the first worker prompt.
     if (ctl.steering.length) prompt = `${prompt}\n\n${takeSteering()}`
 
     let fixes = 0
@@ -573,7 +597,7 @@ async function dispatchTask(
     return {
       split: false,
       task: repo.updateTask(task.id, { repo: a.repo, dispatchPlan: null }),
-      plan: { tier: a.tier, workerIndex: a.workerIndex, summary: a.summary, instructions: a.instructions, question: '' },
+      plan: { tier: a.tier, workerIndex: a.workerIndex, summary: a.summary, instructions: a.instructions, images: parseImageRequests(a.images), question: '' },
       created: a.newRepo
     }
   }
@@ -598,9 +622,86 @@ async function dispatchTask(
   for (const [i, c] of children.entries()) {
     if (task.attachments.length) repo.updateTask(c.id, { attachments: copyAttachments(c.id, task.attachments) })
     const a = plan.assignments[i]
-    startTask(c.id, { workerIndex: pickWorker(agents.workers, a.tier, a.workerIndex).index })
+    startTask(c.id, { workerIndex: pickWorker(agents.workers, a.tier, a.workerIndex).index, imageRequests: parseImageRequests(a.images) })
   }
   return { split: true }
+}
+
+/** Resolve symlinks too; workspace assets must never land inside a repository. */
+function imageTarget(cwd: string, path: string, ctx: RepoContext | null): string | null {
+  try {
+    const target = projectPath(cwd, path)
+    const resolved = canonicalPath(target)
+    const rel = relative(canonicalPath(cwd), resolved)
+    if (rel.split(/[\\/]/).some((p) => p.toLowerCase() === '.git')) return null
+    if (ctx?.repo === WORKSPACE_TARGET) {
+      if (ctx.others.some((r) => path === r || path.startsWith(`${r}/`) || rel === r || rel.startsWith(`${r}/`))) return null
+      for (let dir = dirname(resolved); dir !== dirname(dir); dir = dirname(dir)) {
+        if (existsSync(join(dir, '.git'))) return null
+        if (dir === canonicalPath(cwd)) break
+      }
+    }
+    return target
+  } catch { return null }
+}
+
+async function generateImages(
+  ctl: Control,
+  task: Task,
+  agent: AgentConfig,
+  cwd: string,
+  requests: ImageRequest[],
+  ctx: RepoContext | null,
+  instructionsFor: (a: AgentConfig) => string
+): Promise<string> {
+  const note = (text: string) => {
+    const run = repo.listRuns(task.id).at(-1)
+    if (run) repo.addRunEvent(run.id, task.id, { type: 'system', text })
+  }
+  const savedPaths = () => requests.filter((r) => {
+    const target = imageTarget(cwd, r.path, ctx)
+    if (!target) return false
+    try {
+      const stat = statSync(target)
+      return stat.isFile() && stat.size > 0
+    } catch { return false }
+  }).map((r) => r.path)
+  const saved = savedPaths()
+  const pending = requests.filter((r) => !saved.includes(r.path) && imageTarget(cwd, r.path, ctx))
+  if (pending.length) {
+    try {
+      if (ctx?.repo !== WORKSPACE_TARGET) {
+        const project = repo.getProject(task.projectId)
+        await assertWorktree(repoRoot(project.path, task.repo), cwd, task.branch)
+      }
+      await runAgent(ctl, task, 'imageGenerator', agent, {
+        cwd,
+        prompt: imageGeneratorPrompt(task, pending, ctx),
+        systemAppend: instructionsFor(agent),
+        systemAppendFor: instructionsFor,
+        readOnly: false,
+        imageGeneration: true
+      })
+    } catch (error) {
+      if (error instanceof CancelledError || ctl.cancelled) throw error
+      note(`Image generation failed: ${error instanceof Error ? error.message : String(error)}`)
+    }
+    if (ctl.cancelled) throw new CancelledError()
+    if (ctx?.repo !== WORKSPACE_TARGET) {
+      try {
+        const project = repo.getProject(task.projectId)
+        await assertWorktree(repoRoot(project.path, task.repo), cwd, task.branch)
+        await commitAll(cwd, `aide: generate images for ${task.title}`)
+      } catch (error) {
+        if (error instanceof CancelledError || ctl.cancelled) throw error
+        note(`Image generation failed: ${error instanceof Error ? error.message : String(error)}`)
+      }
+    }
+  }
+  const generated = savedPaths()
+  const missing = requests.filter((r) => !generated.includes(r.path)).map((r) => r.path)
+  note(`Generated images: ${generated.join(', ') || '(none)'}\nMissing images: ${missing.join(', ') || '(none)'}`)
+  return generatedImagesBlock(requests, generated)
 }
 
 /** Creates a local repository (empty initial commit on main, no remote) and registers it on the project. */
@@ -630,16 +731,16 @@ function finishNeedsInput(taskId: string, question: string): void {
   repo.updateTask(taskId, { column: 'in_progress', runState: 'needs_input', statusText: question.slice(0, 1000) })
 }
 
-function parsePlan(res: AgentResult): OrchestratorPlan {
+export function parsePlan(res: Pick<AgentResult, 'structured' | 'finalText'>): OrchestratorPlan {
   const s = (res.structured ?? tryJson(res.finalText)) as Partial<OrchestratorPlan> | null
   const question = typeof s?.question === 'string' ? s.question.trim() : ''
-  if (question) return { tier: 'standard', workerIndex: -1, summary: '', instructions: '', question }
+  if (question) return { tier: 'standard', workerIndex: -1, summary: '', instructions: '', images: [], question }
   if (!s || typeof s.instructions !== 'string') {
     // Fall back to a standard worker with the raw orchestrator answer as the plan.
-    return { tier: 'standard', workerIndex: -1, summary: 'Orchestrator returned no structured plan', instructions: res.finalText, question: '' }
+    return { tier: 'standard', workerIndex: -1, summary: 'Orchestrator returned no structured plan', instructions: res.finalText, images: [], question: '' }
   }
   const tier = TIERS.some((t) => t.id === s.tier) ? (s.tier as Tier) : 'standard'
-  return { tier, workerIndex: Number(s.workerIndex ?? -1), summary: s.summary ?? '', instructions: s.instructions, question: '' }
+  return { tier, workerIndex: Number(s.workerIndex ?? -1), summary: s.summary ?? '', instructions: s.instructions, images: parseImageRequests(s.images), question: '' }
 }
 
 function parseReview(res: AgentResult): ReviewResult {

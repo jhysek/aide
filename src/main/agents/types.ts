@@ -14,6 +14,8 @@ export interface AgentRunOptions {
   readOnly?: boolean
   /** Project chat only: enable read-only web research. */
   webSearch?: boolean
+  /** Enable the provider's built-in bitmap generation tool for the image generator role. */
+  imageGeneration?: boolean
   /** Absolute paths of images the agent should look at. */
   images?: string[]
 }

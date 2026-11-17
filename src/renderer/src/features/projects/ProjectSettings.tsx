@@ -218,7 +218,7 @@ function SettingsBody({ project, onClose }: { project: Project; onClose: () => v
             <RoleRow icon={<Eye size={14} />} title="Reviewer" hint="Reviews every worker round">
               <ModelPicker models={models} value={agents.reviewer} onChange={(a) => setAgents({ reviewer: a })} />
             </RoleRow>
-            <RoleRow icon={<ImageIcon size={14} />} title="Image generator" hint="Coming later">
+            <RoleRow icon={<ImageIcon size={14} />} title="Image generator" hint="Generates images the orchestrator requests">
               <ModelPicker models={models} value={agents.imageGenerator} onChange={(a) => setAgents({ imageGenerator: a })} />
             </RoleRow>
           </div>

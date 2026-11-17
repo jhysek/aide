@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -47,6 +47,7 @@ let dispatchAnswer: unknown
 let workerAction: ((opts: AgentRunOptions) => AgentResult) | undefined
 let dispatchAction: (() => void) | undefined
 let reviewAnswer: unknown
+let imageAction: ((opts: AgentRunOptions) => void) | undefined
 
 beforeEach(() => {
   vi.clearAllMocks()
@@ -62,6 +63,7 @@ beforeEach(() => {
   calls = []
   workerAction = undefined
   dispatchAction = undefined
+  imageAction = undefined
   reviewAnswer = { verdict: 'approve', summary: 'fine', comments: [] }
   vi.mocked(getAdapter).mockImplementation(() => ({
     provider: 'claude',
@@ -69,7 +71,8 @@ beforeEach(() => {
       calls.push(opts)
       const props = (opts.jsonSchema as any)?.properties ?? {}
       let result: AgentResult
-      if (props.assignments) { dispatchAction?.(); result = ok(dispatchAnswer) }
+      if (opts.imageGeneration) { imageAction?.(opts); result = ok(null, 'Saved requested images') }
+      else if (props.assignments) { dispatchAction?.(); result = ok(dispatchAnswer) }
       else if (props.verdict) result = ok(reviewAnswer)
       else if (props.tier) result = ok({ tier: 'light', workerIndex: 2, summary: 'plan', instructions: 'do it' })
       else {
@@ -103,7 +106,7 @@ async function settle(): Promise<Task[]> {
 
 const assignment = (repoPath: string, extra: Partial<RepoAssignment> = {}): RepoAssignment => ({
   repo: repoPath, newRepo: false, title: `Change ${repoPath}`, tier: 'standard', workerIndex: 1, summary: `edit ${repoPath}`,
-  instructions: `Edit ${repoPath}; the endpoint is GET /hello`, ...extra
+  instructions: `Edit ${repoPath}; the endpoint is GET /hello`, images: [], ...extra
 })
 
 describe('task targets', () => {
@@ -538,6 +541,69 @@ describe('multi-repo pipeline', () => {
     const models = repo.listRuns(children[1].id).map((r) => [r.role, r.model])
     expect(models).toEqual([['worker', project.settings.agents.workers[3].model], ['reviewer', project.settings.agents.reviewer.model]])
     expect(workerCalls.every((c) => c.systemAppend?.includes('api = server, web = frontend'))).toBe(true)
+  })
+
+  it('generates requested images in each split child before starting its worker', async () => {
+    const images = [{ path: 'assets/logo.png', prompt: 'A blue circle, flat style, square, transparent background' }]
+    dispatchAnswer = { summary: 'Both repos need assets', assignments: [assignment('api', { images }), assignment('web', { images })] }
+    imageAction = (opts) => {
+      expect(opts.prompt).toContain('assets/logo.png')
+      mkdirSync(join(opts.cwd, 'assets'))
+      writeFileSync(join(opts.cwd, images[0].path), Buffer.from([137, 80, 78, 71, 0]))
+    }
+    workerAction = (opts) => {
+      expect(existsSync(join(opts.cwd, images[0].path))).toBe(true)
+      expect(opts.prompt).toContain('<generated_images>')
+      expect(sh(opts.cwd, 'log', '-1', '--format=%s')).toContain('aide: generate images for')
+      return ok(null, 'Used the generated logo')
+    }
+    const parent = repo.createTask({ projectId: project.id, title: 'Add logos', description: 'Add an image to each repo' })
+    startTask(parent.id)
+    const children = (await settle()).filter((t) => t.parentId === parent.id)
+    expect(children).toHaveLength(2)
+    for (const child of children) {
+      expect(child.runState).toBe('waiting')
+      expect(child.description).toContain('Images to generate:')
+      expect(repo.listRuns(child.id).map((r) => r.role)).toEqual(['imageGenerator', 'worker', 'reviewer'])
+    }
+    expect(calls.filter((c) => c.imageGeneration)).toHaveLength(2)
+  })
+
+  it('generates images for a single dispatched assignment', async () => {
+    dispatchAnswer = { summary: 'Web logo', assignments: [assignment('web', { images: [{ path: 'logo.png', prompt: 'Blue circle, square, white background' }] })] }
+    imageAction = (opts) => { writeFileSync(join(opts.cwd, 'logo.png'), Buffer.from([137, 80, 78, 71, 0])) }
+    const task = repo.createTask({ projectId: project.id, title: 'Logo', description: '' })
+    startTask(task.id)
+    await settle()
+    expect(repo.getTask(task.id).runState).toBe('waiting')
+    expect(repo.listRuns(task.id).map((r) => r.role)).toEqual(['orchestrator', 'imageGenerator', 'worker', 'reviewer'])
+    expect(calls.find((c) => !c.jsonSchema && !c.imageGeneration)!.prompt).toContain('<generated_images>')
+  })
+
+  it('keeps workspace images outside repositories, including symlinked repositories, without committing', async () => {
+    symlinkSync(join(root, 'api'), join(root, 'alias'))
+    dispatchAnswer = { summary: 'Workspace images', assignments: [assignment(WORKSPACE_TARGET, { images: [
+      { path: 'docs/cover.png', prompt: 'Square watercolor landscape on white' },
+      { path: 'api/forbidden.png', prompt: 'Do not write inside a repository' },
+      { path: 'alias/forbidden.png', prompt: 'Do not follow this link into a repository' }
+    ] })] }
+    imageAction = (opts) => {
+      expect(opts.cwd).toBe(root)
+      expect(opts.prompt).toContain('docs/cover.png')
+      expect(opts.prompt).not.toContain('forbidden.png')
+      mkdirSync(join(root, 'docs'))
+      writeFileSync(join(root, 'docs/cover.png'), Buffer.from([137, 80, 78, 71, 0]))
+    }
+    const task = repo.createTask({ projectId: project.id, title: 'Workspace cover', description: '' })
+    startTask(task.id)
+    await settle()
+    expect(repo.getTask(task.id)).toMatchObject({ repo: WORKSPACE_TARGET, column: 'done', worktreePath: null })
+    expect(existsSync(join(root, 'docs/cover.png'))).toBe(true)
+    expect(existsSync(join(root, '.git'))).toBe(false)
+    expect(existsSync(join(root, 'api/forbidden.png'))).toBe(false)
+    expect(sh(join(root, 'api'), 'status', '--porcelain')).toBe('')
+    expect(sh(join(root, 'web'), 'status', '--porcelain')).toBe('')
+    expect(calls.find((c) => !c.jsonSchema && !c.imageGeneration)!.prompt).toContain('api/forbidden.png')
   })
 
   it('keeps the task when the orchestrator picks a single repo', async () => {

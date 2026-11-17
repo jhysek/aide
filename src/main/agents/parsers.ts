@@ -106,6 +106,12 @@ export interface CodexParseState {
 export function parseCodexLine(obj: any, state: CodexParseState): AgentEvent[] {
   const out: AgentEvent[] = []
   const item = obj?.item
+  if ((obj?.type === 'item.started' || obj?.type === 'item.completed') &&
+      ['image_generation', 'image_generation_call', 'image_gen'].includes(item?.type)) {
+    // Some CLI versions omit native image tool events entirely. Never expose image/base64 data.
+    const input = [item.saved_path, item.output_path, item.path, item.prompt, item.revised_prompt].find((v) => typeof v === 'string') ?? ''
+    return [{ type: 'tool', name: 'image_gen', input: clip(input, 400) }]
+  }
   switch (obj?.type) {
     case 'thread.started':
       if (obj.thread_id) {

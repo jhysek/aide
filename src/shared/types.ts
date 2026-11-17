@@ -156,6 +156,13 @@ export const MAX_IMAGE_BYTES = 10 * 1024 * 1024
 export const MAX_IMAGES_PER_PROMPT = 10
 export const MAX_ATTACHMENTS_PER_TASK = 20
 
+export interface ImageRequest {
+  /** Relative to the task's worktree (or project folder for workspace tasks). */
+  path: string
+  /** Full visual description, including style, size/aspect ratio and background transparency. */
+  prompt: string
+}
+
 export interface RepoAssignment {
   repo: string
   newRepo: boolean
@@ -164,6 +171,7 @@ export interface RepoAssignment {
   workerIndex: number
   summary: string
   instructions: string
+  images: ImageRequest[]
 }
 
 export interface DispatchPlan {

@@ -42,6 +42,16 @@ describe('codex network access', () => {
   })
 })
 
+describe('codex image generation', () => {
+  it.each([undefined, false, true])('only enables the image tool when requested (%s)', async (imageGeneration) => {
+    await codexAdapter.run({ ...base, imageGeneration }, () => {}).result
+    if (imageGeneration) expect(lastArgs()).toEqual(expect.arrayContaining(['--enable', 'image_generation']))
+    else expect(lastArgs()).not.toContain('image_generation')
+    expect(lastArgs()).toContain('sandbox_workspace_write.network_access=true')
+    expect(lastArgs()).toContain('workspace-write')
+  })
+})
+
 describe('stripPackageManagerEnv', () => {
   it('removes pnpm-only and lifecycle vars but keeps registry, auth, proxy and cert settings', () => {
     const env = stripPackageManagerEnv({

@@ -1,12 +1,47 @@
 import { existsSync, readdirSync } from 'node:fs'
-import { join } from 'node:path'
-import { TIERS, WORKSPACE_TARGET, type AgentConfig, type DispatchPlan, type RepoAssignment, type Task, type Tier } from '@shared/types'
+import { isAbsolute, join, win32 } from 'node:path'
+import { TIERS, WORKSPACE_TARGET, type AgentConfig, type DispatchPlan, type ImageRequest, type RepoAssignment, type Task, type Tier } from '@shared/types'
 import { getRepoDescription } from '@shared/repoDescriptions'
 import type { RepoOverview } from '../git/repos'
 import { projectPath } from '../git/paths'
 import { WORKSPACE_RULE } from './workspace'
 
 export type { DispatchPlan, RepoAssignment } from '@shared/types'
+
+const IMAGE_REQUESTS_SCHEMA = {
+  type: 'array',
+  description: 'Bitmap images (PNG/JPG/WebP) that must be generated for this task, e.g. icons, illustrations, backgrounds. Empty array when none are needed. Do not use it for SVG or code-drawn graphics.',
+  maxItems: 8,
+  items: {
+    type: 'object',
+    properties: { path: { type: 'string' }, prompt: { type: 'string' } },
+    required: ['path', 'prompt'],
+    additionalProperties: false
+  }
+} as const
+
+/** Accept old plans without images and keep only portable, worktree-relative bitmap paths. */
+export function parseImageRequests(value: unknown): ImageRequest[] {
+  if (!Array.isArray(value)) return []
+  const images: ImageRequest[] = []
+  const seen = new Set<string>()
+  for (const item of value) {
+    if (typeof item?.path !== 'string' || typeof item?.prompt !== 'string') continue
+    const path: string = item.path.trim().replace(/\\/g, '/')
+    const prompt: string = item.prompt.trim()
+    if (!prompt || !path || isAbsolute(path) || win32.isAbsolute(path) || /^[a-z]:/i.test(path) || /[\x00-\x1f\x7f]/.test(path)) continue
+    const parts = path.split('/')
+    if (parts.some((p) => p === '..' || p.toLowerCase() === '.git') || !/\.(png|jpe?g|webp)$/i.test(path)) continue
+    const normalized = parts.filter((p) => p && p !== '.').join('/')
+    if (seen.has(normalized)) continue
+    seen.add(normalized)
+    images.push({ path: normalized, prompt })
+    if (images.length === 8) break
+  }
+  return images
+}
+
+const IMAGE_PLANNING = `An image generator agent is available before the worker starts. List needed bitmap assets in "images", each with a path relative to the task's worktree (or project folder for workspace files) and a detailed prompt describing subject, style, size or aspect ratio, and background transparency. The worker will find generated files already in place. Leave "images" empty when none are needed; do not request SVG or code-drawn graphics. Workspace image paths must stay outside every repository.`
 
 export const ORCHESTRATOR_SCHEMA = {
   type: 'object',
@@ -15,9 +50,10 @@ export const ORCHESTRATOR_SCHEMA = {
     workerIndex: { type: 'integer', minimum: 0 },
     summary: { type: 'string', description: 'One sentence: what will be done.' },
     instructions: { type: 'string', description: 'Concrete step-by-step instructions for the worker.' },
+    images: IMAGE_REQUESTS_SCHEMA,
     question: { type: 'string', description: 'Leave empty. Only if the task cannot be planned without an answer from the user (ambiguous requirements, missing details), put the question(s) for the user here.' }
   },
-  required: ['tier', 'workerIndex', 'summary', 'instructions', 'question'],
+  required: ['tier', 'workerIndex', 'summary', 'instructions', 'images', 'question'],
   additionalProperties: false
 } as const
 
@@ -26,6 +62,7 @@ export interface OrchestratorPlan {
   workerIndex: number
   summary: string
   instructions: string
+  images: ImageRequest[]
   /** Non-empty when the orchestrator needs an answer from the user before it can plan. */
   question: string
 }
@@ -147,7 +184,36 @@ cheaper tier when it is enough; do not over-provision. Write the instructions so
 worker with no other context can do the task: the files involved, the approach, edge cases,
 and how to verify the result (tests or commands to run).
 
+${IMAGE_PLANNING}
+
 ${ORCHESTRATOR_ASK}`
+}
+
+export function imageGeneratorPrompt(task: Task, requests: ImageRequest[], repoCtx?: RepoContext | null): string {
+  // CLI 0.169.0 saves native outputs under $CODEX_HOME/generated_images/<session>/;
+  // generation alone does not place an asset in the worktree, so explicitly require the copy.
+  return `You are the image generator agent. Generate every requested bitmap with your image generation tool and save it exactly at the given path, relative to the current working directory. Create parent directories as needed. Do not edit any other files. Do not commit, switch branches or push.
+If the tool saves images in its own output directory, copy the generated file to the requested path. Ensure the actual image format matches the requested extension; convert the generated image if necessary.
+If you have no image generation tool (Claude Code has no native bitmap generation), say so and do not fake bitmaps, draw them with code, or substitute SVGs. Do not install tools or use external paid APIs.
+${repoBlock(repoCtx)}
+Task: ${task.title}
+
+<image_requests>
+${JSON.stringify(requests, null, 2)}
+</image_requests>
+
+Reply with the list of saved paths and report any images you could not generate.`
+}
+
+export function generatedImagesBlock(requests: ImageRequest[], saved: string[]): string {
+  if (!requests.length) return ''
+  const missing = requests.filter((r) => !saved.includes(r.path)).map((r) => r.path)
+  return `\n\n<generated_images>
+Use these existing bitmap assets; do not regenerate them:
+${saved.map((p) => `- ${p}`).join('\n') || '(none)'}
+Missing requested images (report these in your summary, and respect the repository/workspace path restrictions):
+${missing.map((p) => `- ${p}`).join('\n') || '(none)'}
+</generated_images>`
 }
 
 export function workerPrompt(task: Task, plan: OrchestratorPlan | null, feedback?: string, feedbackImages?: string[], repoCtx?: RepoContext | null, repoDescription?: RepoDescription | null): string {
@@ -286,9 +352,10 @@ export function dispatchSchema() {
             tier: { type: 'string', enum: TIERS.map((t) => t.id) },
             workerIndex: { type: 'integer', minimum: 0 },
             summary: { type: 'string', description: 'One sentence: what changes in this repository.' },
-            instructions: { type: 'string', description: 'Self-contained step-by-step instructions for the worker in this repository.' }
+            instructions: { type: 'string', description: 'Self-contained step-by-step instructions for the worker in this repository.' },
+            images: IMAGE_REQUESTS_SCHEMA
           },
-          required: ['repo', 'newRepo', 'title', 'tier', 'workerIndex', 'summary', 'instructions'],
+          required: ['repo', 'newRepo', 'title', 'tier', 'workerIndex', 'summary', 'instructions', 'images'],
           additionalProperties: false
         }
       },
@@ -347,6 +414,9 @@ When repositories depend on each other (API and its clients, shared types, event
 versions), spell out the shared contract (endpoints, payload shapes, field names) identically
 in every assignment that depends on it.
 
+${IMAGE_PLANNING}
+List images separately in each assignment, using paths inside that assignment's worktree.
+
 Creating a new repository: only when the task clearly needs a new codebase that does not
 belong in any existing repository (e.g. a new mobile app or a new service), add an assignment
 with "newRepo": true and "repo" set to a short kebab-case folder name directly in the project
@@ -370,7 +440,8 @@ function overviewLine(r: RepoOverview, descriptions?: Record<string, string>): s
 
 /** The description of a task split off from a multi-repo task. */
 export function repoTaskDescription(parent: Task, a: RepoAssignment, others: string[]): string {
-  return `${a.instructions.trim()}
+  const images = parseImageRequests(a.images)
+  return `${a.instructions.trim()}${images.length ? `\n\nImages to generate:\n${images.map((r) => `- ${r.path}: ${r.prompt}`).join('\n')}` : ''}
 
 ---
 Part of "${parent.title}" (${a.repo === WORKSPACE_TARGET ? 'workspace files, no git' : `repository: ${a.repo}${a.newRepo ? ', new' : ''}`}).${others.length ? ` Other targets (${others.join(', ')}) are changed in separate tasks.` : ''}
@@ -430,7 +501,8 @@ export function parseDispatch(
       tier: TIERS.some((t) => t.id === a.tier) ? (a.tier as Tier) : 'standard',
       workerIndex: Number(a.workerIndex ?? -1),
       summary: typeof a.summary === 'string' ? a.summary : '',
-      instructions: a.instructions
+      instructions: a.instructions,
+      images: parseImageRequests(a.images)
     })
   }
   return {

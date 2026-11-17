@@ -39,10 +39,19 @@ The `.icns`/`.ico` files are for future packaging; the running app uses `icon.pn
 | Orchestrator | Opus 5.5 | Reads the repo (read-only), writes a plan and picks a complexity tier |
 | Workers | Sol 6.1 (hard), Sonnet 5.5 (standard), Terra 6.1 (light), Haiku 5.5 / Luna 6 (trivial) | Implement the task in the task's worktree |
 | Reviewer | Opus 5.5 | Reviews the diff; requested changes go back to the same worker session |
-| Image generator | Sol 6.1 | Configured, not used yet |
+| Image generator | Sol 6.1 | Generates bitmap assets requested in the plan before the worker starts |
 
 Each project has its own agent roster (Project settings, `⌘,`). The project's `CLAUDE.md` and
 `AGENTS.md` are given to every agent, whichever CLI it runs on.
+
+**Image generation.** The orchestrator can request up to eight PNG, JPG or WebP assets with
+worktree-relative paths and detailed visual prompts. The image generator creates them before
+the worker starts; the worker uses the saved files. Repository assets are committed and reviewed
+with the task; workspace assets stay outside repositories and are not committed. Existing files
+are reused on retries, and follow-ups do not rerun image generation. Failures and missing assets
+appear in Activity and are passed to the worker without stopping the task. Codex runs with
+`--enable image_generation` (verified with CLI 0.169.0). Claude Code has no native bitmap tool;
+if no generation tool is available, it reports the missing assets instead of faking them.
 
 The **Chat** tab keeps one saved conversation per project. Choose a model in the chat header;
 the selection is saved for that project. Until you choose one, chat uses its orchestrator model.
@@ -56,7 +65,7 @@ Task lifecycle:
 1. **Backlog**: drag a card to **In Progress** (or press Run) to start.
 2. aide creates `.aide/worktrees/<task>` on a new `aide/<slug>` branch. `.aide/` is added to
    `.git/info/exclude`.
-3. Orchestrator → worker → reviewer, with up to *N* fix rounds. Everything streams into the task's
+3. Orchestrator → image generator (when requested) → worker → reviewer, with up to *N* fix rounds. Everything streams into the task's
    Activity timeline.
 4. The card moves to **Review** and waits for you. You can request changes, or press
    **Apply to main**: a squash (or merge) commit on your current branch. The worktree and
