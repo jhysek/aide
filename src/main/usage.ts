@@ -241,8 +241,8 @@ function once(key: 'claude' | 'codex', fn: () => Promise<ProviderUsage>): Promis
     }))
 }
 
-export async function getSubscriptionUsage(opts?: { force?: boolean }): Promise<SubscriptionUsage> {
-  if (!opts?.force && cache && Date.now() - cache.at < TTL) return cache.value
+export async function getSubscriptionUsage(opts?: { force?: boolean; minAge?: number }): Promise<SubscriptionUsage> {
+  if (cache && Date.now() - cache.at < (opts?.force ? opts.minAge ?? 0 : TTL)) return cache.value
   const [claude, codex] = await Promise.all([once('claude', fetchClaude), once('codex', fetchCodex)])
   const value = { claude, codex }
   cache = { at: Date.now(), value }

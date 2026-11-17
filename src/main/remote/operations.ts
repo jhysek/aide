@@ -1,4 +1,5 @@
 import { desktopStatus } from './desktopStatus'
+import { getSubscriptionUsage } from '../usage'
 import { getNotification } from './notifications'
 import * as repo from '../repo'
 import { tasks, assertTaskInProject, assertRunInTask } from '../services/tasks'
@@ -61,6 +62,7 @@ export const operations: Readonly<Record<string, Operation>> = Object.freeze({
   'terminal.resize': operation('interactive', v.object({ ...terminal, ...size }), (p) => resizeRemoteTerminal(p.terminalId, p.cols, p.rows), terminalAccess),
   'terminal.close': operation('interactive', v.object(terminal), (p) => closeRemoteTerminal(p.terminalId), terminalAccess),
   'desktop.status': operation('query', v.object({}), (_p, { device }) => desktopStatus(device)),
+  'usage.get': operation('query', v.object({ force: v.optional(v.boolean) }), (p) => getSubscriptionUsage(p.force ? { force: true, minAge: 30_000 } : undefined)),
   'notifications.get': operation('query', v.object({ hint: v.id }), (p, { device }) => getNotification(device, p.hint)),
   'projects.list': operation('query', v.object({}), (_p, { device }) => snapshot(device).projects),
   'tasks.list': operation('query', v.object(project), (p) => tasks.list(p.projectId)),

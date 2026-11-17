@@ -12,11 +12,14 @@ vi.mock('../src/main/orchestration/titles', () => ({ fallbackTitle: (s: string) 
 vi.mock('../src/main/git/worktrees', async (original) => ({ ...await original<typeof import('../src/main/git/worktrees')>(), assertWorktree: vi.fn(), applyToMain: vi.fn(), removeWorktree: vi.fn() }))
 vi.mock('../src/main/agents/registry', () => ({ getAdapter: vi.fn() }))
 vi.mock('../src/main/orchestration/context', () => ({ loadProjectContext: vi.fn(() => new Promise(() => {})), projectInstructions: vi.fn() }))
+vi.mock('../src/main/usage', () => ({ getSubscriptionUsage: vi.fn() }))
 
 import { getDb, initDb, schema } from '../src/main/db'
 import * as repo from '../src/main/repo'
 import { initAttachments } from '../src/main/attachments'
 import { dispatch } from '../src/main/remote/dispatcher'
+import { operations } from '../src/main/remote/operations'
+import { getSubscriptionUsage } from '../src/main/usage'
 import { paramsHash, lookupCommand } from '../src/main/remote/commands'
 import { registerDevice, revokeDevice } from '../src/main/remote/devices'
 import { tasks } from '../src/main/services/tasks'
@@ -68,6 +71,20 @@ afterEach(() => {
 })
 
 describe('remote allowlist and authorization', () => {
+  it('exposes usage as a global read query and validates refresh requests', async () => {
+    const usage = {
+      claude: { provider: 'claude', status: 'ok', fiveHour: { usedPercent: 25, resetsAt: 1234 }, weekly: null, fetchedAt: 1000 },
+      codex: { provider: 'codex', status: 'unavailable', fiveHour: null, weekly: null, message: 'Unavailable', fetchedAt: 1000 }
+    } as const
+    vi.mocked(getSubscriptionUsage).mockResolvedValue(usage)
+    expect(operations['usage.get']).toMatchObject({ kind: 'query', permission: 'read' })
+    expect(await call('usage.get', {}, undefined, 'reader')).toEqual({ ok: true, result: usage })
+    expect(getSubscriptionUsage).toHaveBeenLastCalledWith(undefined)
+    expect(await call('usage.get', { force: true }, undefined, 'reader')).toEqual({ ok: true, result: usage })
+    expect(getSubscriptionUsage).toHaveBeenLastCalledWith({ force: true, minAge: 30_000 })
+    expect(await call('usage.get', { force: 'x' }, undefined, 'reader')).toMatchObject({ ok: false, error: { code: 'invalid_request' } })
+    expect(getSubscriptionUsage).toHaveBeenCalledTimes(2)
+  })
   it.each([null, [], {}, { deviceId: 123, op: 'projects.list', params: {} }, { deviceId: 'phone', op: 'projects.list', params: {}, extra: 1 }])('rejects a malformed envelope: %j', async (request) => {
     expect(await dispatch(request)).toMatchObject({ ok: false, error: { code: 'invalid_request' } })
   })
