@@ -21,6 +21,17 @@ pnpm test      # parser, routing and git worktree tests
 pnpm typecheck
 ```
 
+## App icon
+
+`resources/icon.svg` is the source of truth. `pnpm icons` regenerates everything else from it:
+
+- `resources/icon.icns` – macOS
+- `resources/icon.ico` – Windows (16, 32, 48, 256)
+- `resources/icon.png` and `resources/icons/*.png` – Linux / general use
+- `src/renderer/public/favicon.png` – renderer favicon
+
+The `.icns`/`.ico` files are for future packaging; the running app uses `icon.png`.
+
 ## How it works
 
 | Role | Default | What it does |

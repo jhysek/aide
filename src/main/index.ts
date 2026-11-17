@@ -11,6 +11,9 @@ import { cancelAll } from './orchestration/pipeline'
 import { stopKeepAwake } from './sleepGuard'
 import { killAllTerminals } from './terminal/ptyManager'
 
+// main is bundled to out/main/index.js, so resources/ is two levels up
+const iconPath = join(__dirname, '../../resources/icon.png')
+
 function createWindow(): void {
   const win = new BrowserWindow({
     width: 1480,
@@ -18,6 +21,7 @@ function createWindow(): void {
     minWidth: 1024,
     minHeight: 640,
     show: false,
+    icon: iconPath,
     backgroundColor: '#07070a',
     titleBarStyle: 'hiddenInset',
     trafficLightPosition: { x: 16, y: 16 },
@@ -50,6 +54,7 @@ if (process.env.AIDE_USER_DATA) app.setPath('userData', process.env.AIDE_USER_DA
 if (process.env.AIDE_DEBUG_PORT) app.commandLine.appendSwitch('remote-debugging-port', process.env.AIDE_DEBUG_PORT)
 
 app.whenReady().then(() => {
+  if (process.platform === 'darwin') app.dock?.setIcon(iconPath)
   loadShellPath()
   initDb(app.getPath('userData'))
   initAttachments(join(app.getPath('userData'), 'attachments'))
