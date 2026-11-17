@@ -162,7 +162,15 @@ function followup(feedback?: string, images?: string[]): string {
   return `${feedback ? `\n\n<user_followup>\n${feedback}\n</user_followup>` : ''}${imgs}`
 }
 
-export function orchestratorPrompt(task: Task, workers: AgentConfig[], feedback?: string, feedbackImages?: string[], repoDescription?: RepoDescription | null): string {
+function followUpParagraph(f: { applied: boolean }): string {
+  const earlier = f.applied
+    ? 'The earlier work is already merged into main, and this worktree is a fresh branch from main.'
+    : "The earlier work is committed on this worktree's branch; inspect it with `git log` and `git diff main...HEAD` (read-only)."
+  return `This is a follow-up on an existing task. The <user_followup> block is the new request; your plan must cover only that follow-up. ${earlier} The worker may or may not have the earlier conversation, so write instructions that stand on their own.`
+}
+
+export function orchestratorPrompt(task: Task, workers: AgentConfig[], feedback?: string, feedbackImages?: string[], repoDescription?: RepoDescription | null, followUp?: { applied: boolean }): string {
+  const followUpNote = followUp && (feedback || feedbackImages?.length) ? `\n\n${followUpParagraph(followUp)}` : ''
   const roster = workers
     .map((w, i) => `  ${i}. ${w.label ?? w.model} (${w.provider}/${w.model}), tier: ${w.tier ?? 'standard'}`)
     .join('\n')
@@ -171,7 +179,7 @@ export function orchestratorPrompt(task: Task, workers: AgentConfig[], feedback?
 Look at the repository as much as you need (read-only), then plan the task below and pick
 the cheapest worker that can do it well.
 
-${taskBlock(task)}${repoDescriptionBlock(repoDescription)}${followup(feedback, feedbackImages)}
+${taskBlock(task)}${repoDescriptionBlock(repoDescription)}${followup(feedback, feedbackImages)}${followUpNote}
 
 Complexity tiers:
 ${tiers}
@@ -257,7 +265,8 @@ export function humanFeedbackPrompt(
   ctx: { applied: boolean; resumed: boolean },
   images?: string[],
   repoCtx?: RepoContext | null,
-  repoDescription?: RepoDescription | null
+  repoDescription?: RepoDescription | null,
+  plan?: OrchestratorPlan | null
 ): string {
   const notes = [
     ctx.applied
@@ -270,7 +279,7 @@ export function humanFeedbackPrompt(
 ${taskBlock(task)}${repoDescriptionBlock(repoDescription)}
 ${repoBlock(repoCtx)}${notes.length ? `\n${notes.join('\n')}\n` : ''}
 ${comment}${imagesBlock(images ?? [], FOLLOWUP_IMAGES_LABEL)}
-
+${plan ? `\n<plan from="orchestrator">\n${plan.instructions}\n</plan>\n` : ''}
 ${WORKER_ASK}
 
 Make the changes, then reply with a short summary.`

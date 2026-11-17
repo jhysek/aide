@@ -225,16 +225,18 @@ describe('image generation pipeline', () => {
     expect(workerCalls()).toHaveLength(1)
   })
 
-  it('does not rerun images on feedback or conflict resolution', async () => {
+  it('generates images a follow-up plan requests but never on conflict resolution', async () => {
     const task = newTask()
     startTask(task.id)
     const done = await settle(task.id)
     rmSync(join(done.worktreePath!, requests[0].path))
     startTask(task.id, { feedback: 'Adjust the page', imageRequests: requests, workerIndex: 0 })
     await settle(task.id)
+    // The follow-up goes through the orchestrator, whose new plan asks for the images again.
+    expect(imageCalls()).toHaveLength(2)
     startTask(task.id, { resolveConflicts: true, imageRequests: requests, workerIndex: 0 })
     await settle(task.id)
-    expect(imageCalls()).toHaveLength(1)
+    expect(imageCalls()).toHaveLength(2)
   })
 
   it('skips the image agent for an empty request list', async () => {

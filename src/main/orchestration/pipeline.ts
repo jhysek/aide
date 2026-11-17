@@ -257,7 +257,7 @@ export interface StartOptions {
   workerIndex?: number
   /** Bitmap requests passed to split children that skip the orchestrator. */
   imageRequests?: ImageRequest[]
-  /** Human feedback from the Review column: resume the last worker with it. */
+  /** Human follow-up prompt: the orchestrator plans it first, then a worker runs it (resuming the last session if the same worker is picked). */
   feedback?: string
   /** Absolute paths of images attached to the human feedback. */
   feedbackImages?: string[]
@@ -290,6 +290,7 @@ async function runPipeline(ctl: Control, taskId: string, opts: StartOptions): Pr
   const { agents, maxReviewRounds } = project.settings
 
   const wasApplied = !!task.appliedCommit && !task.worktreePath
+  const wasNeedsInput = task.runState === 'needs_input'
   const previousFailure = task.runState === 'failed' || task.runState === 'needs_input' ? task.statusText : null
 
   try {
@@ -388,6 +389,14 @@ async function runPipeline(ctl: Control, taskId: string, opts: StartOptions): Pr
     let imageRequests: ImageRequest[] = []
 
     const previous = lastWorker(taskId, agents.workers)
+    // A follow-up prompt is planned by the orchestrator first; only conflict resolution goes straight to a worker.
+    const isFollowUp = !!(opts.feedback || opts.feedbackImages?.length) && !opts.resolveConflicts
+    // Answering a worker's own question is not a new prompt: resume that worker directly.
+    const answersWorker = isFollowUp && !!previous && wasNeedsInput && repo.listRuns(taskId).at(-1)?.role === 'worker'
+    // The orchestrator frames a follow-up only when earlier work exists; an answer to its first-planning question is the whole task.
+    const hasEarlierWork = !!previous || wasApplied
+    const feedbackNote = opts.feedback ? `You: ${opts.feedback}${opts.feedbackImages?.length ? `\n📎 ${opts.feedbackImages.length} image(s) attached` : ''}` : undefined
+    let noteShown = false
     if (opts.resolveConflicts && !isWorkspace) {
       setStatus(taskId, 'Merging main into the worktree…')
       const conflicts = await mergeMainIntoWorktree(repoPath, cwd)
@@ -400,23 +409,24 @@ async function runPipeline(ctl: Control, taskId: string, opts: StartOptions): Pr
       worker = pick.worker
       sessionId = pick.sessionId
       prompt = conflictPrompt(conflicts)
-    } else if (opts.feedback && previous) {
+    } else if (answersWorker && previous && !dispatched) {
       worker = previous.worker
       sessionId = previous.sessionId
-      prompt = humanFeedbackPrompt(task, opts.feedback, { applied: wasApplied, resumed: !!previous.sessionId }, opts.feedbackImages, repoCtx, repoDesc)
+      prompt = humanFeedbackPrompt(task, opts.feedback ?? '', { applied: wasApplied, resumed: !!previous.sessionId }, opts.feedbackImages, repoCtx, repoDesc)
     } else if (dispatched) {
       worker = pickWorker(agents.workers, dispatched.tier, dispatched.workerIndex).worker
       prompt = workerPrompt(task, dispatched, opts.feedback, opts.feedbackImages, repoCtx, repoDesc)
       imageRequests = dispatched.images
-    } else if (opts.workerIndex !== undefined && agents.workers[opts.workerIndex]) {
+    } else if (opts.workerIndex !== undefined && !isFollowUp && agents.workers[opts.workerIndex]) {
       worker = agents.workers[opts.workerIndex]
       prompt = workerPrompt(task, null, opts.feedback, opts.feedbackImages, repoCtx, repoDesc)
       imageRequests = parseImageRequests(opts.imageRequests)
     } else {
       const { res } = await runAgent(ctl, task, 'orchestrator', agents.orchestrator, {
         cwd,
-        prompt: orchestratorPrompt(task, agents.workers, opts.feedback, opts.feedbackImages, repoDesc),
+        prompt: orchestratorPrompt(task, agents.workers, opts.feedback, opts.feedbackImages, repoDesc, isFollowUp && hasEarlierWork ? { applied: wasApplied } : undefined),
         images,
+        note: isFollowUp ? feedbackNote : undefined,
         systemAppend: instructionsFor(agents.orchestrator),
         systemAppendFor: instructionsFor,
         jsonSchema: ORCHESTRATOR_SCHEMA as unknown as Record<string, unknown>,
@@ -425,7 +435,9 @@ async function runPipeline(ctl: Control, taskId: string, opts: StartOptions): Pr
       const plan = parsePlan(res)
       if (plan.question) {
         repo.addRunEvent(repo.listRuns(taskId).at(-1)!.id, taskId, { type: 'system', text: `Question for you: ${plan.question}` })
-        finishNeedsInput(taskId, plan.question)
+        // Keep the pending follow-up visible: the answer is built from this text and would otherwise lose the request.
+        const pending = isFollowUp && hasEarlierWork && opts.feedback ? `\n\nFollow-up request: ${opts.feedback.slice(0, Math.max(0, 900 - plan.question.length))}` : ''
+        finishNeedsInput(taskId, `${plan.question}${pending}`)
         return
       }
       const pick = pickWorker(agents.workers, plan.tier, plan.workerIndex)
@@ -434,11 +446,17 @@ async function runPipeline(ctl: Control, taskId: string, opts: StartOptions): Pr
         type: 'system',
         text: `Plan: ${plan.summary}\nTier: ${plan.tier} → ${label(worker)}`
       })
-      prompt = workerPrompt(task, plan, opts.feedback, opts.feedbackImages, repoCtx, repoDesc)
+      if (isFollowUp) noteShown = true
+      if (isFollowUp && previous) {
+        if (previous.sessionId && agentKey(previous.worker) === agentKey(worker)) sessionId = previous.sessionId
+        prompt = humanFeedbackPrompt(task, opts.feedback ?? '', { applied: wasApplied, resumed: !!sessionId }, opts.feedbackImages, repoCtx, repoDesc, plan)
+      } else {
+        prompt = workerPrompt(task, plan, opts.feedback, opts.feedbackImages, repoCtx, repoDesc)
+      }
       imageRequests = plan.images
     }
 
-    if (imageRequests.length && !opts.feedback && !opts.feedbackImages?.length && !opts.resolveConflicts) {
+    if (imageRequests.length && !opts.resolveConflicts) {
       prompt += await generateImages(ctl, task, agents.imageGenerator, cwd, imageRequests, repoCtx, instructionsFor)
     }
 
@@ -462,7 +480,7 @@ async function runPipeline(ctl: Control, taskId: string, opts: StartOptions): Pr
         resumeSessionId: sessionId,
         repoCtx,
         repoDesc,
-        note: opts.feedback && fixes === 0 ? `You: ${opts.feedback}${opts.feedbackImages?.length ? `\n📎 ${opts.feedbackImages.length} image(s) attached` : ''}` : undefined
+        note: fixes === 0 && !noteShown ? feedbackNote : undefined
       })
       const res = ran.res
       if (agentKey(ran.agent) !== agentKey(worker)) sessionId = null
