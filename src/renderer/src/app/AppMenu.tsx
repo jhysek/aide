@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react'
-import { Coffee, Menu, Plug, Settings2, Smartphone } from 'lucide-react'
-import { Button } from '@/components/ui'
+import { Coffee, Command, Menu, Plug, Settings2, Smartphone } from 'lucide-react'
+import { Button, Kbd } from '@/components/ui'
 import { cn } from '@/lib/cn'
+import { mod } from '@/lib/format'
 import { useStore, type GlobalSettingsTab } from '@/store/useStore'
 
 export function AppMenu() {
@@ -26,6 +27,8 @@ export function AppMenu() {
       </Button>
       {open && (
         <div role="menu" aria-label="Application menu" className="glass absolute right-0 top-full z-40 mt-2 w-64 rounded-xl bg-surface/95 p-1.5 text-[12.5px] shadow-xl">
+          <MenuItem icon={<Command size={14} />} shortcut={`${mod}K`} onClick={() => { setOpen(false); set({ paletteOpen: true }) }}>Commands</MenuItem>
+          <div className="my-1.5 border-t border-line" role="separator" />
           <MenuItem icon={<Settings2 size={14} />} onClick={() => openSettings('openrouter')}>OpenRouter &amp; spending</MenuItem>
           <MenuItem icon={<Smartphone size={14} />} onClick={() => openSettings('remote')}>Remote access</MenuItem>
           <MenuItem icon={<Plug size={14} />} onClick={() => openSettings('mcp')}>MCP servers</MenuItem>
@@ -52,10 +55,12 @@ export function AppMenu() {
   )
 }
 
-function MenuItem({ icon, onClick, children }: { icon: ReactNode; onClick: () => void; children: ReactNode }) {
+function MenuItem({ icon, onClick, shortcut, children }: { icon: ReactNode; onClick: () => void; shortcut?: ReactNode; children: ReactNode }) {
   return (
     <button role="menuitem" type="button" onClick={onClick} className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-fg/90 transition-colors hover:bg-white/10">
-      <span className="text-muted">{icon}</span>{children}
+      <span className="text-muted">{icon}</span>
+      <span className="flex-1">{children}</span>
+      {shortcut && <Kbd>{shortcut}</Kbd>}
     </button>
   )
 }

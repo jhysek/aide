@@ -1,7 +1,6 @@
-import { Command, Plus } from 'lucide-react'
-import { Button, Kbd } from '@/components/ui'
+import { Plus } from 'lucide-react'
+import { Button } from '@/components/ui'
 import { AppMenu } from './AppMenu'
-import { mod } from '@/lib/format'
 import { useActiveProject, useStore } from '@/store/useStore'
 
 function Counter({ n, label, color, pulse }: { n: number; label: string; color: string; pulse?: boolean }) {
@@ -48,9 +47,6 @@ export function TitleBar() {
       </div>
 
       <div className="no-drag flex items-center gap-2">
-        <Button variant="secondary" size="sm" onClick={() => set({ paletteOpen: true })} className="h-8 gap-2 text-muted">
-          <Command size={13} /> Commands <Kbd>{mod}K</Kbd>
-        </Button>
         {project && (
           <Button variant="gradient" size="sm" className="h-8 px-3" onClick={() => set({ newTaskOpen: true })}>
             <Plus size={14} /> New task
