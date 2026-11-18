@@ -61,6 +61,9 @@ interface State {
   extraTerminals: Record<string, TerminalTab[]>
   activeTerminalId: Record<string, string>
 
+  keepAwake: { enabled: boolean; supported: boolean }
+  setKeepAwake(enabled: boolean): Promise<void>
+
   init(): Promise<void>
   setActiveProject(id: string): void
   setProjectTab(projectId: string, tab: ProjectTab): void
@@ -109,7 +112,18 @@ export const useStore = create<State>((set, get) => ({
   extraTerminals: {},
   activeTerminalId: {},
 
+  keepAwake: { enabled: false, supported: true },
+  async setKeepAwake(enabled) {
+    try {
+      set({ keepAwake: await api.keepAwake.set(enabled) })
+    } catch (e) {
+      toast.error('Could not change keep awake', { description: String(e) })
+    }
+  },
+
   async init() {
+    api.on.keepAwakeChanged((keepAwake) => set({ keepAwake }))
+    api.keepAwake.get().then((keepAwake) => set({ keepAwake })).catch(() => {})
     const [projects, models] = await Promise.all([api.projects.list(), api.models()])
     const lists = await Promise.all(projects.map((p) => api.tasks.list(p.id)))
     const tasks: Record<string, Task> = {}

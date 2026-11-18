@@ -52,5 +52,6 @@ export const emit = {
   runChanged: (run: EventPayloads['runChanged']) => publish('runChanged', run, projectForTask(run.taskId)),
   terminalData: (id: string, data: string) => publish('terminalData', { id, data }, undefined, true),
   deployOutput: (projectId: string, repoPath: string, data: string) => publish('deployOutput', { projectId, repoPath, data }, undefined, true),
-  terminalExit: (id: string, code: number) => publish('terminalExit', { id, code }, undefined, true)
+  terminalExit: (id: string, code: number) => publish('terminalExit', { id, code }, undefined, true),
+  keepAwakeChanged: (state: EventPayloads['keepAwakeChanged']) => publish('keepAwakeChanged', state, undefined, true)
 }

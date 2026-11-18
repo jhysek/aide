@@ -1,0 +1,82 @@
+import { EventEmitter } from 'node:events'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+
+vi.mock('node:child_process', async (orig) => ({ ...(await orig<typeof import('node:child_process')>()), spawn: vi.fn() }))
+vi.mock('electron', () => ({ powerSaveBlocker: { start: vi.fn(() => 7), stop: vi.fn() } }))
+
+import { spawn } from 'node:child_process'
+import { powerSaveBlocker } from 'electron'
+import { getKeepAwake, onKeepAwakeChange, setKeepAwake, stopKeepAwake } from '../src/main/power/keepAwake'
+import { operations } from '../src/main/remote/operations'
+
+const child = () => Object.assign(new EventEmitter(), { kill: vi.fn() })
+const platform = Object.getOwnPropertyDescriptor(process, 'platform')!
+const setPlatform = (value: string) => Object.defineProperty(process, 'platform', { value, configurable: true })
+
+beforeEach(() => {
+  setPlatform('darwin')
+  vi.mocked(spawn).mockReset()
+  vi.mocked(powerSaveBlocker.start).mockClear()
+  vi.mocked(powerSaveBlocker.stop).mockClear()
+})
+afterEach(() => {
+  stopKeepAwake()
+  Object.defineProperty(process, 'platform', platform)
+})
+
+describe('keep awake service', () => {
+  it('spawns caffeinate once and kills it when disabled', () => {
+    const c = child()
+    vi.mocked(spawn).mockReturnValue(c as never)
+    expect(setKeepAwake(true)).toEqual({ enabled: true, supported: true })
+    setKeepAwake(true)
+    expect(spawn).toHaveBeenCalledTimes(1)
+    expect(spawn).toHaveBeenCalledWith('/usr/bin/caffeinate', ['-dis', '-w', String(process.pid)], { stdio: 'ignore' })
+    expect(setKeepAwake(false).enabled).toBe(false)
+    expect(c.kill).toHaveBeenCalledTimes(1)
+  })
+
+  it('resets and notifies on unexpected exit, ignoring stale children', () => {
+    const a = child()
+    const b = child()
+    vi.mocked(spawn).mockReturnValueOnce(a as never).mockReturnValueOnce(b as never)
+    const listener = vi.fn()
+    const off = onKeepAwakeChange(listener)
+    setKeepAwake(true)
+    a.emit('exit')
+    expect(getKeepAwake().enabled).toBe(false)
+    expect(listener).toHaveBeenLastCalledWith({ enabled: false, supported: true })
+    setKeepAwake(true)
+    a.emit('exit')
+    expect(getKeepAwake().enabled).toBe(true)
+    off()
+  })
+
+  it('uses powerSaveBlocker off macOS and as a spawn fallback', () => {
+    setPlatform('linux')
+    setKeepAwake(true)
+    expect(powerSaveBlocker.start).toHaveBeenCalledWith('prevent-display-sleep')
+    setKeepAwake(false)
+    expect(powerSaveBlocker.stop).toHaveBeenCalledWith(7)
+
+    setPlatform('darwin')
+    vi.mocked(spawn).mockImplementation(() => { throw new Error('ENOENT') })
+    expect(setKeepAwake(true).enabled).toBe(true)
+    expect(powerSaveBlocker.start).toHaveBeenCalledTimes(2)
+  })
+})
+
+describe('keep awake operations', () => {
+  it('are allowlisted with the right kinds', () => {
+    expect(operations['keepAwake.get']).toMatchObject({ kind: 'query', permission: 'read' })
+    expect(operations['keepAwake.set']).toMatchObject({ kind: 'mutation', permission: 'control' })
+  })
+
+  it('validates enabled as a boolean', () => {
+    const { validate } = operations['keepAwake.set']
+    expect(validate({ enabled: true })).toEqual({ enabled: true })
+    expect(() => validate({ enabled: 'yes' })).toThrow()
+    expect(() => validate({})).toThrow()
+    expect(() => operations['keepAwake.get'].validate({})).not.toThrow()
+  })
+})

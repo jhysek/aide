@@ -11,6 +11,7 @@ import { recoverStaleChatTurns, recoverStaleRuns } from './repo'
 import { cancelAllChats } from './chat/service'
 import { cancelAll } from './orchestration/pipeline'
 import { stopKeepAwake } from './sleepGuard'
+import { stopKeepAwake as stopUserKeepAwake } from './power/keepAwake'
 import { killAllTerminals } from './terminal/ptyManager'
 
 // main is bundled to out/main/index.js, so resources/ is two levels up
@@ -85,6 +86,7 @@ app.on('before-quit', () => {
   cancelAllChats()
   cancelAll()
   stopKeepAwake()
+  stopUserKeepAwake()
   killAllTerminals()
 })
 

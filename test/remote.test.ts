@@ -14,6 +14,7 @@ vi.mock('../src/main/git/worktrees', async (original) => ({ ...await original<ty
 vi.mock('../src/main/agents/registry', () => ({ getAdapter: vi.fn() }))
 vi.mock('../src/main/orchestration/context', () => ({ loadProjectContext: vi.fn(() => new Promise(() => {})), projectInstructions: vi.fn() }))
 vi.mock('../src/main/usage', () => ({ getSubscriptionUsage: vi.fn() }))
+vi.mock('electron', () => ({ powerSaveBlocker: { start: vi.fn(() => 1), stop: vi.fn() } }))
 
 import { getDb, initDb, schema } from '../src/main/db'
 import * as repo from '../src/main/repo'

@@ -1,5 +1,6 @@
 import { desktopStatus } from './desktopStatus'
 import { getSubscriptionUsage } from '../usage'
+import { getKeepAwake, setKeepAwake } from '../power/keepAwake'
 import { getNotification } from './notifications'
 import * as repo from '../repo'
 import { tasks, assertTaskInProject, assertRunInTask } from '../services/tasks'
@@ -76,6 +77,13 @@ export const operations: Readonly<Record<string, Operation>> = Object.freeze({
   'terminal.close': operation('interactive', v.object(terminal), (p) => closeRemoteTerminal(p.terminalId), terminalAccess),
   'desktop.status': operation('query', v.object({}), (_p, { device }) => desktopStatus(device)),
   'usage.get': operation('query', v.object({ force: v.optional(v.boolean) }), (p) => getSubscriptionUsage(p.force ? { force: true, minAge: 30_000 } : undefined)),
+  'keepAwake.get': operation('query', v.object({}), () => getKeepAwake()),
+  'keepAwake.set': operation('mutation', v.object({ enabled: v.boolean }), (p) => {
+    try { return setKeepAwake(p.enabled) } catch (error) {
+      console.warn('Keep awake failed:', error)
+      throw new ServiceError('internal', 'Keeping the computer awake is not supported on this system.')
+    }
+  }),
   'notifications.get': operation('query', v.object({ hint: v.id }), (p, { device }) => getNotification(device, p.hint)),
   'projects.list': operation('query', v.object({}), (_p, { device }) => snapshot(device).projects),
   'tasks.list': operation('query', v.object(project), (p) => tasks.list(p.projectId)),

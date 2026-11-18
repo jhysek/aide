@@ -61,6 +61,10 @@ const api: AideApi = {
   },
   models: invoke(IPC.models) as AideApi['models'],
   usage: invoke(IPC.usage) as AideApi['usage'],
+  keepAwake: {
+    get: invoke(IPC.keepAwakeGet) as AideApi['keepAwake']['get'],
+    set: invoke(IPC.keepAwakeSet) as AideApi['keepAwake']['set']
+  },
   chat: {
     history: invoke(IPC.chatHistory) as AideApi['chat']['history'],
     send: invoke(IPC.chatSend) as AideApi['chat']['send'],
@@ -103,7 +107,8 @@ const api: AideApi = {
     runChanged: subscribe(IPC.evRunChanged),
     terminalData: subscribe(IPC.evTerminalData),
     terminalExit: subscribe(IPC.evTerminalExit),
-    deployOutput: subscribe(IPC.evDeployOutput)
+    deployOutput: subscribe(IPC.evDeployOutput),
+    keepAwakeChanged: subscribe(IPC.evKeepAwakeChanged)
   }
 }
 

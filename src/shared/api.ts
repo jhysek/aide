@@ -49,6 +49,10 @@ export interface AideApi {
   }
   models(): Promise<ModelOption[]>
   usage(opts?: { force?: boolean }): Promise<SubscriptionUsage>
+  keepAwake: {
+    get(): Promise<{ enabled: boolean; supported: boolean }>
+    set(enabled: boolean): Promise<{ enabled: boolean; supported: boolean }>
+  }
   chat: {
     history(projectId: string): Promise<ChatSnapshot>
     send(projectId: string, content: string): Promise<ChatSnapshot>
@@ -99,6 +103,7 @@ export interface AideApi {
     terminalData(cb: (payload: { id: string; data: string }) => void): () => void
     deployOutput(cb: (payload: { projectId: string; repoPath: string; data: string }) => void): () => void
     terminalExit(cb: (payload: { id: string; code: number }) => void): () => void
+    keepAwakeChanged(cb: (state: { enabled: boolean; supported: boolean }) => void): () => void
   }
 }
 
@@ -132,6 +137,8 @@ export const IPC = {
   reposDeploy: 'repos:deploy',
   models: 'models:list',
   usage: 'usage:get',
+  keepAwakeGet: 'keepAwake:get',
+  keepAwakeSet: 'keepAwake:set',
   chatHistory: 'chat:history',
   chatSend: 'chat:send',
   chatCancel: 'chat:cancel',
@@ -167,5 +174,6 @@ export const IPC = {
   evRunChanged: 'ev:runChanged',
   evTerminalData: 'ev:terminalData',
   evTerminalExit: 'ev:terminalExit',
-  evDeployOutput: 'ev:deployOutput'
+  evDeployOutput: 'ev:deployOutput',
+  evKeepAwakeChanged: 'ev:keepAwakeChanged'
 } as const

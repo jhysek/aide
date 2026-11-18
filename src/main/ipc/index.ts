@@ -8,6 +8,7 @@ import { repos } from '../services/repos'
 import { tasks } from '../services/tasks'
 import { chat } from '../services/chat'
 import { models, usage } from '../services/system'
+import { getKeepAwake, setKeepAwake as setKeepAwakeService } from '../power/keepAwake'
 import { ensureTerminal, killTerminal, resizeTerminal, writeTerminal } from '../terminal/ptyManager'
 import { registerWindowSink } from './windowSink'
 
@@ -46,6 +47,8 @@ export function registerIpc(): void {
   handle(IPC.projectsSearchFiles, projects.searchFiles)
   handle(IPC.models, models)
   handle(IPC.usage, usage)
+  handle(IPC.keepAwakeGet, () => getKeepAwake())
+  handle(IPC.keepAwakeSet, (enabled: boolean) => setKeepAwakeService(enabled))
   handle(IPC.chatHistory, chat.history)
   handle(IPC.chatSend, chat.send)
   handle(IPC.chatCancel, chat.cancel)
