@@ -1,3 +1,6 @@
+import { listServerViews, saveServer, deleteServer, setSecret } from '../mcp/registry'
+import { getMcpOAuth } from '../mcp/oauth'
+import { testConnection } from '../mcp/test'
 import { BrowserWindow, dialog, ipcMain } from 'electron'
 import { IPC } from '@shared/api'
 import { projects, createFromPath } from '../services/projects'
@@ -12,6 +15,13 @@ export function registerIpc(): void {
   registerWindowSink()
   const handle = (channel: string, fn: (...args: any[]) => unknown) =>
     ipcMain.handle(channel, (_e, ...args) => fn(...args))
+  handle(IPC.mcpList, listServerViews)
+  handle(IPC.mcpSave, (config, secret) => { if (config?.id) getMcpOAuth().cancel(config.id); return saveServer(config, secret) })
+  handle(IPC.mcpDelete, (id: string) => { getMcpOAuth().cancel(id); deleteServer(id) })
+  handle(IPC.mcpLogin, (id: string) => getMcpOAuth().login(id))
+  handle(IPC.mcpCancelLogin, (id: string) => getMcpOAuth().cancel(id))
+  handle(IPC.mcpLogout, (id: string) => { getMcpOAuth().cancel(id); setSecret(id, null) })
+  handle(IPC.mcpTest, (id: string) => testConnection(id))
   handle(IPC.reposList, repos.list)
   handle(IPC.reposSetHidden, repos.setHidden)
   handle(IPC.reposSetScanDepth, repos.setScanDepth)

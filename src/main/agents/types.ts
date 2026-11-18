@@ -1,6 +1,8 @@
+import type { ResolvedMcp } from '../mcp/inject'
 import type { AgentEvent, Provider } from '@shared/types'
 
 export interface AgentRunOptions {
+  mcpServers?: ResolvedMcp[]
   cwd: string
   model: string
   prompt: string

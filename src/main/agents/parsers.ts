@@ -56,7 +56,7 @@ export function parseClaudeLine(obj: any, state: ClaudeParseState): AgentEvent[]
         if (block.type === 'text' && block.text?.trim()) out.push({ type: 'text', text: block.text })
         else if (block.type === 'thinking' && block.thinking?.trim()) out.push({ type: 'thinking', text: block.thinking })
         else if (block.type === 'tool_use') {
-          out.push({ type: 'tool', name: block.name, input: summarizeToolInput(block.name, block.input) })
+          out.push({ type: 'tool', name: String(block.name).replace(/^mcp__(.+?)__(.+)$/, '$1.$2'), input: summarizeToolInput(block.name, block.input) })
         }
       }
       break

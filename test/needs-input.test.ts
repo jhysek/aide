@@ -13,7 +13,9 @@ import { initDb, getDb } from '../src/main/db'
 import * as repo from '../src/main/repo'
 import { getAdapter } from '../src/main/agents/registry'
 import { initAttachments } from '../src/main/attachments'
-import { isRunning, startTask } from '../src/main/orchestration/pipeline'
+import { configureMcpStorage, saveServer, setSecret } from '../src/main/mcp/registry'
+import { configureMcpOAuth } from '../src/main/mcp/oauth'
+import { cancelTask, isRunning, startTask } from '../src/main/orchestration/pipeline'
 import { extractQuestion, parseDispatch } from '../src/main/orchestration/prompts'
 
 const sh = (cwd: string, ...args: string[]) => execFileSync('git', args, { cwd, encoding: 'utf8' }).trim()
@@ -78,6 +80,25 @@ async function run() {
 }
 
 describe('needs input', () => {
+  it('closes the run when cancelled during MCP token resolution', async () => {
+    configureMcpStorage({ isEncryptionAvailable: () => true, encryptString: (s) => Buffer.from(s), decryptString: (b) => b.toString() })
+    const server = saveServer({ id: '', name: 'oauth', transport: 'http', url: 'https://example.com/mcp', auth: { kind: 'oauth' }, enabledByDefault: true, allowReadOnlyRoles: true })
+    setSecret(server.id, { accessToken: 'old', refreshToken: 'refresh', clientId: 'client', tokenEndpoint: 'https://example.com/token', expiresAt: Date.now() })
+    let refresh!: (value: Response) => void
+    const fetcher = vi.fn<typeof fetch>(() => new Promise((resolve) => { refresh = resolve }))
+    configureMcpOAuth({ fetch: fetcher, openExternal: vi.fn() })
+    const task = repo.createTask({ projectId: project.id, title: 't', description: 'd', column: 'in_progress' })
+    startTask(task.id)
+    for (let i = 0; i < 200 && !fetcher.mock.calls.length; i++) await new Promise((r) => setTimeout(r, 10))
+    expect(fetcher).toHaveBeenCalledTimes(1)
+    cancelTask(task.id)
+    refresh(Response.json({ access_token: 'new', token_type: 'Bearer', expires_in: 3600 }))
+    for (let i = 0; i < 200 && isRunning(task.id); i++) await new Promise((r) => setTimeout(r, 10))
+    expect(isRunning(task.id)).toBe(false)
+    expect(getAdapter).not.toHaveBeenCalled()
+    expect(repo.listRuns(task.id)).toEqual([expect.objectContaining({ status: 'cancelled', endedAt: expect.any(Number) })])
+  })
+
   it('stops when the orchestrator asks', async () => {
     plan = { ...plan, question: 'Which database?' }
     const t = await run()

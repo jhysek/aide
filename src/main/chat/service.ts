@@ -1,3 +1,4 @@
+import { resolveMcpForRun, mcpRunMessage } from '../mcp/inject'
 import { ServiceError } from '../services/errors'
 import { checkpointOperation } from '../services/operationContext'
 import type { AgentEvent, ChatActivity, ChatMessage, ChatSnapshot, Project } from '@shared/types'
@@ -64,8 +65,13 @@ async function execute(project: Project, turn: ActiveTurn): Promise<void> {
     if (!current()) return
     const agent = project.settings.chatAgent ?? project.settings.agents.orchestrator
     const prompt = buildChatPrompt(project, repo.listTasks(project.id), repo.listChatMessages(project.id))
+    const mcp = await resolveMcpForRun({ projectId: project.id, readOnly: true, provider: agent.provider })
+    if (!current()) return
+    const mcpMessage = mcpRunMessage(mcp)
+    if (mcpMessage) publish(repo.addChatActivity(turn.messageId, { kind: 'progress', text: mcpMessage, ts: Date.now() }))
     checkWorkspaceGit = watchWorkspaceGit(project.path)
     turn.process = getAdapter(agent.provider).run({
+      ...(mcp.servers.length ? { mcpServers: mcp.servers } : {}),
       cwd: project.path, model: agent.model, prompt,
       systemAppend: projectInstructions(agent.provider, context, project.path).slice(0, 32_000),
       readOnly: true, webSearch: true, jsonSchema: CHAT_RESPONSE_SCHEMA

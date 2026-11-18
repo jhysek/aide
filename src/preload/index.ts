@@ -14,6 +14,15 @@ function subscribe<T>(channel: string) {
 }
 
 const api: AideApi = {
+  mcp: {
+    list: invoke(IPC.mcpList) as AideApi['mcp']['list'],
+    save: invoke(IPC.mcpSave) as AideApi['mcp']['save'],
+    delete: invoke(IPC.mcpDelete) as AideApi['mcp']['delete'],
+    login: invoke(IPC.mcpLogin) as AideApi['mcp']['login'],
+    cancelLogin: invoke(IPC.mcpCancelLogin) as AideApi['mcp']['cancelLogin'],
+    logout: invoke(IPC.mcpLogout) as AideApi['mcp']['logout'],
+    test: invoke(IPC.mcpTest) as AideApi['mcp']['test']
+  },
   remoteAccess: {
     getSettings: invoke('remoteAccess.getSettings') as AideApi['remoteAccess']['getSettings'],
     setSettings: invoke('remoteAccess.setSettings') as AideApi['remoteAccess']['setSettings'],

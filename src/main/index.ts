@@ -1,6 +1,8 @@
 import { startRemoteAccess, stopRemoteAccess } from './remote/relay'
 import { join } from 'node:path'
-import { app, BrowserWindow, shell } from 'electron'
+import { configureMcpStorage } from './mcp/registry'
+import { configureMcpOAuth, getMcpOAuth } from './mcp/oauth'
+import { app, BrowserWindow, safeStorage, shell } from 'electron'
 import { initAttachments } from './attachments'
 import { initDb } from './db'
 import { loadShellPath } from './env'
@@ -34,6 +36,7 @@ function createWindow(): void {
     }
   })
 
+  win.on('closed', () => getMcpOAuth().cancelAll())
   win.once('ready-to-show', () => win.show())
   win.webContents.setWindowOpenHandler(({ url }) => {
     void shell.openExternal(url)
@@ -57,6 +60,13 @@ app.whenReady().then(() => {
   if (process.platform === 'darwin') app.dock?.setIcon(iconPath)
   loadShellPath()
   initDb(app.getPath('userData'))
+  configureMcpStorage({
+    isEncryptionAvailable: () => safeStorage.isEncryptionAvailable(),
+    ...(process.platform === 'linux' ? { getSelectedStorageBackend: () => safeStorage.getSelectedStorageBackend() } : {}),
+    encryptString: (value) => safeStorage.encryptString(value),
+    decryptString: (value) => safeStorage.decryptString(value)
+  })
+  configureMcpOAuth({ fetch: (...args) => fetch(...args), openExternal: (url) => shell.openExternal(url) })
   initAttachments(join(app.getPath('userData'), 'attachments'))
   recoverStaleRuns()
   recoverStaleChatTurns()
@@ -70,6 +80,7 @@ app.whenReady().then(() => {
 })
 
 app.on('before-quit', () => {
+  getMcpOAuth().cancelAll()
   stopRemoteAccess()
   cancelAllChats()
   cancelAll()

@@ -15,13 +15,13 @@ export interface SpawnedLines {
 export function spawnLines(
   cmd: string,
   args: string[],
-  opts: { cwd: string; stdin?: string },
+  opts: { cwd: string; stdin?: string; env?: Record<string, string> },
   onLine: (line: string) => void,
   onStderr: (text: string) => void
 ): SpawnedLines {
   const child = spawn(cmd, args, {
     cwd: opts.cwd,
-    env: agentEnv(),
+    env: { ...agentEnv(), ...opts.env },
     detached: true,
     stdio: ['pipe', 'pipe', 'pipe']
   })

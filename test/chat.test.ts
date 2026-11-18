@@ -9,6 +9,7 @@ vi.mock('../src/main/events', () => ({ emit: { taskChanged: vi.fn(), chatChanged
 vi.mock('../src/main/orchestration/context', () => ({ loadProjectContext: vi.fn(), projectInstructions: vi.fn(() => 'Project instructions') }))
 vi.mock('../src/main/agents/registry', () => ({ getAdapter: vi.fn() }))
 
+import { saveServer } from '../src/main/mcp/registry'
 import { initDb, getDb } from '../src/main/db'
 import * as repo from '../src/main/repo'
 import { emit } from '../src/main/events'
@@ -50,6 +51,17 @@ afterEach(() => {
 })
 
 describe('project chat lifecycle and persistence', () => {
+  it('injects project MCP connections allowed for chat and logs their names', async () => {
+    saveServer({ id: '', name: 'docs', transport: 'http', url: 'https://docs.example/mcp', auth: { kind: 'none' }, enabledByDefault: true, allowReadOnlyRoles: true })
+    saveServer({ id: '', name: 'workers', transport: 'http', url: 'https://workers.example/mcp', auth: { kind: 'none' }, enabledByDefault: true, allowReadOnlyRoles: false })
+    sendChat(project.id, 'Look up the docs')
+    await tick()
+    expect(calls[0].opts.mcpServers?.map((server) => server.name)).toEqual(['docs'])
+    expect(chatHistory(project.id).messages.at(-1)?.activity).toContainEqual(expect.objectContaining({ text: 'MCP servers: docs.' }))
+    calls[0].result.resolve(success({ reply: 'Found them', tasks: [] }))
+    await tick()
+  })
+
   it.each(['success', 'error', 'cancelled'] as const)('warns about root .git after a %s chat run without deleting metadata', async (outcome) => {
     mkdirSync(project.path)
     sendChat(project.id, 'Inspect the workspace')

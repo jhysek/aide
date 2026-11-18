@@ -35,6 +35,8 @@ export interface AgentConfig {
 }
 
 export interface ProjectSettings {
+  /** Overrides the global MCP server defaults for this project. */
+  mcpOverrides?: Record<string, boolean>
   /** Chat model override; defaults to the orchestrator when unset. */
   chatAgent?: AgentConfig
   agents: {

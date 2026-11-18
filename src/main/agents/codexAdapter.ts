@@ -1,3 +1,4 @@
+import { codexMcpConfig } from '../mcp/config'
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -38,6 +39,8 @@ export const codexAdapter: AgentAdapter = {
       writeFileSync(file, JSON.stringify(opts.jsonSchema))
       args.push('--output-schema', file)
     }
+    const mcp = codexMcpConfig(opts.mcpServers ?? [])
+    args.push(...mcp.args)
     args.push('-') // prompt from stdin
 
     // Codex has no flag for an appended system prompt; prepend it to the prompt instead.
@@ -50,7 +53,7 @@ export const codexAdapter: AgentAdapter = {
     const proc = spawnLines(
       'codex',
       args,
-      { cwd: opts.cwd, stdin: prompt },
+      { cwd: opts.cwd, stdin: prompt, ...(mcp.env ? { env: mcp.env } : {}) },
       (line) => {
         let obj: unknown
         try {

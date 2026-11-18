@@ -21,6 +21,7 @@ import type {
 /** Request/response API exposed to the renderer as `window.aide`. */
 export interface AideApi {
   remoteAccess: import('./remoteAccess').RemoteAccessApi
+  mcp: import('./mcp').McpApi
   projects: {
     list(): Promise<Project[]>
     /** Opens a folder picker; returns null when cancelled. */
@@ -102,6 +103,13 @@ export interface AideApi {
 }
 
 export const IPC = {
+  mcpList: 'mcp:list',
+  mcpSave: 'mcp:save',
+  mcpDelete: 'mcp:delete',
+  mcpLogin: 'mcp:login',
+  mcpCancelLogin: 'mcp:cancelLogin',
+  mcpLogout: 'mcp:logout',
+  mcpTest: 'mcp:test',
   evRemoteAccessStatus: 'remoteAccess:status',
   evRemoteAccessPairing: 'remoteAccess:pairing',
   evRemoteAccessDevices: 'remoteAccess:devices',

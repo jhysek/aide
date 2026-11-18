@@ -1,0 +1,51 @@
+# MCP servers
+
+Open **MCP servers** in the sidebar, then **Add MCP server**. For a typical remote
+connection, paste its Streamable HTTP URL, keep OAuth selected, give it a short
+unique name, and choose **Save and log in**. aIDE opens your browser and stores the
+resulting credentials in system-encrypted storage. If the service does not support
+automatic client registration, enter a client ID registered for a native app with a
+loopback callback (`http://127.0.0.1:<random port>/callback`). Optional scopes are
+space separated. Logins time out after five minutes and can be cancelled in aIDE;
+closing MCP settings also cancels an in-progress login.
+
+For token-based services, choose **Bearer token** or **Custom header**, then paste
+the token/header value. Leave the password field blank when editing to keep the
+saved value. **Clear token** removes it. OAuth connections have **Log in** and
+**Log out** actions. Changing a URL or authentication settings clears the old
+credentials. Unlock your keychain if aIDE reports that secure storage is unavailable;
+aIDE does not fall back to storing credentials in plain text.
+
+**Test** initializes a Streamable HTTP session and lists its tools, including
+servers that return SSE response bodies. Local stdio servers are configured with a
+command, one argument per line, and an optional JSON environment object. These
+arguments and environment values are configuration, so use only non-secret values.
+Stdio servers are launched by the agent CLI; test them in an agent run. Legacy SSE
+servers work with Claude Code. Codex supports Streamable HTTP and stdio; it skips
+legacy SSE with a message suggesting the server's HTTP endpoint.
+
+Servers can be enabled for all projects by default. **Project settings → MCP
+servers** overrides those defaults for that project; **Use global defaults** removes
+the overrides. By default, connections are available to workers and image generators.
+Explicitly enable **Allow chat, orchestrator and reviewer** for a server to give
+those roles access too. MCP tools can change external services even during a run
+that cannot edit local files.
+
+Each new run (including resumed workers) gets a snapshot of its enabled servers.
+Existing CLI MCP configurations continue to work; aIDE's same-named entries take
+precedence for that run. Title generation does not receive aIDE's MCP servers.
+Activity shows which connections were supplied or skipped. OAuth tokens refresh
+when they expire within five minutes; failed refreshes skip the server and require
+another login. Long-running agent sessions keep the credentials they started with;
+start a new run if a token expires during a session.
+
+Configurations are stored in `app_settings.mcpServers`, with encrypted credential
+records in `app_settings.mcpSecrets`. Credentials are kept in the main process and
+passed to agent subprocesses using environment variables, never command-line
+arguments. Claude receives an additional private temporary config file containing
+environment references; it is removed on exit or cancellation. Deleting a server
+also removes its credentials and project overrides.
+
+Native CLI configuration references: [Claude Code MCP](https://code.claude.com/docs/en/mcp),
+[Codex MCP](https://developers.openai.com/codex/mcp). OAuth discovery and PKCE follow
+the [MCP authorization specification](https://modelcontextprotocol.io/specification/2025-11-25/basic/authorization).

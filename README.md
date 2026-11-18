@@ -60,6 +60,12 @@ root git repository. Ask it to create tasks to add real Backlog cards, then open
 the reply. Chat does not edit project files or start task runs. Drafts survive tab switches;
 running replies continue in the background and can be stopped with **Stop**.
 
+**MCP connections.** Add servers from **MCP servers** in the sidebar using OAuth,
+a bearer token, a custom authentication header, or a local stdio command. Choose
+connections per project in Project settings. Credentials use system-encrypted
+storage and are supplied to Claude Code and Codex for new runs. See [MCP setup and
+transport support](docs/mcp.md).
+
 Task lifecycle:
 
 1. **Backlog**: drag a card to **In Progress** (or press Run) to start.

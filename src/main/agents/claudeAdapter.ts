@@ -1,3 +1,4 @@
+import { claudeMcpConfig } from '../mcp/config'
 import { dirname } from 'node:path'
 import { parseClaudeLine, type ClaudeParseState } from './parsers'
 import { refineErrorMessage } from './diagnostics'
@@ -9,10 +10,13 @@ export const claudeAdapter: AgentAdapter = {
   provider: 'claude',
   run(opts, onEvent) {
     const args = ['-p', '--output-format', 'stream-json', '--verbose', '--model', opts.model]
+    const mcp = claudeMcpConfig(opts.mcpServers ?? [])
+    if (mcp.file) args.push('--mcp-config', mcp.file)
     if (opts.readOnly) {
       const tools = opts.webSearch ? 'Read,Grep,Glob,WebSearch,WebFetch' : 'Read,Grep,Glob'
       args.push('--tools', tools, '--permission-mode', 'dontAsk')
-      if (opts.webSearch) args.push('--allowedTools', tools)
+      const allowed = [...(opts.webSearch ? [tools] : []), ...(opts.mcpServers ?? []).map((s) => `mcp__${s.name}`)]
+      if (allowed.length) args.push('--allowedTools', allowed.join(','))
     } else {
       // Workers edit a task worktree or workspace files. Auto mode lets them edit and run commands
       // without prompting, while a classifier still blocks risky actions.
@@ -29,7 +33,7 @@ export const claudeAdapter: AgentAdapter = {
     const proc = spawnLines(
       'claude',
       args,
-      { cwd: opts.cwd, stdin: opts.prompt },
+      { cwd: opts.cwd, stdin: opts.prompt, ...(mcp.env ? { env: mcp.env } : {}) },
       (line) => {
         let obj: unknown
         try {
@@ -46,7 +50,7 @@ export const claudeAdapter: AgentAdapter = {
       }
     )
 
-    const result = proc.exit.then((exitCode) => {
+    const result = proc.exit.finally(mcp.cleanup).then((exitCode) => {
       const cancelled = proc.wasKilled()
       const isError = cancelled || exitCode !== 0 || state.isError
       return {
@@ -62,6 +66,6 @@ export const claudeAdapter: AgentAdapter = {
           : undefined
       }
     })
-    return { result, cancel: proc.kill }
+    return { result, cancel: () => { proc.kill(); mcp.cleanup() } }
   }
 }

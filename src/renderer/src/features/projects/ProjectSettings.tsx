@@ -1,3 +1,4 @@
+import type { McpServerView } from '@shared/mcp'
 import { useEffect, useState, type ReactNode } from 'react'
 import { AnimatePresence, motion } from 'motion/react'
 import { toast } from 'sonner'
@@ -52,6 +53,7 @@ function SettingsBody({ project, onClose }: { project: Project; onClose: () => v
   const updateProject = useStore((s) => s.updateProject)
   const removeProject = useStore((s) => s.removeProject)
   const [draft, setDraft] = useState<Project>(() => structuredClone(project))
+  const [mcpServers, setMcpServers] = useState<McpServerView[]>([])
   const [ctx, setCtx] = useState<ProjectContextFiles | null>(null)
   const [preview, setPreview] = useState<'claudeMd' | 'agentsMd' | null>(null)
   const dirty = JSON.stringify(draft) !== JSON.stringify(project)
@@ -59,6 +61,7 @@ function SettingsBody({ project, onClose }: { project: Project; onClose: () => v
   const loadCtx = () => window.aide.projects.context(project.id).then(setCtx)
   useEffect(() => {
     void loadCtx()
+    void window.aide.mcp.list().then(setMcpServers).catch(() => toast.error('Could not load MCP servers'))
   }, [project.id])
 
   // Repository lists are managed separately; keep them in step with the settings draft.
@@ -208,6 +211,17 @@ function SettingsBody({ project, onClose }: { project: Project; onClose: () => v
               <span className="flex-1 text-muted">This folder is a workspace, not a repository. Tasks can edit workspace files directly (for example docs/ or notes), or create new repositories in subfolders.</span>
             </div>
           )}
+        </Section>
+
+        <Section title="MCP servers" description="Choose the connections available to agents in this project. Manage servers from the sidebar.">
+          {mcpServers.length === 0 && <p className="text-[12px] text-muted">No MCP servers configured.</p>}
+          <div className="space-y-2">
+            {mcpServers.map((server) => <label className="flex items-center gap-2 text-[13px]" key={server.id}>
+              <input type="checkbox" checked={draft.settings.mcpOverrides?.[server.id] ?? server.enabledByDefault} onChange={(e) => setSetting('mcpOverrides', { ...draft.settings.mcpOverrides, [server.id]: e.target.checked })} />
+              <span>{server.name}</span><span className="text-xs text-faint">{server.transport}{!server.allowReadOnlyRoles ? ' · workers only' : ''}</span>
+            </label>)}
+          </div>
+          {Object.keys(draft.settings.mcpOverrides ?? {}).length > 0 && <Button size="sm" variant="ghost" onClick={() => setSetting('mcpOverrides', undefined)}>Use global defaults</Button>}
         </Section>
 
         <Section title="Agents" description="Who does what. Subscriptions are used through the Claude Code and Codex CLIs.">

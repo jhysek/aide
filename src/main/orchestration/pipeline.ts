@@ -1,3 +1,4 @@
+import { resolveMcpForRun, mcpRunMessage } from '../mcp/inject'
 import { existsSync, statSync } from 'node:fs'
 import { dirname, join, relative } from 'node:path'
 import { getRepoDescription } from '@shared/repoDescriptions'
@@ -203,7 +204,11 @@ async function runOnce(
   const root = repo.getProject(task.projectId).path
   const checkWorkspaceGit = opts.cwd === root ? watchWorkspaceGit(root) : () => null
   try {
-    const proc = getAdapter(agent.provider).run({ ...agentOpts, model: agent.model }, onEvent)
+    const mcp = await resolveMcpForRun({ projectId: task.projectId, readOnly: !!opts.readOnly, provider: agent.provider })
+    if (ctl.cancelled) throw new CancelledError()
+    const mcpMessage = mcpRunMessage(mcp)
+    if (mcpMessage) onEvent({ type: 'system', text: mcpMessage })
+    const proc = getAdapter(agent.provider).run({ ...agentOpts, model: agent.model, ...(mcp.servers.length ? { mcpServers: mcp.servers } : {}) }, onEvent)
     ctl.current = proc
     ctl.currentRole = role
     const res = await proc.result
@@ -222,9 +227,7 @@ async function runOnce(
     return { res, runId: run.id }
   } catch (error) {
     // A rejected CLI process must not leave a running image phase behind as the worker continues.
-    if (!(error instanceof CancelledError)) {
-      repo.updateRun(run.id, { status: ctl.cancelled ? 'cancelled' : 'failed', endedAt: Date.now() })
-    }
+    repo.updateRun(run.id, { status: ctl.cancelled || error instanceof CancelledError ? 'cancelled' : 'failed', endedAt: Date.now() })
     throw error
   } finally {
     ctl.current = null

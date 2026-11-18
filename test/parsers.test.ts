@@ -24,6 +24,11 @@ describe('parseClaudeLine', () => {
     expect(events.some((e) => e.type === 'tool_result' && !e.isError)).toBe(true)
   })
 
+  it('shows Claude MCP tool names as server.tool', () => {
+    const output = parseClaudeLine({ type: 'assistant', message: { content: [{ type: 'tool_use', name: 'mcp__docs__search', input: { query: 'MCP' } }] } }, { sessionId: null, finalText: '', structured: null, isError: false })
+    expect(output[0]).toMatchObject({ type: 'tool', name: 'docs.search' })
+  })
+
   it('skips empty thinking and keeps assistant text', () => {
     expect(events.filter((e) => e.type === 'thinking')).toHaveLength(0)
     expect(events).toContainEqual({ type: 'text', text: 'DONE' })

@@ -1,6 +1,7 @@
 import { useState } from 'react'
+import { McpSettings } from './McpSettings'
 import { RemoteAccessSettings } from './RemoteAccessSettings'
-import { CircleHelp, FolderPlus, Settings2, Smartphone } from 'lucide-react'
+import { CircleHelp, FolderPlus, Settings2, Smartphone, Plug } from 'lucide-react'
 import { motion } from 'motion/react'
 import { cn } from '@/lib/cn'
 import { Button } from '@/components/ui'
@@ -20,6 +21,7 @@ function hue(id: string): number {
 }
 
 export function Sidebar() {
+  const [mcpOpen, setMcpOpen] = useState(false)
   const [remoteOpen, setRemoteOpen] = useState(false)
   const projects = useStore((s) => s.projects)
   const activeId = useStore((s) => s.activeProjectId)
@@ -142,6 +144,10 @@ export function Sidebar() {
       <Button variant="ghost" className="mt-2 justify-start" onClick={() => setRemoteOpen(true)}>
         <Smartphone size={14} /> Remote access
       </Button>
+      <Button variant="ghost" className="mt-2 justify-start" onClick={() => setMcpOpen(true)}>
+        <Plug size={14} /> MCP servers
+      </Button>
+      {mcpOpen && <McpSettings onClose={() => setMcpOpen(false)} />}
       {remoteOpen && <RemoteAccessSettings onClose={() => setRemoteOpen(false)} />}
 
       {activeId && (
