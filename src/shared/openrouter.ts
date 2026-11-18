@@ -29,6 +29,9 @@ export interface OpenRouterApi {
   budget(): Promise<OpenRouterBudget>
   setBudget(input: { limitUsd: number | null }): Promise<OpenRouterBudget>
   refreshModels(): Promise<import('./types').ModelOption[]>
+  /** Full cached catalog plus the IDs the user enabled for pickers. */
+  catalog(): Promise<{ models: import('./types').ModelOption[]; enabled: string[] }>
+  setEnabledModels(input: { models: string[] }): Promise<{ enabled: string[] }>
   onChanged(cb: () => void): () => void
 }
 
@@ -53,7 +56,7 @@ export interface OpenRouterRequirements {
 
 /** Human-readable capability problems, shared by the renderer picker and main-process validation. */
 export function openRouterIssues(meta: OpenRouterModelMetadata | undefined, req: OpenRouterRequirements = {}): string[] {
-  if (!meta) return ['Not in the current OpenRouter catalog (unavailable or not loaded). Runs are refused until pricing is available.']
+  if (!meta) return ['Not in your enabled OpenRouter models or the current catalog (unavailable or not loaded). Runs are refused until pricing is available.']
   const issues: string[] = []
   if (!meta.supportedParameters.includes('tools')) issues.push('No tool calling, which the coding runtime requires.')
   if (meta.outputModalities.some((m) => m !== 'text')) issues.push('Only text-output models are supported on this route.')

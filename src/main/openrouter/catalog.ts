@@ -1,3 +1,4 @@
+import { z } from 'zod'
 import type { ModelOption } from '@shared/types'
 import type { OpenRouterModelMetadata } from '@shared/openrouter'
 import { changed, OPENROUTER_API, setting, writeSetting } from './settings'
@@ -23,6 +24,25 @@ export function parseCatalog(body: unknown): ModelOption[] {
 }
 export function cachedModels(): ModelOption[] {
   try { return setting<{ models: ModelOption[] }>('openrouter.catalog', { models: [] }).models } catch { return [] }
+}
+const MODEL_ID = /^[A-Za-z0-9_~.\/:+-]{1,256}$/
+export function enabledModelIds(): string[] {
+  let raw: unknown
+  try { raw = setting<unknown>('openrouter.enabledModels', []) } catch { return [] }
+  return Array.isArray(raw) ? [...new Set(raw.filter((id): id is string => typeof id === 'string' && MODEL_ID.test(id)))] : []
+}
+export function setEnabledModels(input: unknown): { enabled: string[] } {
+  const parsed = z.object({ models: z.array(z.string().regex(MODEL_ID)).max(500) }).strict().safeParse(input)
+  if (!parsed.success) throw Error('Invalid OpenRouter model selection.')
+  const enabled = [...new Set(parsed.data.models)]
+  writeSetting('openrouter.enabledModels', enabled)
+  changed()
+  return { enabled }
+}
+/** Cached catalog filtered to the enabled IDs, in enabled order. */
+export function enabledCatalogModels(): ModelOption[] {
+  const byId = new Map(cachedModels().map((m) => [m.model, m]))
+  return enabledModelIds().flatMap((id) => byId.get(id) ?? [])
 }
 let pending: Promise<ModelOption[]> | undefined
 export async function refreshCatalog(force = false): Promise<ModelOption[]> {

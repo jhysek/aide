@@ -1,6 +1,6 @@
 import { connection, saveKey, removeKey, testConnection as testOpenRouter, onOpenRouterChanged } from '../openrouter/settings'
 import { budget, setBudget } from '../openrouter/ledger'
-import { refreshCatalog } from '../openrouter/catalog'
+import { refreshCatalog, cachedModels, enabledModelIds, setEnabledModels } from '../openrouter/catalog'
 import { listModels } from '../agents/registry'
 import { listServerViews, saveServer, deleteServer, setSecret } from '../mcp/registry'
 import { getMcpOAuth } from '../mcp/oauth'
@@ -29,6 +29,8 @@ export function registerIpc(): void {
   handle(IPC.openrouterBudget, () => budget())
   handle(IPC.openrouterSetBudget, setBudget)
   handle(IPC.openrouterRefreshModels, async () => { await refreshCatalog(true); return listModels() })
+  handle(IPC.openrouterCatalog, () => ({ models: cachedModels(), enabled: enabledModelIds() }))
+  handle(IPC.openrouterSetEnabledModels, setEnabledModels)
   onOpenRouterChanged(() => {
     for (const win of BrowserWindow.getAllWindows()) {
       if (!win.isDestroyed()) win.webContents.send(IPC.evOpenrouterChanged)

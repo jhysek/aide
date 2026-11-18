@@ -22,6 +22,8 @@ const api: AideApi = {
     budget: invoke(IPC.openrouterBudget),
     setBudget: invoke(IPC.openrouterSetBudget),
     refreshModels: invoke(IPC.openrouterRefreshModels),
+    catalog: invoke(IPC.openrouterCatalog),
+    setEnabledModels: invoke(IPC.openrouterSetEnabledModels),
     onChanged: subscribe(IPC.evOpenrouterChanged)
   },
   mcp: {

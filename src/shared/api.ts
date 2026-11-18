@@ -124,6 +124,8 @@ export const IPC = {
   openrouterBudget: 'openrouter:budget',
   openrouterSetBudget: 'openrouter:setBudget',
   openrouterRefreshModels: 'openrouter:refreshModels',
+  openrouterCatalog: 'openrouter:catalog',
+  openrouterSetEnabledModels: 'openrouter:setEnabledModels',
   evOpenrouterChanged: 'openrouter:changed',
   mcpList: 'mcp:list',
   mcpSave: 'mcp:save',

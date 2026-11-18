@@ -15,7 +15,10 @@ export function ModelPicker({ models, value, onChange, disabled, label = 'Model'
   const selected = models.find((m) => `${m.provider}:${m.model}` === key)
   const openrouter = models.filter((m) => m.provider === 'openrouter')
   // A saved selection stays visible (and selected) while the catalog is unavailable.
-  const issues = value.provider === 'openrouter' ? openRouterIssues(selected?.openrouter, requires) : []
+  // Models list only enabled OpenRouter models; a saved but disabled model still runs if the full catalog has it.
+  const notEnabled = value.provider === 'openrouter' && !selected
+  const issues = value.provider === 'openrouter' && selected ? openRouterIssues(selected.openrouter, requires)
+    : notEnabled ? ['Not enabled in OpenRouter settings. Enable it there to see capability checks. Runs need it in the current catalog.'] : []
   return (
     <div className="min-w-0 flex-1">
       <div className="flex min-w-0 items-center gap-2">
@@ -30,7 +33,7 @@ export function ModelPicker({ models, value, onChange, disabled, label = 'Model'
             if (m) onChange({ ...value, provider: m.provider, model: m.model, label: m.label })
           }}
         >
-          {!selected && <option value={key}>{value.label ?? value.model}{value.provider === 'openrouter' ? ' (unavailable)' : ''}</option>}
+          {!selected && <option value={key}>{value.label ?? value.model}{value.provider === 'openrouter' ? ' (not enabled)' : ''}</option>}
           <optgroup label="Claude (Claude Code)">
             {models
               .filter((m) => m.provider === 'claude')
@@ -49,7 +52,7 @@ export function ModelPicker({ models, value, onChange, disabled, label = 'Model'
                 </option>
               ))}
           </optgroup>
-          <optgroup label={openrouter.length ? 'OpenRouter (API key · Codex runtime)' : 'OpenRouter (add a key or refresh models)'}>
+          <optgroup label={openrouter.length ? 'OpenRouter (API key · Codex runtime)' : 'OpenRouter (choose models in OpenRouter settings)'}>
             {openrouter.map((m) => {
               const problems = openRouterIssues(m.openrouter, { structuredOutput: requires?.structuredOutput })
               // Models without tool calling cannot run the coding runtime at all.

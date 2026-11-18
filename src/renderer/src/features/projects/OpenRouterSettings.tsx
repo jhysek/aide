@@ -1,16 +1,18 @@
 import { useCallback, useEffect, useState } from 'react'
-import { RefreshCw } from 'lucide-react'
+import { RefreshCw, X } from 'lucide-react'
+import type { ModelOption } from '@shared/types'
 import type { OpenRouterBudget, OpenRouterConnection } from '@shared/openrouter'
 import { Button, Input, Label } from '@/components/ui'
 
 const usd = (amount: number) => `$${amount.toFixed(6)}`
-export function useOpenRouter() {
+export function useOpenRouter({ withCatalog = false }: { withCatalog?: boolean } = {}) {
   const [connection, setConnection] = useState<OpenRouterConnection | null>(null)
   const [budget, setBudget] = useState<OpenRouterBudget | null>(null)
+  const [catalog, setCatalog] = useState<{ models: ModelOption[]; enabled: string[] }>({ models: [], enabled: [] })
   const reload = useCallback(async () => {
-    const [c, b] = await Promise.all([window.aide.openrouter.connection(), window.aide.openrouter.budget()])
-    setConnection(c); setBudget(b)
-  }, [])
+    const [c, b, cat] = await Promise.all([window.aide.openrouter.connection(), window.aide.openrouter.budget(), withCatalog ? window.aide.openrouter.catalog() : undefined])
+    setConnection(c); setBudget(b); if (cat) setCatalog(cat)
+  }, [withCatalog])
   useEffect(() => {
     let mounted = true
     let timer: ReturnType<typeof setTimeout> | undefined
@@ -21,7 +23,7 @@ export function useOpenRouter() {
     window.addEventListener('focus', load)
     return () => { mounted = false; off(); clearTimeout(timer); clearInterval(poll); window.removeEventListener('focus', load) }
   }, [reload])
-  return { connection, budget, reload }
+  return { connection, budget, catalog, reload }
 }
 
 export function OpenRouterSpend({ budget }: { budget: OpenRouterBudget }) {
@@ -39,8 +41,66 @@ export function OpenRouterSpend({ budget }: { budget: OpenRouterBudget }) {
   </div>
 }
 
+const compact = (n: number) => n >= 1_000_000 ? `${+(n / 1_000_000).toFixed(1)}M` : n >= 1000 ? `${Math.round(n / 1000)}k` : String(n)
+const Badge = ({ children }: { children: string }) => <span className="rounded border border-line px-1 text-[10px] text-muted">{children}</span>
+
+function OpenRouterModelChooser({ catalog, busy, onChange }: { catalog: { models: ModelOption[]; enabled: string[] }; busy: boolean; onChange: (models: string[]) => void }) {
+  const [query, setQuery] = useState('')
+  const [onlyCompatible, setOnlyCompatible] = useState(true)
+  const enabled = new Set(catalog.enabled)
+  const byId = new Map(catalog.models.map((m) => [m.model, m]))
+  const q = query.trim().toLowerCase()
+  const visible = catalog.models.filter((m) =>
+    (!onlyCompatible || m.openrouter?.supportedParameters.includes('tools') || enabled.has(m.model)) &&
+    (!q || m.label.toLowerCase().includes(q) || m.model.toLowerCase().includes(q)))
+  const toggle = (id: string) => onChange(enabled.has(id) ? catalog.enabled.filter((x) => x !== id) : [...catalog.enabled, id])
+  return <div className="space-y-2 border-t border-line pt-3">
+    <Label hint={`${catalog.enabled.length} enabled`}>Models available in aIDE</Label>
+    <p className="text-xs text-muted">Only these models appear in project agent settings and chat.</p>
+    {catalog.enabled.length > 0 && <ul className="space-y-1" aria-label="Enabled OpenRouter models">
+      {catalog.enabled.map((id) => {
+        const m = byId.get(id)
+        return <li key={id} className="flex items-center justify-between gap-2 rounded border border-line px-2 py-1 text-xs">
+          <span className="min-w-0 truncate">{m?.label ?? id} <span className="text-muted">{id}</span>{!m && <span className="text-waiting"> · not in catalog</span>}</span>
+          <button type="button" aria-label={`Remove ${id}`} disabled={busy} className="shrink-0 text-muted hover:text-failed" onClick={() => toggle(id)}><X size={12} /></button>
+        </li>
+      })}
+    </ul>}
+    {catalog.models.length === 0
+      ? <p className="text-xs text-muted">Catalog not loaded. Save a key or press Refresh models to list models.</p>
+      : <>
+        <Input aria-label="Search OpenRouter models" placeholder="Search by name or ID" value={query} onChange={(e) => setQuery(e.target.value)} />
+        <label className="flex items-center gap-2 text-xs text-muted"><input type="checkbox" checked={onlyCompatible} onChange={(e) => setOnlyCompatible(e.target.checked)} /> Show only compatible (tool calling)</label>
+        <ul className="max-h-64 space-y-0.5 overflow-y-auto rounded border border-line p-1" aria-label="OpenRouter catalog">
+          {visible.map((m) => {
+            const meta = m.openrouter
+            const tools = !!meta?.supportedParameters.includes('tools')
+            const on = enabled.has(m.model)
+            const blocked = !tools && !on
+            return <li key={m.model}>
+              <label className="flex items-start gap-2 rounded px-1 py-0.5 text-xs hover:bg-white/5" title={blocked ? 'No tool calling, which the coding runtime requires.' : m.model}>
+                <input type="checkbox" className="mt-0.5" checked={on} disabled={busy || blocked} onChange={() => toggle(m.model)} />
+                <span className="min-w-0 flex-1">
+                  <span className="block truncate">{m.label}</span>
+                  <span className="block truncate text-muted">{m.model}</span>
+                  <span className="flex flex-wrap gap-1">
+                    {tools && <Badge>tools</Badge>}
+                    {meta?.supportedParameters.includes('structured_outputs') && <Badge>structured</Badge>}
+                    {meta?.inputModalities.includes('image') && <Badge>image in</Badge>}
+                    {!!meta?.contextLength && <Badge>{`${compact(meta.contextLength)} ctx`}</Badge>}
+                  </span>
+                </span>
+              </label>
+            </li>
+          })}
+          {visible.length === 0 && <li className="p-1 text-xs text-muted">No matching models.</li>}
+        </ul>
+      </>}
+  </div>
+}
+
 export function OpenRouterSettingsPanel() {
-  const { connection, budget, reload } = useOpenRouter()
+  const { connection, budget, catalog, reload } = useOpenRouter({ withCatalog: true })
   const [key, setKey] = useState('')
   const [limit, setLimit] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
@@ -84,6 +144,7 @@ export function OpenRouterSettingsPanel() {
         <Button size="sm" disabled={busy} onClick={() => void action(async () => { await window.aide.openrouter.refreshModels() })}><RefreshCw size={12} /> Refresh models</Button>
       </div>
     </>}
+    <OpenRouterModelChooser catalog={catalog} busy={busy} onChange={(models) => void action(async () => { await window.aide.openrouter.setEnabledModels({ models }) })} />
     <form className="space-y-2 border-t border-line pt-3" onSubmit={(e) => {
       e.preventDefault()
       const value = limit ?? (budget?.limitUsd == null ? '' : String(budget.limitUsd))

@@ -7,7 +7,7 @@ import { configureMcpStorage } from '../src/main/mcp/registry'
 import { connection, credential, removeKey, saveKey, setting, testConnection, writeSetting } from '../src/main/openrouter/settings'
 import { budget, pendingRequests, reconcile, rememberGeneration, requestFinished, reserve, setBudget, settle, weekStart } from '../src/main/openrouter/ledger'
 import { usdUnits, validateLimit } from '../src/main/openrouter/money'
-import { cachedModels, modelMetadata, parseCatalog, refreshCatalog, validateCapabilities } from '../src/main/openrouter/catalog'
+import { cachedModels, enabledModelIds, setEnabledModels, modelMetadata, parseCatalog, refreshCatalog, validateCapabilities } from '../src/main/openrouter/catalog'
 import { boundRequest } from '../src/main/openrouter/bounds'
 import { OpenRouterGateway } from '../src/main/openrouter/gateway'
 import { SseDecoder } from '../src/main/openrouter/sse'
@@ -78,6 +78,25 @@ describe('OpenRouter local credentials', () => {
     expect(result.status).toBe('unavailable')
     expect(JSON.stringify(result)).not.toContain(KEY)
     expect(fetch.mock.calls.every(([url]) => url.endsWith('/key'))).toBe(true)
+  })
+})
+
+describe('enabled OpenRouter models', () => {
+  it('validates and dedupes the selection', () => {
+    expect(enabledModelIds()).toEqual([])
+    expect(setEnabledModels({ models: [model, model, 'a/b'] })).toEqual({ enabled: [model, 'a/b'] })
+    expect(enabledModelIds()).toEqual([model, 'a/b'])
+    for (const bad of [null, 'x', { models: 'x' }, { models: ['bad id'] }, { models: [model], extra: 1 }, { models: Array.from({ length: 501 }, (_, i) => `m/${i}`) }])
+      expect(() => setEnabledModels(bad)).toThrow(/Invalid/)
+    expect(enabledModelIds()).toEqual([model, 'a/b'])
+  })
+  it('lists only enabled OpenRouter models but keeps metadata for all', async () => {
+    const { listModels } = await import('../src/main/agents/registry')
+    expect(listModels().filter((m) => m.provider === 'openrouter')).toEqual([])
+    expect(listModels().map((m) => m.provider)).toContain('claude')
+    expect((await modelMetadata(model)).contextLength).toBe(1000)
+    setEnabledModels({ models: ['missing/one', model] })
+    expect(listModels().filter((m) => m.provider === 'openrouter').map((m) => m.model)).toEqual([model])
   })
 })
 

@@ -5,7 +5,7 @@ import type { ModelOption, Provider } from '@shared/types'
 import { claudeAdapter } from './claudeAdapter'
 import { codexAdapter } from './codexAdapter'
 import { openrouterAdapter } from './openrouterAdapter'
-import { cachedModels } from '../openrouter/catalog'
+import { enabledCatalogModels } from '../openrouter/catalog'
 import type { AgentAdapter } from './types'
 
 const adapters: Record<Provider, AgentAdapter> = {
@@ -53,5 +53,5 @@ function codexModels(): ModelOption[] {
 }
 
 export function listModels(): ModelOption[] {
-  return [...CLAUDE_MODELS, ...codexModels(), ...cachedModels()]
+  return [...CLAUDE_MODELS, ...codexModels(), ...enabledCatalogModels()]
 }
