@@ -1,13 +1,15 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
-import { FileText, FolderOpen, ListTodo, LoaderCircle, Plus, Trash2 } from 'lucide-react'
+import { CircleHelp, FileText, FolderOpen, History, ListTodo, LoaderCircle, Plus, Trash2 } from 'lucide-react'
 import { toast } from 'sonner'
 import { docsDir, type Project, type ProjectDocument } from '@shared/types'
 import { Button, Dialog } from '@/components/ui'
 import { cn } from '@/lib/cn'
 import { timeAgo } from '@/lib/format'
 import { useStore } from '@/store/useStore'
+import { Timeline } from '@/features/task/Timeline'
+import { FollowUpComposer } from '@/features/task/FollowUpComposer'
 
 export function DocumentsView({ project }: { project: Project }) {
   const tasks = useStore((s) => s.tasks)
@@ -19,6 +21,7 @@ export function DocumentsView({ project }: { project: Project }) {
   const [readError, setReadError] = useState<string | null>(null)
   const [deleting, setDeleting] = useState<ProjectDocument | null>(null)
   const [deleteBusy, setDeleteBusy] = useState(false)
+  const [revisionsOpen, setRevisionsOpen] = useState(false)
   const generation = useRef(0)
   const choose = useCallback((path: string | null) => {
     useStore.setState((s) => ({ selectedDocument: { ...s.selectedDocument, [project.id]: path } }))
@@ -53,6 +56,7 @@ export function DocumentsView({ project }: { project: Project }) {
   const document = documents.find((d) => d.path === selected)
   const linkedTask = document?.taskId ? tasks[document.taskId] : undefined
   const running = linkedTask?.runState === 'running'
+  const needsInput = linkedTask?.runState === 'needs_input'
   const writing = Object.values(tasks).filter((t) => t.projectId === project.id && t.mode === 'plan' && t.runState === 'running' && !t.documentPath)
 
   useEffect(() => {
@@ -120,24 +124,50 @@ export function DocumentsView({ project }: { project: Project }) {
       <section className="flex min-w-0 flex-1 flex-col">
         {document ? <>
           <div className="flex shrink-0 flex-wrap items-center gap-2 border-b border-line p-3">
-            <Button size="sm" variant="primary" disabled={content === null || running} onClick={implement}><Plus size={13} /> Create task from plan</Button>
+            <Button size="sm" variant="primary" disabled={content === null || running || needsInput} title={needsInput ? 'The planner is waiting for your answer — the plan is mid-revision' : running ? 'The planner is still revising this plan' : undefined} onClick={implement}><Plus size={13} /> Create task from plan</Button>
             {document.taskId && <Button size="sm" variant="secondary" onClick={() => {
               const store = useStore.getState()
               store.setProjectTab(project.id, 'tasks')
               store.selectTask(document.taskId)
             }}><ListTodo size={13} /> Open task</Button>}
             <Button size="sm" variant="ghost" title="Reveal in Finder" onClick={() => void window.aide.documents.reveal(project.id, document.path).catch((e) => toast.error(String(e)))}><FolderOpen size={14} /> Reveal in Finder</Button>
-            <Button size="icon" variant="ghost" className="ml-auto" title="Delete document" disabled={running} onClick={() => setDeleting(document)}><Trash2 size={14} /></Button>
+            {linkedTask && <Button size="sm" variant={revisionsOpen ? 'secondary' : 'ghost'} className="ml-auto" title="Show follow-up prompts and planner output" onClick={() => setRevisionsOpen((v) => !v)}><History size={14} /> Revisions</Button>}
+            <Button size="icon" variant="ghost" className={linkedTask ? undefined : 'ml-auto'} title="Delete document" disabled={running} onClick={() => setDeleting(document)}><Trash2 size={14} /></Button>
           </div>
           {running && <div role="status" className="flex items-center gap-2 border-b border-line bg-accent/10 px-5 py-2 text-[12px] text-accent"><LoaderCircle size={13} className="animate-spin" /> The planner is revising this document…</div>}
-          <div className="selectable min-h-0 flex-1 overflow-auto p-6">
-            {readError ? <p className="text-[13px] text-failed">{readError}</p> : content === null ? <p className="text-[13px] text-muted">Loading document…</p> : (
-              <article className="document-markdown mx-auto max-w-4xl">
-                <ReactMarkdown remarkPlugins={[remarkGfm]} skipHtml components={{
-                  a: ({ href, children }) => <a href={href && /^https?:\/\//i.test(href) ? href : undefined} target="_blank" rel="noopener noreferrer" onClick={(e) => { if (!href || !/^https?:\/\//i.test(href)) e.preventDefault() }}>{children}</a>
-                }}>{content}</ReactMarkdown>
-              </article>
-            )}
+          <div className="flex min-h-0 flex-1">
+            <div className="flex min-w-0 flex-1 flex-col">
+            <div className="selectable min-h-0 flex-1 overflow-auto p-6">
+              {readError ? <p className="text-[13px] text-failed">{readError}</p> : content === null ? <p className="text-[13px] text-muted">Loading document…</p> : (
+                <article className="document-markdown mx-auto max-w-4xl">
+                  <ReactMarkdown remarkPlugins={[remarkGfm]} skipHtml components={{
+                    a: ({ href, children }) => <a href={href && /^https?:\/\//i.test(href) ? href : undefined} target="_blank" rel="noopener noreferrer" onClick={(e) => { if (!href || !/^https?:\/\//i.test(href)) e.preventDefault() }}>{children}</a>
+                  }}>{content}</ReactMarkdown>
+                </article>
+              )}
+            </div>
+              {linkedTask ? (
+                <div className="shrink-0 border-t border-line p-3">
+                  <div className="mx-auto max-w-4xl">
+                    {needsInput && linkedTask.statusText && (
+                      <div className="mb-2 rounded-lg border border-waiting/40 bg-waiting/10 p-3">
+                        <div className="flex items-center gap-1.5 text-[12px] font-semibold text-waiting"><CircleHelp size={14} /> The planner needs your input</div>
+                        <p className="selectable mt-1.5 max-h-48 overflow-y-auto text-[13px] leading-relaxed whitespace-pre-wrap text-fg/90">{linkedTask.statusText}</p>
+                      </div>
+                    )}
+                    {linkedTask.runState === 'failed' && linkedTask.statusText && <p className="selectable mb-2 text-[12px] text-failed">{linkedTask.statusText}</p>}
+                    <FollowUpComposer
+                      task={linkedTask}
+                      autoFocus={needsInput}
+                      placeholder={running ? 'Steer the planner — your message is delivered right away…' : needsInput ? 'Answer the planner’s question…' : 'Ask for changes to this plan… (⌘↵ to send)'}
+                    />
+                  </div>
+                </div>
+              ) : (
+                <p className="shrink-0 border-t border-line p-3 text-center text-[12px] text-muted">This document has no planner task, so it can’t be refined here. Create a new plan to revise it.</p>
+              )}
+            </div>
+            {linkedTask && revisionsOpen && <aside className="w-[360px] shrink-0 border-l border-line"><Timeline taskId={linkedTask.id} /></aside>}
           </div>
         </> : <div className="flex flex-1 items-center justify-center text-[13px] text-faint">Select a document to read its plan.</div>}
       </section>

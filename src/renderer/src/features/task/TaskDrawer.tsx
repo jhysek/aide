@@ -9,7 +9,6 @@ import {
   FolderGit2,
   GitBranch,
   Maximize2,
-  MessageSquareReply,
   Minimize2,
   Play,
   RotateCcw,
@@ -21,17 +20,13 @@ import {
 import { cn } from '@/lib/cn'
 import { Button, Dialog, ProviderDot, RunStateBadge } from '@/components/ui'
 import { FileMentionTextarea } from '@/components/FileMentionTextarea'
-import { AttachButton, filesToUploads, ThumbStrip, useImageDropHandlers, usePendingImages } from '@/components/ImageAttachments'
+import { AttachButton, filesToUploads, ThumbStrip, useImageDropHandlers } from '@/components/ImageAttachments'
 import { useStore } from '@/store/useStore'
 import { WORKSPACE_TARGET, type DiffSummary, type Task } from '@shared/types'
 import { Timeline } from './Timeline'
+import { FollowUpComposer, errorText } from './FollowUpComposer'
 import { DiffView } from './DiffView'
 import { ConflictPanel } from './ConflictPanel'
-
-function errorText(e: unknown): string {
-  const m = e instanceof Error ? e.message : String(e)
-  return m.replace(/^Error invoking remote method '[^']*': (Error: )?/, '')
-}
 
 const COLUMN_LABEL = { backlog: 'Backlog', in_progress: 'In Progress', review: 'Review', done: 'Done' } as const
 
@@ -70,15 +65,12 @@ function DrawerContent({ task, expanded }: { task: Task; expanded: boolean }) {
   const [tab, setTab] = useState<'activity' | 'changes'>('activity')
   const [summary, setSummary] = useState<DiffSummary | null>(null)
   const [conflicts, setConflicts] = useState({ withMain: [] as string[], inWorktree: [] as string[] })
-  const [feedback, setFeedback] = useState('')
   const [title, setTitle] = useState(task.title)
   const [description, setDescription] = useState(task.description)
   const syncedTitle = useRef(task.title)
   const [workerMenu, setWorkerMenu] = useState(false)
   const isPlan = task.mode === 'plan'
   const running = task.runState === 'running'
-  const pending = usePendingImages()
-  const feedbackDrop = useImageDropHandlers(pending.add)
   const [thumbs, setThumbs] = useState<Record<string, string>>({})
   const [viewing, setViewing] = useState<string | null>(null)
   const addToTask = async (files: File[]) => {
@@ -89,29 +81,12 @@ function DrawerContent({ task, expanded }: { task: Task; expanded: boolean }) {
     }
   }
   const descDrop = useImageDropHandlers((files) => !running && void addToTask(files))
-  const sendFeedback = async (): Promise<void> => {
-    const text = feedback.trim()
-    if (!text && !pending.items.length) return
-    try {
-      const uploads = await pending.toUploads()
-      if (running) await window.aide.tasks.steer(task.id, text, uploads)
-      else await window.aide.tasks.requestChanges(task.id, text, uploads)
-    } catch (e) {
-      toast.error(errorText(e))
-      return
-    }
-    setFeedback('')
-    pending.clear()
-    setTab('activity')
-  }
   const done = task.column === 'done'
 
   useEffect(() => {
     setTitle(task.title)
     syncedTitle.current = task.title
     setDescription(task.description)
-    setFeedback('')
-    pending.clear()
     setViewing(null)
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [task.id])
@@ -347,16 +322,11 @@ function DrawerContent({ task, expanded }: { task: Task; expanded: boolean }) {
           </div>
 
           {(running || task.column !== 'backlog' || !!task.worktreePath || !!task.appliedCommit) && (
-            <div className="mt-3" onDragOver={feedbackDrop.onDragOver} onDrop={feedbackDrop.onDrop}>
-              <ThumbStrip items={pending.items} onRemove={pending.remove} className="mb-2" />
-              <div className="flex gap-1.5">
-              <FileMentionTextarea
-                projectId={task.projectId}
-                value={feedback}
-                onValueChange={setFeedback}
-                onPaste={feedbackDrop.onPaste}
-                rows={1}
+            <div className="mt-3">
+              <FollowUpComposer
+                task={task}
                 autoFocus={task.runState === 'needs_input'}
+                onSent={() => setTab('activity')}
                 placeholder={
                   running
                     ? 'Steer the agent — your message is delivered right away…'
@@ -368,16 +338,7 @@ function DrawerContent({ task, expanded }: { task: Task; expanded: boolean }) {
                     ? 'Something wrong? Tell the agent what to fix…'
                     : 'Tell the agent what to change…'
                 }
-                className="min-h-8 py-1.5"
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) void sendFeedback()
-                }}
               />
-              <AttachButton onFiles={pending.add} title="Attach images (or paste / drop them)" />
-              <Button disabled={!feedback.trim() && !pending.items.length} onClick={() => void sendFeedback()} title={running ? 'Send to the running agent (⌘↵)' : task.runState === 'needs_input' ? 'Send answer (⌘↵)' : 'Send to the agent (⌘↵)'}>
-                <MessageSquareReply size={14} />
-              </Button>
-              </div>
             </div>
           )}
         </div>
