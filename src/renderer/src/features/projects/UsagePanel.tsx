@@ -5,9 +5,23 @@ import type { ProviderUsage, SubscriptionUsage, UsageWindow } from '@shared/type
 import { Button } from '@/components/ui'
 import { cn } from '@/lib/cn'
 import { resetIn } from '@/lib/format'
+import { budgetPercent, formatUsd, isExhausted } from '@/lib/openrouterUsage'
+import type { OpenRouterBudget } from '@shared/openrouter'
 
-function Row({ label, w }: { label: string; w: UsageWindow | null }) {
-  if (!w) {
+function Row({
+  label,
+  usedPercent,
+  resetsAt,
+  right,
+  title
+}: {
+  label: string
+  usedPercent: number | null
+  resetsAt?: number | null
+  right?: string
+  title?: string
+}) {
+  if (usedPercent === null && !right) {
     return (
       <div className="flex items-center gap-2 text-[11px] text-faint">
         <span className="w-8 shrink-0">{label}</span>
@@ -15,21 +29,59 @@ function Row({ label, w }: { label: string; w: UsageWindow | null }) {
       </div>
     )
   }
-  const pct = Math.round(w.usedPercent)
-  const color = w.usedPercent >= 90 ? 'bg-failed' : w.usedPercent >= 70 ? 'bg-waiting' : 'bg-accent'
+  const color =
+    usedPercent !== null && usedPercent >= 90
+      ? 'bg-failed'
+      : usedPercent !== null && usedPercent >= 70
+        ? 'bg-waiting'
+        : 'bg-accent'
   return (
     <div
       className="flex items-center gap-2 text-[11px]"
-      title={w.resetsAt ? `Resets ${new Date(w.resetsAt).toLocaleString()}` : undefined}
+      title={title ?? (resetsAt ? `Resets ${new Date(resetsAt).toLocaleString()}` : undefined)}
     >
       <span className="w-8 shrink-0 text-muted">{label}</span>
       <span className="h-1 min-w-0 flex-1 overflow-hidden rounded bg-white/10">
-        <span className={cn('block h-full rounded', color)} style={{ width: `${w.usedPercent}%` }} />
+        {usedPercent !== null && (
+          <span className={cn('block h-full rounded', color)} style={{ width: `${usedPercent}%` }} />
+        )}
       </span>
-      <span className="w-8 shrink-0 text-right text-fg tabular-nums">{pct}%</span>
+      <span className="w-8 shrink-0 text-right text-fg tabular-nums">
+        {right ?? `${Math.round(usedPercent ?? 0)}%`}
+      </span>
       <span className="w-[58px] shrink-0 truncate text-right text-faint tabular-nums">
-        {w.resetsAt ? resetIn(w.resetsAt) : ''}
+        {resetsAt ? resetIn(resetsAt) : ''}
       </span>
+    </div>
+  )
+}
+
+function WindowRow({ label, w }: { label: string; w: UsageWindow | null }) {
+  return <Row label={label} usedPercent={w ? w.usedPercent : null} resetsAt={w?.resetsAt} />
+}
+
+function OpenRouterProvider({ budget: b }: { budget: OpenRouterBudget }) {
+  const title = `Spent $${b.spentUsd.toFixed(6)} · Reserved $${b.reservedUsd.toFixed(6)} · Resets ${new Date(b.resetsAt).toLocaleString()}`
+  return (
+    <div className="flex flex-col gap-1">
+      <div className="flex items-baseline gap-1.5 text-[11px]">
+        <span className="font-medium text-fg">OpenRouter</span>
+        <span className="truncate text-faint">billed USD</span>
+      </div>
+      <Row
+        label="Week"
+        usedPercent={budgetPercent(b)}
+        resetsAt={b.resetsAt}
+        right={b.limitUsd === null ? '∞' : undefined}
+        title={title}
+      />
+      <div className="flex items-baseline gap-1 text-[11px] text-muted tabular-nums" title={title}>
+        <span>
+          {formatUsd(b.spentUsd)} spent{b.limitUsd !== null && ` of ${formatUsd(b.limitUsd)}`}
+        </span>
+        {b.reservedUsd > 0 && <span className="text-faint">· {formatUsd(b.reservedUsd)} reserved</span>}
+        {isExhausted(b) && <span className="ml-auto text-failed">Budget exhausted</span>}
+      </div>
     </div>
   )
 }
@@ -46,8 +98,8 @@ function Provider({ name, u }: { name: string; u: ProviderUsage }) {
       </div>
       {u.status === 'ok' ? (
         <>
-          <Row label="5h" w={u.fiveHour} />
-          <Row label="Week" w={u.weekly} />
+          <WindowRow label="5h" w={u.fiveHour} />
+          <WindowRow label="Week" w={u.weekly} />
         </>
       ) : (
         <div className="truncate text-[11px] text-muted" title={u.message}>
@@ -116,11 +168,9 @@ export function UsagePanel() {
       ) : (
         <div className="text-[11px] text-faint">Loading…</div>
       )}
-      {openrouter.connection?.hasKey && openrouter.budget && <div className="border-t border-line pt-2 text-[11px]" title={`Reserved $${openrouter.budget.reservedUsd.toFixed(6)} · Resets ${new Date(openrouter.budget.resetsAt).toUTCString()}`}>
-        <p className="font-medium">OpenRouter · billed USD</p>
-        <p>${openrouter.budget.spentUsd.toFixed(4)} spent · ${openrouter.budget.reservedUsd.toFixed(4)} reserved</p>
-        <p className={openrouter.budget.remainingUsd === 0 ? 'text-failed' : 'text-muted'}>{openrouter.budget.remainingUsd === null ? 'Unlimited' : openrouter.budget.remainingUsd === 0 ? 'Budget exhausted' : `$${openrouter.budget.remainingUsd.toFixed(4)} remaining`}</p>
-      </div>}
+      {openrouter.connection?.hasKey && openrouter.budget && (
+        <OpenRouterProvider budget={openrouter.budget} />
+      )}
     </div>
   )
 }
