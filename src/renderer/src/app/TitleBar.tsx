@@ -3,28 +3,9 @@ import { Button } from '@/components/ui'
 import { AppMenu } from './AppMenu'
 import { useActiveProject, useStore } from '@/store/useStore'
 
-function Counter({ n, label, color, pulse }: { n: number; label: string; color: string; pulse?: boolean }) {
-  return (
-    <span className={`flex items-center gap-1.5 text-[12px] ${n ? 'text-fg/90' : 'text-faint'}`}>
-      <span
-        className={`h-1.5 w-1.5 rounded-full ${pulse && n ? 'animate-pulse-dot' : ''}`}
-        style={{ background: n ? color : 'var(--color-faint)', boxShadow: n ? `0 0 8px ${color}` : undefined }}
-      />
-      <span className="font-semibold tabular-nums">{n}</span>
-      <span className="text-muted">{label}</span>
-    </span>
-  )
-}
-
 export function TitleBar() {
   const project = useActiveProject()
-  const tasks = useStore((s) => s.tasks)
   const set = useStore((s) => s.set)
-  const all = Object.values(tasks)
-  const running = all.filter((t) => t.runState === 'running').length
-  const waiting = all.filter((t) => t.runState === 'waiting').length
-  const needsInput = all.filter((t) => t.runState === 'needs_input').length
-  const failed = all.filter((t) => t.runState === 'failed').length
 
   return (
     <header className="drag-region flex h-[52px] shrink-0 items-center gap-4 pr-4 pl-[88px]">
@@ -39,14 +20,7 @@ export function TitleBar() {
         </>
       )}
 
-      <div className="no-drag glass ml-auto flex h-8 items-center gap-4 rounded-full px-4">
-        <Counter n={running} label="running" color="var(--color-running)" pulse />
-        <Counter n={waiting} label="waiting for you" color="var(--color-waiting)" />
-        <Counter n={needsInput} label="? needs input" color="var(--color-waiting)" />
-        <Counter n={failed} label="failed" color="var(--color-failed)" />
-      </div>
-
-      <div className="no-drag flex items-center gap-2">
+      <div className="no-drag ml-auto flex items-center gap-2">
         {project && (
           <Button variant="gradient" size="sm" className="h-8 px-3" onClick={() => set({ newTaskOpen: true })}>
             <Plus size={14} /> New task
