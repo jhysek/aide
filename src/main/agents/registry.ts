@@ -4,11 +4,14 @@ import { join } from 'node:path'
 import type { ModelOption, Provider } from '@shared/types'
 import { claudeAdapter } from './claudeAdapter'
 import { codexAdapter } from './codexAdapter'
+import { openrouterAdapter } from './openrouterAdapter'
+import { cachedModels } from '../openrouter/catalog'
 import type { AgentAdapter } from './types'
 
 const adapters: Record<Provider, AgentAdapter> = {
   claude: claudeAdapter,
-  codex: codexAdapter
+  codex: codexAdapter,
+  openrouter: openrouterAdapter
 }
 
 export function getAdapter(provider: Provider): AgentAdapter {
@@ -50,5 +53,5 @@ function codexModels(): ModelOption[] {
 }
 
 export function listModels(): ModelOption[] {
-  return [...CLAUDE_MODELS, ...codexModels()]
+  return [...CLAUDE_MODELS, ...codexModels(), ...cachedModels()]
 }

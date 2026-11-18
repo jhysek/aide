@@ -1,4 +1,5 @@
 import { useState } from 'react'
+import { OpenRouterSettings } from './OpenRouterSettings'
 import { McpSettings } from './McpSettings'
 import { RemoteAccessSettings } from './RemoteAccessSettings'
 import { CircleHelp, Coffee, FolderPlus, Settings2, Smartphone, Plug } from 'lucide-react'
@@ -21,6 +22,7 @@ function hue(id: string): number {
 }
 
 export function Sidebar() {
+  const [openrouterOpen, setOpenrouterOpen] = useState(false)
   const [mcpOpen, setMcpOpen] = useState(false)
   const [remoteOpen, setRemoteOpen] = useState(false)
   const projects = useStore((s) => s.projects)
@@ -162,6 +164,10 @@ export function Sidebar() {
         </div>
       )}
       <UsagePanel />
+      <Button variant="ghost" className="mt-2 justify-start" onClick={() => setOpenrouterOpen(true)}>
+        <Settings2 size={14} /> OpenRouter & spending
+      </Button>
+      {openrouterOpen && <OpenRouterSettings onClose={() => setOpenrouterOpen(false)} />}
       <Button variant="ghost" className="mt-2 justify-start" onClick={() => setRemoteOpen(true)}>
         <Smartphone size={14} /> Remote access
       </Button>

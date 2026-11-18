@@ -1,4 +1,4 @@
-export type Provider = 'claude' | 'codex'
+export type Provider = 'claude' | 'codex' | 'openrouter'
 
 /** Loose files in a project folder that is not itself a repository. */
 export const WORKSPACE_TARGET = '@workspace'
@@ -156,6 +156,7 @@ export interface ModelOption {
   model: string
   label: string
   description?: string
+  openrouter?: import('./openrouter').OpenRouterModelMetadata
 }
 
 export interface Project {
@@ -298,7 +299,7 @@ export type AgentEvent =
   | { type: 'thinking'; text: string }
   | { type: 'tool'; name: string; input: string }
   | { type: 'tool_result'; output: string; isError?: boolean }
-  | { type: 'usage'; inputTokens?: number; outputTokens?: number; costUsd?: number }
+  | { type: 'usage'; inputTokens?: number; outputTokens?: number; costUsd?: number; costKind?: 'billed' | 'estimate' }
   | { type: 'result'; text: string; isError: boolean }
   | { type: 'stderr'; text: string }
   | { type: 'system'; text: string }

@@ -4,7 +4,7 @@ import Database from 'better-sqlite3'
 import { drizzle, type BetterSQLite3Database } from 'drizzle-orm/better-sqlite3'
 import * as schema from './schema'
 
-export type DB = BetterSQLite3Database<typeof schema>
+export type DB = BetterSQLite3Database<typeof schema> & { $client: Database.Database }
 
 let db: DB | null = null
 
@@ -14,6 +14,11 @@ export function initDb(userDataDir: string): DB {
   sqlite.pragma('journal_mode = WAL')
   sqlite.pragma('foreign_keys = ON')
   sqlite.exec(schema.DDL)
+  const billingCols = sqlite.prepare('PRAGMA table_info(openrouter_requests)').all() as { name: string }[]
+  if (!billingCols.some((c) => c.name === 'finished_at')) sqlite.exec('ALTER TABLE openrouter_requests ADD COLUMN finished_at INTEGER')
+  // A prior process may have stopped mid-stream. Keep its reservation and reconcile only
+  // after the provider confirms a final generation; never infer zero from interrupted runs.
+  sqlite.prepare('UPDATE openrouter_requests SET finished_at = ? WHERE actual_units IS NULL AND finished_at IS NULL').run(Date.now())
   const cols = sqlite.prepare('PRAGMA table_info(tasks)').all() as { name: string }[]
   if (!cols.some((c) => c.name === 'attachments')) {
     sqlite.exec("ALTER TABLE tasks ADD COLUMN attachments TEXT NOT NULL DEFAULT '[]'")

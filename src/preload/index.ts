@@ -14,6 +14,16 @@ function subscribe<T>(channel: string) {
 }
 
 const api: AideApi = {
+  openrouter: {
+    connection: invoke(IPC.openrouterConnection),
+    saveKey: invoke(IPC.openrouterSaveKey),
+    removeKey: invoke(IPC.openrouterRemoveKey),
+    test: invoke(IPC.openrouterTest),
+    budget: invoke(IPC.openrouterBudget),
+    setBudget: invoke(IPC.openrouterSetBudget),
+    refreshModels: invoke(IPC.openrouterRefreshModels),
+    onChanged: subscribe(IPC.evOpenrouterChanged)
+  },
   mcp: {
     list: invoke(IPC.mcpList) as AideApi['mcp']['list'],
     save: invoke(IPC.mcpSave) as AideApi['mcp']['save'],

@@ -1,3 +1,4 @@
+import { useOpenRouter } from './OpenRouterSettings'
 import { RefreshCw } from 'lucide-react'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import type { ProviderUsage, SubscriptionUsage, UsageWindow } from '@shared/types'
@@ -58,6 +59,7 @@ function Provider({ name, u }: { name: string; u: ProviderUsage }) {
 }
 
 export function UsagePanel() {
+  const openrouter = useOpenRouter()
   const [data, setData] = useState<SubscriptionUsage | null>(null)
   const [loading, setLoading] = useState(false)
   const [, setTick] = useState(0)
@@ -114,6 +116,11 @@ export function UsagePanel() {
       ) : (
         <div className="text-[11px] text-faint">Loading…</div>
       )}
+      {openrouter.connection?.hasKey && openrouter.budget && <div className="border-t border-line pt-2 text-[11px]" title={`Reserved $${openrouter.budget.reservedUsd.toFixed(6)} · Resets ${new Date(openrouter.budget.resetsAt).toUTCString()}`}>
+        <p className="font-medium">OpenRouter · billed USD</p>
+        <p>${openrouter.budget.spentUsd.toFixed(4)} spent · ${openrouter.budget.reservedUsd.toFixed(4)} reserved</p>
+        <p className={openrouter.budget.remainingUsd === 0 ? 'text-failed' : 'text-muted'}>{openrouter.budget.remainingUsd === null ? 'Unlimited' : openrouter.budget.remainingUsd === 0 ? 'Budget exhausted' : `$${openrouter.budget.remainingUsd.toFixed(4)} remaining`}</p>
+      </div>}
     </div>
   )
 }

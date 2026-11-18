@@ -206,7 +206,7 @@ function EventRow({ event }: { event: AgentEvent }) {
         <div className="pl-5 font-mono text-[10px] text-faint">
           {event.inputTokens != null && `${event.inputTokens.toLocaleString()} in · `}
           {event.outputTokens != null && `${event.outputTokens.toLocaleString()} out`}
-          {event.costUsd != null && ` · ≈ $${event.costUsd.toFixed(3)} API-equivalent`}
+          {event.costUsd != null && (event.costKind === 'billed' ? ` · $${event.costUsd.toFixed(6)} billed USD` : ` · ≈ $${event.costUsd.toFixed(3)} API-equivalent`)}
         </div>
       )
     default:

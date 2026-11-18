@@ -65,7 +65,7 @@ export function withWritableNpmCache<T extends Record<string, string | undefined
  */
 export function agentEnv(): NodeJS.ProcessEnv {
   const env = withWritableNpmCache(stripPackageManagerEnv({ ...process.env }))
-  for (const key of ['ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'OPENAI_API_KEY', 'CLAUDECODE', 'ELECTRON_RUN_AS_NODE']) {
+  for (const key of ['ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'OPENAI_API_KEY', 'OPENAI_BASE_URL', 'OPENAI_API_BASE', 'OPENROUTER_API_KEY', 'OPENROUTER_BASE_URL', 'AIDE_OPENROUTER_GATEWAY_TOKEN', 'CLAUDECODE', 'ELECTRON_RUN_AS_NODE']) {
     delete env[key]
   }
   return env

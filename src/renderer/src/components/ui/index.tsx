@@ -114,8 +114,8 @@ export function Kbd({ children, className }: { children: ReactNode; className?: 
 export function ProviderDot({ provider, className }: { provider: Provider; className?: string }) {
   return (
     <span
-      className={cn('inline-block h-2 w-2 shrink-0 rounded-full', provider === 'claude' ? 'bg-claude' : 'bg-codex', className)}
-      style={{ boxShadow: `0 0 8px ${provider === 'claude' ? 'rgb(236 139 94 / .7)' : 'rgb(61 220 151 / .7)'}` }}
+      className={cn('inline-block h-2 w-2 shrink-0 rounded-full', provider === 'claude' ? 'bg-claude' : provider === 'openrouter' ? 'bg-violet-400' : 'bg-codex', className)}
+      style={{ boxShadow: `0 0 8px ${provider === 'claude' ? 'rgb(236 139 94 / .7)' : provider === 'openrouter' ? 'rgb(167 139 250 / .7)' : 'rgb(61 220 151 / .7)'}` }}
     />
   )
 }
@@ -125,7 +125,7 @@ export function AgentChip({ provider, label, className }: { provider: Provider; 
     <span
       className={cn(
         'inline-flex items-center gap-1.5 rounded-md border px-1.5 py-0.5 text-[11px] font-medium',
-        provider === 'claude' ? 'border-claude/25 bg-claude/10 text-claude' : 'border-codex/25 bg-codex/10 text-codex',
+        provider === 'claude' ? 'border-claude/25 bg-claude/10 text-claude' : provider === 'openrouter' ? 'border-violet-400/25 bg-violet-400/10 text-violet-400' : 'border-codex/25 bg-codex/10 text-codex',
         className
       )}
     >

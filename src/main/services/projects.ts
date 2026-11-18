@@ -1,3 +1,4 @@
+import { validateProjectSettings } from './projectSettings'
 import type { AideApi } from '@shared/api'
 import type { Service } from './types'
 import { basename } from 'node:path'
@@ -14,6 +15,7 @@ import { cancelChat } from '../chat/service'
 export const projects: Service<Omit<AideApi['projects'], 'create'>> = {
   list: () => repo.listProjects(),
   update: (id: string, patch) => {
+    if (patch.settings) patch = { ...patch, settings: validateProjectSettings(patch.settings) }
     // The repo list is owned by the main process; a stale renderer copy must not overwrite it.
     if (patch.settings) patch = { ...patch, settings: { ...patch.settings, repos: repo.getProject(id).settings.repos, hiddenRepos: repo.getProject(id).settings.hiddenRepos, repoScanDepth: repo.getProject(id).settings.repoScanDepth } }
     return repo.updateProject(id, patch)

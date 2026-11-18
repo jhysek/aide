@@ -481,3 +481,18 @@ describe('persistent commands and shared services', () => {
     expect(chatHistory(project.id).activeMessageId).toBeNull()
   })
 })
+
+it('keeps OpenRouter chat providers/exact model IDs on the existing remote contract without local secrets or budgets', async () => {
+  const agent = { provider: 'openrouter' as const, model: 'vendor/exact-model:version' }
+  repo.updateProject(project.id, { settings: { ...project.settings, chatAgent: agent } })
+  const accepted = await call('chat.send', { projectId: project.id, content: 'Use this model' }, 'openrouter-chat')
+  expect(accepted).toMatchObject({ ok: true, result: { messages: [expect.objectContaining(agent), expect.objectContaining(agent)] } })
+  const history = await call('chat.history', { projectId: project.id })
+  expect(history).toMatchObject({ ok: true, result: { messages: [expect.objectContaining(agent), expect.objectContaining(agent)] } })
+  expect(Object.keys(operations).some((name) => /openrouter/i.test(name))).toBe(false)
+  const { snapshot } = await import('../src/main/remote/sync')
+  const { requireDevice } = await import('../src/main/remote/devices')
+  const view = snapshot(requireDevice('phone', 'read'))
+  expect(view.chat[project.id].messages.every((m) => m.provider === 'openrouter' && m.model === agent.model)).toBe(true)
+  expect(JSON.stringify(view)).not.toMatch(/openrouter\.credentials|limitUsd|reservedUsd/)
+})

@@ -404,7 +404,7 @@ function WorkerMenu({
   onPick,
   onClose
 }: {
-  workers: { provider: 'claude' | 'codex'; model: string; label?: string; tier?: string }[]
+  workers: { provider: import('@shared/types').Provider; model: string; label?: string; tier?: string }[]
   onPick: (i: number) => void
   onClose: () => void
 }) {

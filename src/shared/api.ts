@@ -22,6 +22,7 @@ import type {
 
 /** Request/response API exposed to the renderer as `window.aide`. */
 export interface AideApi {
+  openrouter: import('./openrouter').OpenRouterApi
   remoteAccess: import('./remoteAccess').RemoteAccessApi
   mcp: import('./mcp').McpApi
   projects: {
@@ -116,6 +117,14 @@ export interface AideApi {
 }
 
 export const IPC = {
+  openrouterConnection: 'openrouter:connection',
+  openrouterSaveKey: 'openrouter:saveKey',
+  openrouterRemoveKey: 'openrouter:removeKey',
+  openrouterTest: 'openrouter:test',
+  openrouterBudget: 'openrouter:budget',
+  openrouterSetBudget: 'openrouter:setBudget',
+  openrouterRefreshModels: 'openrouter:refreshModels',
+  evOpenrouterChanged: 'openrouter:changed',
   mcpList: 'mcp:list',
   mcpSave: 'mcp:save',
   mcpDelete: 'mcp:delete',

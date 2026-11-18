@@ -35,9 +35,9 @@ const LIMIT_RE =
 
 /** True when a failed run looks like it hit the provider's usage / rate limit. */
 export function isUsageLimitError(
-  res: Pick<AgentResult, 'isError' | 'cancelled' | 'errorMessage' | 'finalText'> & { rateLimited?: boolean }
+  res: Pick<AgentResult, 'isError' | 'cancelled' | 'errorMessage' | 'finalText'> & { rateLimited?: boolean; budgetRefused?: boolean }
 ): boolean {
-  if (res.cancelled || !res.isError) return false
+  if (res.cancelled || !res.isError || res.budgetRefused || /aide_budget_exhausted|OpenRouter weekly budget/i.test(res.errorMessage ?? '')) return false
   if (res.rateLimited) return true
   // finalText is the agent's own prose on Codex, so only consult it when there is no error message.
   return LIMIT_RE.test(res.errorMessage || res.finalText || '')

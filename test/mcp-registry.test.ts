@@ -67,11 +67,11 @@ describe('MCP registry', () => {
     updateProject(project.id, { settings: { ...project.settings, mcpOverrides: { [server.id]: false } } })
     expect((await resolveMcpForRun({ projectId: project.id, readOnly: false, provider: 'claude' })).servers).toEqual([])
   })
-  it('skips missing logins and unsupported SSE with an actionable message', async () => {
+  it.each(['codex', 'openrouter'] as const)('skips missing logins and unsupported SSE with an actionable message (%s)', async (provider) => {
     saveServer(config())
     saveServer(config({ name: 'legacy', transport: 'sse', auth: { kind: 'none' } }))
     const project = createProject('project', '/project')
-    const result = await resolveMcpForRun({ projectId: project.id, readOnly: false, provider: 'codex' })
+    const result = await resolveMcpForRun({ projectId: project.id, readOnly: false, provider })
     expect(result.servers).toEqual([])
     expect(result.skipped.join(' ')).toMatch(/login required/)
     expect(result.skipped.join(' ')).toMatch(/Codex requires Streamable HTTP/)

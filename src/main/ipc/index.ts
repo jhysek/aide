@@ -1,3 +1,7 @@
+import { connection, saveKey, removeKey, testConnection as testOpenRouter, onOpenRouterChanged } from '../openrouter/settings'
+import { budget, setBudget } from '../openrouter/ledger'
+import { refreshCatalog } from '../openrouter/catalog'
+import { listModels } from '../agents/registry'
 import { listServerViews, saveServer, deleteServer, setSecret } from '../mcp/registry'
 import { getMcpOAuth } from '../mcp/oauth'
 import { testConnection } from '../mcp/test'
@@ -17,6 +21,19 @@ export function registerIpc(): void {
   registerWindowSink()
   const handle = (channel: string, fn: (...args: any[]) => unknown) =>
     ipcMain.handle(channel, (_e, ...args) => fn(...args))
+  // Desktop-only handlers and notifications. They never enter remote operations/events.
+  handle(IPC.openrouterConnection, connection)
+  handle(IPC.openrouterSaveKey, (input) => { const view = saveKey(input); void refreshCatalog(true); return view })
+  handle(IPC.openrouterRemoveKey, removeKey)
+  handle(IPC.openrouterTest, async () => { await testOpenRouter(); await refreshCatalog(true); return connection() })
+  handle(IPC.openrouterBudget, () => budget())
+  handle(IPC.openrouterSetBudget, setBudget)
+  handle(IPC.openrouterRefreshModels, async () => { await refreshCatalog(true); return listModels() })
+  onOpenRouterChanged(() => {
+    for (const win of BrowserWindow.getAllWindows()) {
+      if (!win.isDestroyed()) win.webContents.send(IPC.evOpenrouterChanged)
+    }
+  })
   handle(IPC.mcpList, listServerViews)
   handle(IPC.mcpSave, (config, secret) => { if (config?.id) getMcpOAuth().cancel(config.id); return saveServer(config, secret) })
   handle(IPC.mcpDelete, (id: string) => { getMcpOAuth().cancel(id); deleteServer(id) })

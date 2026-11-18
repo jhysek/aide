@@ -3,7 +3,7 @@
 A desktop orchestrator for AI coding agents. Write tasks on a kanban board, and a team of
 Claude and ChatGPT agents plans, implements and reviews them, each task in its own git
 worktree. Models run through your **subscriptions**, using the official `claude` (Claude Code)
-and `codex` (Codex CLI) command-line tools, not API keys.
+and `codex` (Codex CLI) command-line tools by default. Optional OpenRouter models use your own API key through the Codex coding runtime.
 
 ## Requirements
 
@@ -20,6 +20,55 @@ pnpm dev       # start the app
 pnpm test      # parser, routing and git worktree tests
 pnpm typecheck
 ```
+
+## OpenRouter and weekly spending
+
+Open **OpenRouter & spending** in the sidebar. Save an OpenRouter inference key, then use
+**Test connection** (a free `GET /api/v1/key` request). The key is encrypted with Electron
+safeStorage; saving is refused if the OS keychain is unavailable or offers plaintext storage.
+The key is app-wide and available to every project. Choose an exact OpenRouter catalog model
+in Project settings (or the chat model picker). Existing Claude/Codex defaults and subscription
+quotas are unchanged. OpenRouter needs an installed **Codex CLI**, even for non-OpenAI models;
+a ChatGPT subscription is not required for this route. No changes are made to `~/.codex` config
+or your shell profile. See [OpenRouter's Codex support](https://openrouter.ai/docs/cookbook/coding-agents/codex-cli).
+
+The optional local weekly USD limit applies to all OpenRouter requests made by aide, including
+orchestrators, workers, reviewers, chat, background titles, follow-ups, fix rounds and retries
+across all projects. Blank (`null`) is unlimited; `0` blocks all requests. Limits accept cents
+up to $1,000,000. Weeks start **Monday at 00:00 UTC**; settings show the next reset, billed USD,
+reserved USD and remaining allowance. Subscription quota percentages and Claude API-equivalent
+estimates are separate. Spending outside aide is outside this local cap. You can configure an
+additional [key-side limit in OpenRouter](https://openrouter.ai/settings/keys); aide does not
+attempt to update it, since [key updates require a management key](https://openrouter.ai/docs/api/api-reference/api-keys/update-an-api-key).
+
+Each request must reserve its maximum charge in SQLite before the loopback gateway forwards it.
+Reservations compete atomically with other requests. The bound uses the model's full context
+window (including instructions, tool schemas and image tokens), enforced output/reasoning limits,
+request/image fees and matching [provider price ceilings](https://openrouter.ai/docs/guides/routing/provider-selection).
+This is conservative: a request may need more remaining allowance than its eventual bill.
+Premium explicit caching and priority tiers are disabled. Unknown pricing, unbounded reasoning
+or cache charges are refused before spending. Models need tool calling and Responses support;
+planning, review, titles and chat also require structured output. Image input requires model
+support and bounded pricing; native image generation, audio/video/file modalities, remote image
+URLs and paid server tools (including native web search) are unsupported. Requested generated
+images follow the existing missing-image behavior. Read-only/workspace permissions and MCP
+restrictions remain in force; legacy SSE MCP servers are Claude-only.
+
+[Terminal usage accounting](https://openrouter.ai/docs/cookbook/administration/usage-accounting)
+replaces each reservation with billed cost once. Failed, incomplete and cancelled requests can
+also be charged. Requests OpenRouter rejects before generating (rate limit, invalid key, insufficient
+credits, validation) carry no generation identity and are recorded as $0. Missing costs after a
+disconnect or crash remain reserved until a generation lookup confirms them. Some requests never supply an identity or final cost; their reservations
+remain held rather than silently becoming free. Restarting, changing a key/limit or deleting a
+project never resets spending. Rollover keeps late charges attributed to the original week.
+Encrypted old keys are kept only when needed for pending reconciliation; **Remove key** deletes
+all retained keys and revokes active gateway access, while preserving the ledger. Without the
+original key, an unresolved charge may remain reserved. Credentials and budget management stay
+on desktop-local IPC and never enter mobile/relay payloads. Subprocesses receive only a temporary,
+revocable loopback credential; real OpenRouter keys stay in the main process.
+
+Tests mock all OpenRouter HTTP traffic. `AIDE_CODEX_SMOKE=1 pnpm test` additionally drives the
+installed Codex CLI through the adapter and gateway against a mocked upstream (no paid calls).
 
 ## App icon
 

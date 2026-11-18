@@ -32,6 +32,8 @@ export interface AgentResult {
   errorMessage?: string
   /** The provider reported that the usage / rate limit was hit. */
   rateLimited?: boolean
+  /** Local budget admission refusal, never a subscription fallback trigger. */
+  budgetRefused?: boolean
 }
 
 export interface AgentProcess {

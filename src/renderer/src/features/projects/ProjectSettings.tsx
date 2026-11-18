@@ -236,16 +236,16 @@ function SettingsBody({ project, onClose }: { project: Project; onClose: () => v
           {Object.keys(draft.settings.mcpOverrides ?? {}).length > 0 && <Button size="sm" variant="ghost" onClick={() => setSetting('mcpOverrides', undefined)}>Use global defaults</Button>}
         </Section>
 
-        <Section title="Agents" description="Who does what. Subscriptions are used through the Claude Code and Codex CLIs.">
+        <Section title="Agents" description="Who does what. Subscriptions are used through the Claude Code and Codex CLIs; OpenRouter models use your API key through Codex and the shared weekly limit.">
           <div className="space-y-2">
             <RoleRow icon={<Network size={14} />} title="Orchestrator" hint="Plans tasks and picks a worker">
-              <ModelPicker models={models} value={agents.orchestrator} onChange={(a) => setAgents({ orchestrator: a })} />
+              <ModelPicker models={models} value={agents.orchestrator} requires={{ structuredOutput: true }} onChange={(a) => setAgents({ orchestrator: a })} />
             </RoleRow>
             <RoleRow icon={<Eye size={14} />} title="Reviewer" hint="Reviews every worker round">
-              <ModelPicker models={models} value={agents.reviewer} onChange={(a) => setAgents({ reviewer: a })} />
+              <ModelPicker models={models} value={agents.reviewer} requires={{ structuredOutput: true }} onChange={(a) => setAgents({ reviewer: a })} />
             </RoleRow>
             <RoleRow icon={<ImageIcon size={14} />} title="Image generator" hint="Generates images the orchestrator requests">
-              <ModelPicker models={models} value={agents.imageGenerator} onChange={(a) => setAgents({ imageGenerator: a })} />
+              <ModelPicker models={models} value={agents.imageGenerator} requires={{ imageGeneration: true }} onChange={(a) => setAgents({ imageGenerator: a })} />
             </RoleRow>
           </div>
 
@@ -272,6 +272,8 @@ function SettingsBody({ project, onClose }: { project: Project; onClose: () => v
                   <ModelPicker
                     models={models}
                     value={w}
+                    // Trivial workers also write background task titles, which use structured output.
+                    requires={{ structuredOutput: (w.tier ?? 'standard') === 'trivial' }}
                     onChange={(a) => setAgents({ workers: agents.workers.map((x, j) => (j === i ? { ...a, tier: x.tier } : x)) })}
                   />
                   <Select

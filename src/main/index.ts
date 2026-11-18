@@ -1,3 +1,6 @@
+import { refreshCatalog } from './openrouter/catalog'
+import { reconcile } from './openrouter/ledger'
+import { openRouterGateway } from './openrouter/gateway'
 import { startRemoteAccess, stopRemoteAccess } from './remote/relay'
 import { join } from 'node:path'
 import { configureMcpStorage } from './mcp/registry'
@@ -72,6 +75,9 @@ app.whenReady().then(() => {
   recoverStaleRuns()
   recoverStaleChatTurns()
   registerIpc()
+  void refreshCatalog()
+  void reconcile()
+  setInterval(() => { void reconcile() }, 60_000).unref()
   startRemoteAccess()
   createWindow()
 
@@ -81,6 +87,7 @@ app.whenReady().then(() => {
 })
 
 app.on('before-quit', () => {
+  void openRouterGateway.close()
   getMcpOAuth().cancelAll()
   stopRemoteAccess()
   cancelAllChats()

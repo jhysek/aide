@@ -62,7 +62,7 @@ export function ChatView({ project }: { project: Project }) {
           <p className="mt-0.5 text-[11px] text-muted">Read project files, research the web, and turn ideas into tasks.</p>
         </div>
         <div className="flex w-60 shrink-0">
-          <ModelPicker models={models} value={agent} label="Chat model" disabled={savingModel || state.sending || !!running}
+          <ModelPicker models={models} value={agent} label="Chat model" requires={{ structuredOutput: true }} disabled={savingModel || state.sending || !!running}
             onChange={(selected) => void selectModel(selected)} />
         </div>
       </div>

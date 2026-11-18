@@ -116,6 +116,24 @@ export const remoteNotifications = sqliteTable('remote_notifications', {
 })
 
 export const DDL = `
+-- Independent of projects/runs: deletion must never erase billing history.
+CREATE TABLE IF NOT EXISTS openrouter_requests (
+  id TEXT PRIMARY KEY,
+  credential_id TEXT NOT NULL,
+  week_start INTEGER NOT NULL,
+  model TEXT NOT NULL,
+  reserved_units INTEGER NOT NULL CHECK (reserved_units >= 0),
+  actual_units INTEGER CHECK (actual_units >= 0),
+  generation_id TEXT UNIQUE,
+  created_at INTEGER NOT NULL,
+  finished_at INTEGER,
+  settled_at INTEGER
+);
+CREATE INDEX IF NOT EXISTS openrouter_week ON openrouter_requests(week_start);
+CREATE TABLE IF NOT EXISTS openrouter_sessions (
+  id TEXT PRIMARY KEY,
+  model TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS app_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS remote_notifications (
   hint TEXT PRIMARY KEY, device_id TEXT NOT NULL, kind TEXT NOT NULL,

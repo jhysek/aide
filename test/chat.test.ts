@@ -77,9 +77,9 @@ describe('project chat lifecycle and persistence', () => {
     expect(existsSync(join(project.path, '.git', 'keep'))).toBe(true)
   })
 
-  it('persists a separate chat model per project and uses its provider and model for new turns', async () => {
+  it.each(['codex', 'openrouter'] as const)('persists a separate %s chat model per project and uses its provider and model for new turns', async (provider) => {
     const agents = structuredClone(project.settings.agents)
-    const selected = { provider: 'codex' as const, model: 'gpt-6.1-sol', label: 'Sol 6.1' }
+    const selected = { provider, model: provider === 'openrouter' ? 'vendor/model:exact' : 'gpt-6.1-sol', label: 'Selected model' }
     repo.updateProject(project.id, { settings: { ...project.settings, chatAgent: selected } })
     getDb().$client.close()
     initDb(dir)

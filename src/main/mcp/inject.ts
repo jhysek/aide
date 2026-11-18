@@ -32,7 +32,7 @@ export async function resolveMcpForRun({ projectId, readOnly, provider }: { proj
   const servers: ResolvedMcp[] = []
   const skipped: string[] = []
   for (const server of enabledServers(listServers(), settings, readOnly)) {
-    if (provider === 'codex' && server.transport === 'sse') {
+    if (provider !== 'claude' && server.transport === 'sse') {
       skipped.push(`MCP server "${server.name}" skipped: Codex requires Streamable HTTP or stdio; use the server's HTTP endpoint.`)
       continue
     }

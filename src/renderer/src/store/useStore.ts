@@ -135,6 +135,9 @@ export const useStore = create<State>((set, get) => ({
     let activeProjectId = get().activeProjectId
     if (!projects.some((p) => p.id === activeProjectId)) activeProjectId = projects[0]?.id ?? null
     set({ projects, models, tasks, activeProjectId, ready: true })
+    const refreshModels = () => { void api.models().then((models) => set({ models })).catch(() => {}) }
+    api.openrouter.onChanged(refreshModels)
+    refreshModels() // Catch a catalog refresh that completed while the initial project lists loaded.
 
     api.on.taskChanged((task) => {
       const prev = get().tasks[task.id]

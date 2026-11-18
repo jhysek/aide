@@ -22,6 +22,7 @@ describe('fallbackAgent', () => {
       tier: 'hard'
     })
     expect(fallbackAgent({ provider: 'codex', model: 'custom' })).toBeNull()
+    expect(fallbackAgent({ provider: 'openrouter', model: 'openai/gpt-6.1-sol' })).toBeNull()
   })
 })
 
@@ -38,6 +39,8 @@ describe('isUsageLimitError', () => {
     expect(isUsageLimitError({ isError: true, cancelled: false, finalText: 'usage limit reached' })).toBe(true)
   })
   it('ignores other failures', () => {
+    expect(isUsageLimitError(fail('OpenRouter weekly budget exhausted, limit reached'))).toBe(false)
+    expect(isUsageLimitError(fail('limit reached', { budgetRefused: true }))).toBe(false)
     expect(isUsageLimitError(fail('TypeError: x is undefined'))).toBe(false)
     expect(isUsageLimitError(fail('claude exited with 1'))).toBe(false)
     expect(isUsageLimitError(fail('usage limit', { cancelled: true }))).toBe(false)

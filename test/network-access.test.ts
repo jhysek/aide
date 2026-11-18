@@ -6,7 +6,7 @@ import { codexAdapter } from '../src/main/agents/codexAdapter'
 import { classifyLine, refineErrorMessage } from '../src/main/agents/diagnostics'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { stripPackageManagerEnv, withWritableNpmCache } from '../src/main/env'
+import { agentEnv, stripPackageManagerEnv, withWritableNpmCache } from '../src/main/env'
 
 const NET = 'sandbox_workspace_write.network_access=true'
 const base = { cwd: '/project', model: 'm', prompt: 'hi' }
@@ -117,5 +117,19 @@ describe('network wording', () => {
     expect(classifyLine('-c sandbox_workspace_write.network_access=true')).toBeNull()
     expect(classifyLine('network access is enabled')).toBeNull()
     expect(classifyLine('network access is denied')).toBe('network')
+  })
+})
+
+
+describe('subscription environment isolation', () => {
+  it('strips OpenRouter credentials and API routing overrides from normal agents', () => {
+    const keys = ['OPENROUTER_API_KEY', 'OPENROUTER_BASE_URL', 'OPENAI_API_KEY', 'OPENAI_BASE_URL', 'OPENAI_API_BASE', 'AIDE_OPENROUTER_GATEWAY_TOKEN']
+    const old = { ...process.env }
+    try {
+      for (const key of keys) process.env[key] = 'secret-or-override'
+      const env = agentEnv()
+      for (const key of keys) expect(env[key]).toBeUndefined()
+      expect(env.PATH).toBe(old.PATH)
+    } finally { process.env = old }
   })
 })
