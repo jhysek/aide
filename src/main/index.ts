@@ -22,7 +22,7 @@ function createWindow(): void {
     minHeight: 640,
     show: false,
     icon: iconPath,
-    backgroundColor: '#07070a',
+    backgroundColor: '#15151c',
     titleBarStyle: 'hiddenInset',
     trafficLightPosition: { x: 16, y: 16 },
     vibrancy: 'under-window',

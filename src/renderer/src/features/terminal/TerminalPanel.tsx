@@ -7,7 +7,7 @@ import { cn } from '@/lib/cn'
 import { Kbd } from '@/components/ui'
 import { projectTerminalId, useActiveProject, useStore, type TerminalTab } from '@/store/useStore'
 
-const BG = '#0a0a0f'
+const BG = '#18181f'
 const NO_TABS: TerminalTab[] = []
 
 interface Entry {

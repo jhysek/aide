@@ -126,7 +126,7 @@ export function App() {
         offset={{ bottom: 64, right: 20 }}
         toastOptions={{
           style: {
-            background: 'rgb(20 20 27 / 0.92)',
+            background: 'rgb(35 35 44 / 0.92)',
             border: '1px solid rgb(255 255 255 / 0.1)',
             backdropFilter: 'blur(16px)',
             color: '#ededf2'

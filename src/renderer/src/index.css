@@ -6,9 +6,9 @@
   --font-sans: 'Geist Variable', ui-sans-serif, system-ui, sans-serif;
   --font-mono: 'JetBrains Mono Variable', ui-monospace, 'SF Mono', monospace;
 
-  --color-canvas: #07070a;
-  --color-surface: #0d0d12;
-  --color-raised: #14141b;
+  --color-canvas: #15151c;
+  --color-surface: #1b1b23;
+  --color-raised: #23232c;
   --color-line: rgb(255 255 255 / 0.08);
   --color-line-strong: rgb(255 255 255 / 0.14);
   --color-fg: #ededf2;

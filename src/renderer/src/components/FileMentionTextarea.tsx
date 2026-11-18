@@ -174,7 +174,7 @@ export const FileMentionTextarea = forwardRef<HTMLTextAreaElement, Props>(functi
           id={listId}
           role="listbox"
           style={style}
-          className="fixed z-[100] max-h-[232px] overflow-y-auto rounded-lg border border-line-strong bg-[#16161a] p-1 font-mono text-[12px] shadow-xl"
+          className="fixed z-[100] max-h-[232px] overflow-y-auto rounded-lg border border-line-strong bg-[#24242c] p-1 font-mono text-[12px] shadow-xl"
         >
           {results.length === 0 ? (
             <div className="px-2 py-1.5 text-faint">No matching files</div>
