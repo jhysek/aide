@@ -68,6 +68,11 @@ function SettingsBody({ project, onClose }: { project: Project; onClose: () => v
     void loadCtx()
     void window.aide.mcp.list().then(setMcpServers).catch(() => toast.error('Could not load MCP servers'))
   }, [project.id])
+  const globalSettingsOpen = useStore((s) => s.globalSettingsOpen)
+  useEffect(() => {
+    // Refresh the server list after the global Settings dialog (opened on top of this one) closes.
+    if (!globalSettingsOpen) void window.aide.mcp.list().then(setMcpServers).catch(() => {})
+  }, [globalSettingsOpen])
 
   // Repository lists are managed separately; keep them in step with the settings draft.
   const repos = project.settings.repos
@@ -225,7 +230,8 @@ function SettingsBody({ project, onClose }: { project: Project; onClose: () => v
           )}
         </Section>
 
-        <Section title="MCP servers" description="Choose the connections available to agents in this project. Manage servers from the sidebar.">
+        <Section title="MCP servers" description="Choose the connections available to agents in this project. Manage servers in Settings.">
+          <Button size="sm" variant="ghost" onClick={() => useStore.getState().set({ globalSettingsOpen: true, globalSettingsTab: 'mcp' })}>Open MCP server settings</Button>
           {mcpServers.length === 0 && <p className="text-[12px] text-muted">No MCP servers configured.</p>}
           <div className="space-y-2">
             {mcpServers.map((server) => <label className="flex items-center gap-2 text-[13px]" key={server.id}>

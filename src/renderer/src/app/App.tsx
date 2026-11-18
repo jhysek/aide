@@ -11,6 +11,7 @@ import { Board } from '@/features/board/Board'
 import { NewTaskDialog, PendingMoveDialog } from '@/features/board/Dialogs'
 import { Sidebar } from '@/features/projects/Sidebar'
 import { ProjectSettings } from '@/features/projects/ProjectSettings'
+import { GlobalSettings } from '@/features/settings/GlobalSettings'
 import { ReposView, needsAttention } from '@/features/repos/ReposView'
 import type { RepoStatus } from '@shared/types'
 import { TaskDrawer } from '@/features/task/TaskDrawer'
@@ -120,6 +121,7 @@ export function App() {
       <PendingMoveDialog />
       <ApplyDialog />
       <ProjectSettings />
+      <GlobalSettings />
       <CommandPalette />
       <Toaster
         theme="dark"

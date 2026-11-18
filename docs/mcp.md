@@ -1,6 +1,6 @@
 # MCP servers
 
-Open **MCP servers** in the sidebar, then **Add MCP server**. For a typical remote
+Open **Settings → MCP servers** (menu button at the top right of the title bar, or the command palette), then **Add MCP server**. For a typical remote
 connection, paste its Streamable HTTP URL, keep OAuth selected, give it a short
 unique name, and choose **Save and log in**. aIDE opens your browser and stores the
 resulting credentials in system-encrypted storage. If the service does not support

@@ -1,5 +1,6 @@
 import { Command, Plus } from 'lucide-react'
 import { Button, Kbd } from '@/components/ui'
+import { AppMenu } from './AppMenu'
 import { mod } from '@/lib/format'
 import { useActiveProject, useStore } from '@/store/useStore'
 
@@ -55,6 +56,7 @@ export function TitleBar() {
             <Plus size={14} /> New task
           </Button>
         )}
+        <AppMenu />
       </div>
     </header>
   )

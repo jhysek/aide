@@ -1,6 +1,6 @@
 # Desktop remote access
 
-Remote access is disabled by default. Open **Remote access** in the sidebar,
+Remote access is disabled by default. Open **Settings → Remote access** (menu button at the top right of the title bar, or the command palette),
 enable it, and scan **Pair phone** using the mobile app. The QR selects the relay
 on the phone; no address entry is needed there. Codes expire after five minutes
 and authorize one pairing. Cancelled, expired and disconnected offers require a

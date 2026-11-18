@@ -1,8 +1,4 @@
-import { useState } from 'react'
-import { OpenRouterSettings } from './OpenRouterSettings'
-import { McpSettings } from './McpSettings'
-import { RemoteAccessSettings } from './RemoteAccessSettings'
-import { CircleHelp, Coffee, FolderPlus, Settings2, Smartphone, Plug } from 'lucide-react'
+import { CircleHelp, FolderPlus, Settings2 } from 'lucide-react'
 import { motion } from 'motion/react'
 import { cn } from '@/lib/cn'
 import { Button } from '@/components/ui'
@@ -22,17 +18,12 @@ function hue(id: string): number {
 }
 
 export function Sidebar() {
-  const [openrouterOpen, setOpenrouterOpen] = useState(false)
-  const [mcpOpen, setMcpOpen] = useState(false)
-  const [remoteOpen, setRemoteOpen] = useState(false)
   const projects = useStore((s) => s.projects)
   const activeId = useStore((s) => s.activeProjectId)
   const tasks = useStore((s) => s.tasks)
   const setActive = useStore((s) => s.setActiveProject)
   const createProject = useStore((s) => s.createProject)
   const set = useStore((s) => s.set)
-  const keepAwake = useStore((s) => s.keepAwake)
-  const setKeepAwake = useStore((s) => s.setKeepAwake)
   const setProjectTab = useStore((s) => s.setProjectTab)
   const asking = Object.values(tasks)
     .filter((t) => t.runState === 'needs_input')
@@ -144,39 +135,7 @@ export function Sidebar() {
         </div>
       )}
 
-      {keepAwake.supported && (
-        <div
-          className="mt-2 flex items-center gap-2 px-2 py-1 text-[12px] text-fg/90"
-          title="Prevents display and system sleep while on"
-        >
-          <Coffee size={14} className={keepAwake.enabled ? 'text-accent' : 'text-faint'} />
-          <span className="flex-1">Keep computer awake</span>
-          <button
-            type="button"
-            role="switch"
-            aria-checked={keepAwake.enabled}
-            aria-label="Keep computer awake"
-            onClick={() => void setKeepAwake(!keepAwake.enabled)}
-            className={cn('relative h-4 w-7 shrink-0 rounded-full transition-colors', keepAwake.enabled ? 'bg-accent' : 'bg-white/15')}
-          >
-            <span className={cn('absolute left-0.5 top-0.5 h-3 w-3 rounded-full bg-white transition-transform', keepAwake.enabled && 'translate-x-3')} />
-          </button>
-        </div>
-      )}
       <UsagePanel />
-      <Button variant="ghost" className="mt-2 justify-start" onClick={() => setOpenrouterOpen(true)}>
-        <Settings2 size={14} /> OpenRouter & spending
-      </Button>
-      {openrouterOpen && <OpenRouterSettings onClose={() => setOpenrouterOpen(false)} />}
-      <Button variant="ghost" className="mt-2 justify-start" onClick={() => setRemoteOpen(true)}>
-        <Smartphone size={14} /> Remote access
-      </Button>
-      <Button variant="ghost" className="mt-2 justify-start" onClick={() => setMcpOpen(true)}>
-        <Plug size={14} /> MCP servers
-      </Button>
-      {mcpOpen && <McpSettings onClose={() => setMcpOpen(false)} />}
-      {remoteOpen && <RemoteAccessSettings onClose={() => setRemoteOpen(false)} />}
-
       {activeId && (
         <Button variant="ghost" className="mt-2 justify-start" onClick={() => set({ settingsOpen: true })}>
           <Settings2 size={14} /> Project settings
