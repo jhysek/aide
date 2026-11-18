@@ -6,6 +6,7 @@ import { IPC } from '@shared/api'
 import { projects, createFromPath } from '../services/projects'
 import { repos } from '../services/repos'
 import { tasks } from '../services/tasks'
+import { documents } from '../services/documents'
 import { chat } from '../services/chat'
 import { models, usage } from '../services/system'
 import { getKeepAwake, setKeepAwake as setKeepAwakeService } from '../power/keepAwake'
@@ -45,6 +46,10 @@ export function registerIpc(): void {
   handle(IPC.projectsRemove, projects.remove)
   handle(IPC.projectsContext, projects.context)
   handle(IPC.projectsSearchFiles, projects.searchFiles)
+  handle(IPC.documentsList, documents.list)
+  handle(IPC.documentsRead, documents.read)
+  handle(IPC.documentsRemove, documents.remove)
+  handle(IPC.documentsReveal, documents.reveal)
   handle(IPC.models, models)
   handle(IPC.usage, usage)
   handle(IPC.keepAwakeGet, () => getKeepAwake())

@@ -7,6 +7,7 @@ import { fallbackAgent, isUsageLimitError } from '../agents/fallback'
 import { getAdapter } from '../agents/registry'
 import type { AgentProcess, AgentResult, AgentRunOptions } from '../agents/types'
 import { copyAttachments } from '../attachments'
+import { planMarkdown, readDocument, savePlan } from '../documents'
 import { describeRepos, repoRoot, scanRepos, taskTargets } from '../git/repos'
 import { assertWorktree, commitAll, createWorktree, diffSummary, fullDiff, git, isRepositoryRoot, mergeMainIntoWorktree, validateWorktree } from '../git/worktrees'
 import { canonicalPath, projectPath } from '../git/paths'
@@ -19,6 +20,7 @@ import { isBlankTitle } from './titleText'
 import { ensureTitle, isTitlePending } from './titles'
 import { watchWorkspaceGit } from './workspace'
 import {
+  planPrompt,
   conflictPrompt,
   dispatchPrompt,
   dispatchSchema,
@@ -184,7 +186,8 @@ async function runOnce(
   if (role === 'imageGenerator' && agent.provider === 'claude') {
     repo.addRunEvent(run.id, task.id, { type: 'system', text: `${label(agent)} uses Claude Code, which has no native bitmap generation. If no image generation tool is available, images will be reported as missing.` })
   }
-  const who = `${roleTitle(role)} · ${label(agent)}`
+  const planning = task.mode === 'plan' && role === 'orchestrator'
+  const who = `${planning ? 'Planner' : roleTitle(role)} · ${label(agent)}`
   let lastStatusAt = 0
   let capturedSession: string | null = null
   const prefixes = [opts.cwd + '/', opts.cwd.replace(/^\/private\//, '/') + '/']
@@ -200,7 +203,7 @@ async function runOnce(
       setStatus(task.id, `${who} · ${ev.name} ${ev.input}`.slice(0, 160))
     }
   }
-  setStatus(task.id, `${who} is ${role === 'imageGenerator' ? 'generating images' : role === 'reviewer' ? 'reviewing' : role === 'orchestrator' ? 'planning' : 'working'}…`)
+  setStatus(task.id, `${who} is ${planning ? 'writing the plan' : role === 'imageGenerator' ? 'generating images' : role === 'reviewer' ? 'reviewing' : role === 'orchestrator' ? 'planning' : 'working'}…`)
   const root = repo.getProject(task.projectId).path
   const checkWorkspaceGit = opts.cwd === root ? watchWorkspaceGit(root) : () => null
   try {
@@ -298,7 +301,7 @@ async function runPipeline(ctl: Control, taskId: string, opts: StartOptions): Pr
 
   try {
     // A retry after the atomic split resumes the children rather than dispatching a second set.
-    const children = !task.repo && !task.dispatchPlan ? repo.listTasks(project.id).filter((t) => t.parentId === task.id) : []
+    const children = task.mode !== 'plan' && !task.repo && !task.dispatchPlan ? repo.listTasks(project.id).filter((t) => t.parentId === task.id) : []
     if (children.length) {
       repo.updateTask(taskId, { column: 'done', runState: 'idle' })
       for (const child of children) if (child.column === 'in_progress' && child.runState !== 'needs_input') startTask(child.id)
@@ -317,6 +320,11 @@ async function runPipeline(ctl: Control, taskId: string, opts: StartOptions): Pr
     }
 
     const images = [...task.attachments.map((a) => a.path), ...(opts.feedbackImages ?? [])].filter((p) => existsSync(p))
+
+    if (task.mode === 'plan') {
+      await runPlanPipeline(ctl, task, project, opts, images)
+      return
+    }
 
     // A new task first needs a repo. In a folder of several repos the orchestrator picks them,
     // and splits the task into one task per repo when it needs more than one.
@@ -549,6 +557,58 @@ async function runPipeline(ctl: Control, taskId: string, opts: StartOptions): Pr
       const message = e instanceof Error ? e.message : String(e)
       repo.updateTask(taskId, { runState: 'failed', statusText: message.slice(0, 1000) })
     }
+  }
+}
+
+/** Planning stays in the project folder and never enters the implementation pipeline. */
+async function runPlanPipeline(ctl: Control, task: Task, project: Project, opts: StartOptions, images: string[]): Promise<void> {
+  const ctx = await loadProjectContext(project.path, { withRepos: true, scanDepth: repoScanDepth(project.settings) })
+  const repos = (ctx.repos ?? []).filter((path) => !(project.settings.hiddenRepos ?? []).includes(path))
+  const instructionsFor = (a: AgentConfig) => projectInstructions(a.provider, ctx, project.path)
+  let existingPlan: string | undefined
+  if (task.documentPath) {
+    try { existingPlan = readDocument(project, task.documentPath, [task]) } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+    }
+  }
+  let feedback = opts.feedback
+  let feedbackImages = opts.feedbackImages ?? []
+  let planner = project.settings.agents.orchestrator
+  for (;;) {
+    const steering = ctl.steering.splice(0)
+    if (steering.length) {
+      feedback = [feedback, ...steering.map((m) => m.text)].filter(Boolean).join('\n\n')
+      feedbackImages = [...feedbackImages, ...steering.flatMap((m) => m.images)]
+      images.push(...steering.flatMap((m) => m.images).filter((p) => existsSync(p)))
+    }
+    const ran = await runAgent(ctl, task, 'orchestrator', planner, {
+      cwd: project.path,
+      prompt: planPrompt(task, { repos, repoDescriptions: project.settings.repoDescriptions, existingPlan, feedback, feedbackImages }),
+      images,
+      readOnly: true,
+      systemAppend: instructionsFor(planner),
+      systemAppendFor: instructionsFor,
+      note: feedback ? `You: ${feedback}` : undefined
+    })
+    planner = ran.agent
+    const question = extractQuestion(ran.res.finalText)
+    if (question && !ctl.steering.length) {
+      const pending = feedback ? `\n\nPlan revision request: ${feedback}` : ''
+      finishNeedsInput(task.id, `${question}${pending}`)
+      return
+    }
+    if (ctl.steering.length) {
+      if (!question) {
+        try { existingPlan = planMarkdown(ran.res.finalText) } catch { /* Keep the previous plan when an intermediate reply is empty. */ }
+      }
+      continue
+    }
+    if (ctl.cancelled) throw new CancelledError()
+    const documentPath = savePlan(project, task, ran.res.finalText)
+    const text = `Plan saved to ${documentPath}`
+    repo.updateTask(task.id, { documentPath, column: 'done', runState: 'idle', statusText: text })
+    repo.addRunEvent(repo.listRuns(task.id).at(-1)!.id, task.id, { type: 'system', text })
+    return
   }
 }
 

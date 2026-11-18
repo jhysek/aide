@@ -115,7 +115,7 @@ export function Board() {
         set({ pendingMove: { task, column: to, orderedIds, reason: 'running' } })
         return
       }
-      if (to === 'done' && task.worktreePath) {
+      if (to === 'done' && task.mode !== 'plan' && task.worktreePath) {
         const summary = await window.aide.tasks.diffSummary(id).catch(() => null)
         if (summary?.hasChanges) {
           set({ pendingMove: { task, column: to, orderedIds, reason: 'unapplied' } })

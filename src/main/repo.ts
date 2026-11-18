@@ -14,7 +14,8 @@ import {
   type ProjectSettings,
   type Run,
   type RunEvent,
-  type Task
+  type Task,
+  type TaskMode
 } from '@shared/types'
 
 const { projects, tasks, runs, runEvents, chatMessages } = schema
@@ -102,6 +103,7 @@ export function getTask(id: string): Task {
 }
 
 export interface NewTask {
+  mode?: TaskMode
   projectId: string
   title: string
   description: string
@@ -130,6 +132,8 @@ function insertTask(input: NewTask, db: DbOrTx = getDb()): Task {
     projectId: input.projectId,
     title: input.title,
     description: input.description,
+    mode: input.mode ?? 'implement',
+    documentPath: null,
     column,
     runState: 'idle',
     statusText: null,

@@ -15,7 +15,9 @@ import type {
   Run,
   RunEvent,
   SubscriptionUsage,
-  Task
+  Task,
+  TaskMode,
+  ProjectDocument
 } from './types'
 
 /** Request/response API exposed to the renderer as `window.aide`. */
@@ -47,6 +49,12 @@ export interface AideApi {
     push(projectId: string, repoPath: string): Promise<RepoActionResult>
     deploy(projectId: string, repoPath: string): Promise<RepoActionResult>
   }
+  documents: {
+    list(projectId: string): Promise<ProjectDocument[]>
+    read(projectId: string, path: string): Promise<string>
+    remove(projectId: string, path: string): Promise<void>
+    reveal(projectId: string, path: string): Promise<void>
+  }
   models(): Promise<ModelOption[]>
   usage(opts?: { force?: boolean }): Promise<SubscriptionUsage>
   keepAwake: {
@@ -61,7 +69,7 @@ export interface AideApi {
   tasks: {
     list(projectId: string): Promise<Task[]>
     /** `title` may be empty; an AI then generates it from the description. */
-    create(input: { projectId: string; title: string; description: string; images?: ImageUpload[] }): Promise<Task>
+    create(input: { projectId: string; title: string; description: string; images?: ImageUpload[]; mode?: TaskMode }): Promise<Task>
     update(id: string, patch: { title?: string; description?: string }): Promise<Task>
     remove(id: string): Promise<void>
     /** Moves a task to `column`; `orderedIds` is the full new order of that column. */
@@ -135,6 +143,10 @@ export const IPC = {
   reposCommit: 'repos:commit',
   reposPush: 'repos:push',
   reposDeploy: 'repos:deploy',
+  documentsList: 'documents:list',
+  documentsRead: 'documents:read',
+  documentsRemove: 'documents:remove',
+  documentsReveal: 'documents:reveal',
   models: 'models:list',
   usage: 'usage:get',
   keepAwakeGet: 'keepAwake:get',

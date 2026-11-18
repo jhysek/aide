@@ -5,6 +5,7 @@ import {
   ArrowUpRight,
   ChevronDown,
   CircleHelp,
+  FileText,
   FolderGit2,
   GitBranch,
   Maximize2,
@@ -74,6 +75,7 @@ function DrawerContent({ task, expanded }: { task: Task; expanded: boolean }) {
   const [description, setDescription] = useState(task.description)
   const syncedTitle = useRef(task.title)
   const [workerMenu, setWorkerMenu] = useState(false)
+  const isPlan = task.mode === 'plan'
   const running = task.runState === 'running'
   const pending = usePendingImages()
   const feedbackDrop = useImageDropHandlers(pending.add)
@@ -122,13 +124,13 @@ function DrawerContent({ task, expanded }: { task: Task; expanded: boolean }) {
   }, [task.title])
 
   useEffect(() => {
-    if (!task.worktreePath) return setSummary(null)
+    if (isPlan || !task.worktreePath) return setSummary(null)
     window.aide.tasks.diffSummary(task.id).then(setSummary, () => setSummary(null))
   }, [task.id, task.worktreePath, task.runState, task.column])
 
   useEffect(() => {
     const empty = { withMain: [], inWorktree: [] }
-    if (!task.worktreePath || running || done) return setConflicts(empty)
+    if (isPlan || !task.worktreePath || running || done) return setConflicts(empty)
     let live = true
     window.aide.tasks.conflicts(task.id).then(
       (c) => live && setConflicts(c),
@@ -178,7 +180,7 @@ function DrawerContent({ task, expanded }: { task: Task; expanded: boolean }) {
                 {task.repo === WORKSPACE_TARGET ? 'Workspace (no git)' : task.repo}
               </span>
             )}
-            {task.branch && (
+            {!isPlan && task.branch && (
               <span className="flex min-w-0 items-center gap-1 truncate font-mono text-faint">
                 <GitBranch size={11} />
                 {task.branch}
@@ -253,14 +255,20 @@ function DrawerContent({ task, expanded }: { task: Task; expanded: boolean }) {
             </p>
           )}
 
-          {!running && !done && <ConflictPanel task={task} conflicts={conflicts} />}
+          {!isPlan && !running && !done && <ConflictPanel task={task} conflicts={conflicts} />}
 
           {/* actions */}
           <div className="mt-3 flex flex-wrap items-center gap-1.5">
-            {!done && !running && task.repo === WORKSPACE_TARGET && task.column === 'review' && (
+            {isPlan && task.documentPath && (
+              <Button variant="secondary" onClick={() => {
+                useStore.setState((s) => ({ selectedDocument: { ...s.selectedDocument, [task.projectId]: task.documentPath } }))
+                useStore.getState().setProjectTab(task.projectId, 'documents')
+              }}><FileText size={14} /> Open document</Button>
+            )}
+            {!isPlan && !done && !running && task.repo === WORKSPACE_TARGET && task.column === 'review' && (
               <Button variant="gradient" onClick={() => void window.aide.tasks.apply(task.id)}>Mark done</Button>
             )}
-            {!done && !running && (task.column === 'review' ? !!task.worktreePath : hasChanges) && (
+            {!isPlan && !done && !running && (task.column === 'review' ? !!task.worktreePath : hasChanges) && (
               <Button variant="gradient" onClick={() => set({ applyTaskId: task.id })}>
                 <ArrowUpRight size={14} /> Apply to main
                 {summary?.hasChanges && (
@@ -278,21 +286,21 @@ function DrawerContent({ task, expanded }: { task: Task; expanded: boolean }) {
               <div className="relative flex">
                 <Button
                   variant={hasChanges ? 'secondary' : 'primary'}
-                  className="rounded-r-none"
+                  className={isPlan ? undefined : 'rounded-r-none'}
                   onClick={() => void window.aide.tasks.start(task.id)}
                 >
                   {task.worktreePath ? <RotateCcw size={13} /> : <Play size={13} />}
                   {task.worktreePath ? 'Run again' : 'Run'}
                 </Button>
-                <Button
+                {!isPlan && <Button
                   variant={hasChanges ? 'secondary' : 'primary'}
                   className="rounded-l-none border-l border-l-black/20 px-1.5"
                   onClick={() => setWorkerMenu(!workerMenu)}
                   title="Run with a specific worker"
                 >
                   <ChevronDown size={13} />
-                </Button>
-                {workerMenu && (
+                </Button>}
+                {!isPlan && workerMenu && (
                   <WorkerMenu
                     onClose={() => setWorkerMenu(false)}
                     workers={workers}
@@ -304,13 +312,13 @@ function DrawerContent({ task, expanded }: { task: Task; expanded: boolean }) {
                 )}
               </div>
             )}
-            {!done && task.worktreePath && (
+            {!isPlan && !done && task.worktreePath && (
               <Button variant="ghost" size="icon" onClick={() => openWorktreeTerminal(task)} title="Open a terminal in this task's worktree">
                 <TerminalSquare size={14} />
               </Button>
             )}
             <div className="ml-auto flex gap-1">
-              {!done && task.worktreePath && !running && (
+              {!isPlan && !done && task.worktreePath && !running && (
                 <Button
                   variant="ghost"
                   size="icon"
@@ -329,7 +337,7 @@ function DrawerContent({ task, expanded }: { task: Task; expanded: boolean }) {
                 size="icon"
                 title="Delete task"
                 onClick={async () => {
-                  if (!confirm('Delete this task? Its worktree and branch are removed too.')) return
+                  if (!confirm(isPlan ? 'Delete this plan task? Its document is kept.' : 'Delete this task? Its worktree and branch are removed too.')) return
                   await window.aide.tasks.remove(task.id)
                 }}
               >
@@ -354,6 +362,8 @@ function DrawerContent({ task, expanded }: { task: Task; expanded: boolean }) {
                     ? 'Steer the agent — your message is delivered right away…'
                     : task.runState === 'needs_input'
                     ? 'Answer the agent’s question…'
+                    : isPlan
+                    ? 'Tell the planner how to revise the document…'
                     : task.column === 'done'
                     ? 'Something wrong? Tell the agent what to fix…'
                     : 'Tell the agent what to change…'
@@ -379,7 +389,9 @@ function DrawerContent({ task, expanded }: { task: Task; expanded: boolean }) {
         )}
       </Dialog>
 
-      {expanded ? (
+      {isPlan ? (
+        <div className="min-h-0 flex-1"><Timeline taskId={task.id} /></div>
+      ) : expanded ? (
         <div className="flex min-h-0 flex-1">
           <div className="flex min-h-0 w-[42%] min-w-0 flex-col border-r border-line">
             <div className="px-4 pt-3 pb-2 text-[12px] font-medium text-muted">Activity</div>

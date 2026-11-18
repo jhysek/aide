@@ -59,6 +59,12 @@ const api: AideApi = {
     push: invoke(IPC.reposPush) as AideApi['repos']['push'],
     deploy: invoke(IPC.reposDeploy) as AideApi['repos']['deploy']
   },
+  documents: {
+    list: invoke(IPC.documentsList) as AideApi['documents']['list'],
+    read: invoke(IPC.documentsRead) as AideApi['documents']['read'],
+    remove: invoke(IPC.documentsRemove) as AideApi['documents']['remove'],
+    reveal: invoke(IPC.documentsReveal) as AideApi['documents']['reveal']
+  },
   models: invoke(IPC.models) as AideApi['models'],
   usage: invoke(IPC.usage) as AideApi['usage'],
   keepAwake: {

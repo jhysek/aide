@@ -1,5 +1,5 @@
 import { index, integer, sqliteTable, text, uniqueIndex } from 'drizzle-orm/sqlite-core'
-import type { AgentEvent, AgentRole, ChatActivity, ChatStatus, Column, DispatchPlan, ProjectSettings, Provider, RunState, RunStatus, TaskAttachment } from '@shared/types'
+import type { AgentEvent, AgentRole, ChatActivity, ChatStatus, Column, DispatchPlan, ProjectSettings, Provider, RunState, RunStatus, TaskMode, TaskAttachment } from '@shared/types'
 
 export const projects = sqliteTable('projects', {
   id: text('id').primaryKey(),
@@ -14,6 +14,8 @@ export const tasks = sqliteTable('tasks', {
   projectId: text('project_id').notNull(),
   title: text('title').notNull(),
   description: text('description').notNull().default(''),
+  mode: text('mode').$type<TaskMode>().notNull().default('implement'),
+  documentPath: text('document_path'),
   column: text('column').$type<Column>().notNull(),
   runState: text('run_state').$type<RunState>().notNull().default('idle'),
   statusText: text('status_text'),
@@ -163,6 +165,8 @@ CREATE TABLE IF NOT EXISTS tasks (
   project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
   title TEXT NOT NULL,
   description TEXT NOT NULL DEFAULT '',
+  mode TEXT NOT NULL DEFAULT 'implement',
+  document_path TEXT,
   "column" TEXT NOT NULL,
   run_state TEXT NOT NULL DEFAULT 'idle',
   status_text TEXT,

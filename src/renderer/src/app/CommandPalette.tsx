@@ -1,6 +1,6 @@
 import { Command } from 'cmdk'
 import { AnimatePresence, motion } from 'motion/react'
-import { FolderGit2, FolderPlus, ListTodo, Plus, Settings2, SquareTerminal } from 'lucide-react'
+import { FileText, FolderGit2, FolderPlus, ListTodo, Plus, Settings2, SquareTerminal } from 'lucide-react'
 import type { ReactNode } from 'react'
 import { Kbd } from '@/components/ui'
 import { mod } from '@/lib/format'
@@ -60,6 +60,10 @@ export function CommandPalette() {
                       New task
                     </Item>
                   )}
+                  {activeProjectId && <>
+                    <Item icon={<FileText size={14} />} onSelect={run(() => set({ newTaskOpen: true, newTaskPrefill: { mode: 'plan' } }))}>New plan</Item>
+                    <Item icon={<FileText size={14} />} onSelect={run(() => useStore.getState().setProjectTab(activeProjectId, 'documents'))}>Go to Documents</Item>
+                  </>}
                   <Item icon={<SquareTerminal size={14} />} onSelect={run(() => toggleTerminal())} shortcut="⌘T">
                     Toggle terminal
                   </Item>

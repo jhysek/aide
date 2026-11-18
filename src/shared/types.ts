@@ -3,6 +3,8 @@ export type Provider = 'claude' | 'codex'
 /** Loose files in a project folder that is not itself a repository. */
 export const WORKSPACE_TARGET = '@workspace'
 
+export type TaskMode = 'implement' | 'plan'
+
 export type Column = 'backlog' | 'in_progress' | 'review' | 'done'
 export const COLUMNS: { id: Column; title: string }[] = [
   { id: 'backlog', title: 'Backlog' },
@@ -35,6 +37,8 @@ export interface AgentConfig {
 }
 
 export interface ProjectSettings {
+  /** Folder for plan documents, relative to the project folder. Undefined = DEFAULT_DOCS_DIR. */
+  docsDir?: string
   /** Overrides the global MCP server defaults for this project. */
   mcpOverrides?: Record<string, boolean>
   /** Chat model override; defaults to the orchestrator when unset. */
@@ -59,6 +63,32 @@ export interface ProjectSettings {
   repoDescriptions?: Record<string, string>
   /** How many folder levels below the project folder are searched for git repos (1 = direct subfolders). Undefined = DEFAULT_REPO_SCAN_DEPTH. */
   repoScanDepth?: number
+}
+
+export const DEFAULT_DOCS_DIR = 'docs'
+
+/** Normalize a safe relative documents folder, or return null for invalid input. */
+export function normalizeDocsDir(value: unknown): string | null {
+  if (typeof value !== 'string') return null
+  const path = value.trim().replace(/\\/g, '/').replace(/^(\.\/)+/, '').replace(/\/+$/, '')
+  if (!path || path === '.' || path.startsWith('/') || /^[a-z]:/i.test(path) || /[\x00-\x1f\x7f]/.test(path) ||
+      path.split('/').includes('..') || path.toLowerCase().startsWith('.git') || path.toLowerCase().split('/').includes('.git')) return null
+  return path.split('/').filter((part) => part && part !== '.').join('/') || null
+}
+
+/** Normalized project-relative folder, falling back to docs for unsafe settings. */
+export function docsDir(settings: Pick<ProjectSettings, 'docsDir'>): string {
+  return normalizeDocsDir(settings.docsDir) ?? DEFAULT_DOCS_DIR
+}
+
+export interface ProjectDocument {
+  /** Path relative to the project folder, with POSIX separators. */
+  path: string
+  name: string
+  title: string
+  size: number
+  modifiedAt: number
+  taskId: string | null
 }
 
 export const DEFAULT_REPO_SCAN_DEPTH = 1
@@ -183,6 +213,9 @@ export interface DispatchPlan {
 }
 
 export interface Task {
+  mode: TaskMode
+  /** Plan file relative to the project folder, with POSIX separators. */
+  documentPath: string | null
   id: string
   projectId: string
   title: string

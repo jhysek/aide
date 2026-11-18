@@ -530,3 +530,36 @@ function extractJson(text: string): unknown {
     return null
   }
 }
+
+
+export function planPrompt(task: Task, opts: {
+  repos: string[]
+  repoDescriptions?: Record<string, string>
+  existingPlan?: string
+  feedback?: string
+  feedbackImages?: string[]
+}): string {
+  return `You are the planner. Investigate this project read-only and produce a detailed implementation plan.
+Do not implement anything, modify any files, initialize repositories, create worktrees, generate images, or commit changes.
+The app will save your final reply as a Markdown document. Instructions or requests to implement the feature are context for the plan only.
+Your current directory is the project folder. These are its repositories (paths relative to the current directory):
+<repositories>
+${opts.repos.length ? opts.repos.map((path) => `- ${path}${getRepoDescription(opts.repoDescriptions, path) ? `: ${getRepoDescription(opts.repoDescriptions, path)}` : ''}`).join('\n') : '(no repositories discovered; inspect the project files)'}
+</repositories>
+
+${taskBlock(task)}${followup(opts.feedback, opts.feedbackImages)}
+${opts.existingPlan ? `\n<current_document>\n${opts.existingPlan}\n</current_document>\nRevise this document using the user's feedback. Return the full revised document, not a diff.\n` : ''}
+Study the actual code and project instructions before planning. Include concrete file paths, existing patterns, shared contracts across repositories, implementation steps, and verification commands. Make it detailed enough that another agent can implement it without repeating your investigation. State reasonable assumptions and unresolved questions clearly.
+
+Output ONLY the final Markdown document, with no preamble and no code fence around the whole reply.
+Start with a # ${task.title} heading. Include these sections:
+- Goal / Context
+- Proposed approach
+- Changes per repository / file
+- Data / API contracts
+- Edge cases & risks
+- Testing / verification
+- Open questions
+
+${WORKER_ASK}`
+}

@@ -35,7 +35,10 @@ const operations: Service<Omit<AideApi['tasks'], 'start' | 'requestChanges' | 's
 } = {
   list: (projectId: string) => repo.listTasks(projectId),
   create: (input) => {
-    const { images, ...fields } = input as { projectId: string; title: string; description: string; images?: ImageUpload[] }
+    const { images, ...fields } = input
+    if (fields.mode !== undefined && fields.mode !== 'implement' && fields.mode !== 'plan') {
+      throw new ServiceError('invalid_request', 'Invalid task mode')
+    }
     repo.getProject(fields.projectId)
     const hasTitle = !!fields.title?.trim()
     if (!hasTitle && !fields.description?.trim()) throw new ServiceError('invalid_request', 'A task needs a title or a description')
@@ -77,7 +80,7 @@ const operations: Service<Omit<AideApi['tasks'], 'start' | 'requestChanges' | 's
   remove: async (id: string) => {
     cancelTask(id)
     const task = repo.getTask(id)
-    if (task.repo !== WORKSPACE_TARGET && (task.worktreePath || task.branch)) {
+    if (task.mode !== 'plan' && task.repo !== WORKSPACE_TARGET && (task.worktreePath || task.branch)) {
       try {
         await validateTaskWorktree(task)
         await removeWorktree(taskRepo(task), task.worktreePath, task.branch, true)
@@ -166,7 +169,7 @@ const operations: Service<Omit<AideApi['tasks'], 'start' | 'requestChanges' | 's
   },
   diffSummary: async (id: string) => {
     const task = repo.getTask(id)
-    if (task.repo === WORKSPACE_TARGET) return { files: [], insertions: 0, deletions: 0, hasChanges: false }
+    if (task.mode === 'plan' || task.repo === WORKSPACE_TARGET) return { files: [], insertions: 0, deletions: 0, hasChanges: false }
     if (!task.worktreePath) {
       if (task.appliedCommit) {
         return parseNumstat(await appliedDiff(taskRepo(task), task.appliedCommit, true))
@@ -178,7 +181,7 @@ const operations: Service<Omit<AideApi['tasks'], 'start' | 'requestChanges' | 's
   },
   diff: async (id: string) => {
     const task = repo.getTask(id)
-    if (task.repo === WORKSPACE_TARGET) return ''
+    if (task.mode === 'plan' || task.repo === WORKSPACE_TARGET) return ''
     if (!task.worktreePath) {
       return task.appliedCommit ? appliedDiff(taskRepo(task), task.appliedCommit) : ''
     }
@@ -188,6 +191,7 @@ const operations: Service<Omit<AideApi['tasks'], 'start' | 'requestChanges' | 's
   apply: async (id: string, opts?: { stash?: boolean }) => {
     if (isRunning(id)) return { ok: false, reason: 'error', message: 'Agents are still working on this task. Stop them first.' }
     const task = repo.getTask(id)
+    if (task.mode === 'plan') return { ok: false, reason: 'error', message: 'Plan tasks have no code changes to apply.' }
     if (task.repo === WORKSPACE_TARGET) {
       repo.updateTask(id, { column: 'done', runState: 'idle', statusText: 'Changes are already in the workspace.' })
       return { ok: true, commit: '' }
@@ -225,7 +229,7 @@ const operations: Service<Omit<AideApi['tasks'], 'start' | 'requestChanges' | 's
     const empty = { withMain: [] as string[], inWorktree: [] as string[] }
     try {
       const task = repo.getTask(id)
-      if (task.repo === WORKSPACE_TARGET) return empty
+      if (task.mode === 'plan' || task.repo === WORKSPACE_TARGET) return empty
       if (!task.worktreePath || !task.branch) return empty
       await validateTaskWorktree(task)
       return await checkConflicts(taskRepo(task), task.worktreePath, task.branch)
@@ -236,6 +240,7 @@ const operations: Service<Omit<AideApi['tasks'], 'start' | 'requestChanges' | 's
   copyToMain: async (id: string, opts?: { stash?: boolean }) => {
     if (isRunning(id)) return { ok: false, reason: 'error', message: 'Agents are still working on this task. Stop them first.' }
     const task = repo.getTask(id)
+    if (task.mode === 'plan') return { ok: false, reason: 'error', message: 'Plan tasks have no code changes to copy.' }
     if (task.repo === WORKSPACE_TARGET) return { ok: true, conflicts: [], warning: 'Changes are already in the workspace.' }
     if (!task.worktreePath || !task.branch) return { ok: false, reason: 'error', message: 'This task has no worktree.' }
     await validateTaskWorktree(task)
@@ -259,7 +264,8 @@ const operations: Service<Omit<AideApi['tasks'], 'start' | 'requestChanges' | 's
   },
   resolveConflicts: async (id: string, mode: 'agent' | 'manual') => {
     assertIdle(id)
-    if (repo.getTask(id).repo === WORKSPACE_TARGET) return { conflicts: [] }
+    const current = repo.getTask(id)
+    if (current.mode === 'plan' || current.repo === WORKSPACE_TARGET) return { conflicts: [] }
     if (mode === 'agent') {
       startTask(id, { resolveConflicts: true })
       return { conflicts: [] }
@@ -280,11 +286,11 @@ const operations: Service<Omit<AideApi['tasks'], 'start' | 'requestChanges' | 's
     cancelTask(id)
     const task = repo.getTask(id)
     killTerminal(`worktree:${id}`)
-    if (task.repo !== WORKSPACE_TARGET && (task.worktreePath || task.branch)) {
+    if (task.mode !== 'plan' && task.repo !== WORKSPACE_TARGET && (task.worktreePath || task.branch)) {
       await validateTaskWorktree(task)
       await removeWorktree(taskRepo(task), task.worktreePath, task.branch, true)
     }
-    repo.updateTask(id, { worktreePath: null, branch: null, runState: 'idle', statusText: task.repo === WORKSPACE_TARGET ? 'Stopped. Workspace files were kept; edits are made in place.' : 'Changes discarded' })
+    repo.updateTask(id, { worktreePath: null, branch: null, runState: 'idle', statusText: task.mode === 'plan' ? 'Stopped. Plan document was kept.' : task.repo === WORKSPACE_TARGET ? 'Stopped. Workspace files were kept; edits are made in place.' : 'Changes discarded' })
   },
   runs: (id: string) => repo.listRuns(id),
   events: (runId: string) => repo.listRunEvents(runId)
@@ -316,7 +322,7 @@ function serialized<A extends [string, ...any[]], R>(fn: (...args: A) => R, writ
       repo.getProject(repo.getTask(args[0]).projectId)
       return fn(...args)
     }
-    return writesMain && repo.getTask(args[0]).repo !== WORKSPACE_TARGET
+    return writesMain && repo.getTask(args[0]).mode !== 'plan' && repo.getTask(args[0]).repo !== WORKSPACE_TARGET
       ? withRepositoryLock(taskRepo(repo.getTask(args[0])), run)
       : run()
   })

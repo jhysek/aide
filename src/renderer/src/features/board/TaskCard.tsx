@@ -2,7 +2,7 @@ import { forwardRef, type HTMLAttributes } from 'react'
 import { useSortable } from '@dnd-kit/sortable'
 import { CSS } from '@dnd-kit/utilities'
 import { motion } from 'motion/react'
-import { ArrowUpRight, CircleHelp, FolderGit2, GitBranch, GitCommitHorizontal, Play, Square } from 'lucide-react'
+import { ArrowUpRight, CircleHelp, FileText, FolderGit2, GitBranch, GitCommitHorizontal, Play, Square } from 'lucide-react'
 import { cn } from '@/lib/cn'
 import { timeAgo } from '@/lib/format'
 import { Button, RunStateBadge } from '@/components/ui'
@@ -17,7 +17,7 @@ export const TaskCardView = forwardRef<
 >(function TaskCardView({ task, selected, overlay, dragging, className, ...props }, ref) {
   const set = useStore((s) => s.set)
   const running = task.runState === 'running'
-  const canApply = (!!task.worktreePath || task.repo === WORKSPACE_TARGET) && task.column === 'review' && !running
+  const canApply = task.mode !== 'plan' && (!!task.worktreePath || task.repo === WORKSPACE_TARGET) && task.column === 'review' && !running
 
   return (
     <div
@@ -66,6 +66,7 @@ export const TaskCardView = forwardRef<
       )}
 
       <div className="mt-2.5 flex items-center gap-2 text-[11px] text-faint">
+        {task.mode === 'plan' && <span className="flex items-center gap-1 rounded bg-accent/15 px-1.5 py-0.5 text-accent"><FileText size={11} /> Plan</span>}
         {task.runState !== 'idle' && <RunStateBadge state={task.runState} />}
         {task.repo && task.repo !== '.' && (
           <span className="flex shrink-0 items-center gap-1 font-mono" title={task.repo === WORKSPACE_TARGET ? 'Workspace files outside repositories' : `Repository: ${task.repo}`}>

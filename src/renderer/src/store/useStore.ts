@@ -1,6 +1,6 @@
 import { create } from 'zustand'
 import { toast } from 'sonner'
-import type { Column, ModelOption, Project, Task } from '@shared/types'
+import type { Column, ModelOption, Project, Task, TaskMode } from '@shared/types'
 
 const api = window.aide
 
@@ -35,7 +35,7 @@ export interface PendingMove {
   reason: 'running' | 'unapplied'
 }
 
-export type ProjectTab = 'tasks' | 'repos' | 'chat'
+export type ProjectTab = 'tasks' | 'repos' | 'chat' | 'documents'
 
 interface State {
   ready: boolean
@@ -47,6 +47,8 @@ interface State {
   drawerExpanded: boolean
   settingsOpen: boolean
   newTaskOpen: boolean
+  newTaskPrefill: { title?: string; description?: string; mode?: TaskMode } | null
+  selectedDocument: Record<string, string | null>
   paletteOpen: boolean
   applyTaskId: string | null
   pendingMove: PendingMove | null
@@ -102,6 +104,8 @@ export const useStore = create<State>((set, get) => ({
   drawerExpanded: load('drawerExpanded', false),
   settingsOpen: false,
   newTaskOpen: false,
+  newTaskPrefill: null,
+  selectedDocument: {},
   paletteOpen: false,
   applyTaskId: null,
   pendingMove: null,

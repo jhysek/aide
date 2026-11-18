@@ -1,3 +1,4 @@
+import { docsDir } from '@shared/types'
 import { useEffect, useRef, useState } from 'react'
 import { toast } from 'sonner'
 import { ArrowUpRight, GitBranch, Trash2 } from 'lucide-react'
@@ -14,14 +15,18 @@ export function NewTaskDialog() {
   const [title, setTitle] = useState('')
   const [description, setDescription] = useState('')
   const [startNow, setStartNow] = useState(false)
+  const [makePlan, setMakePlan] = useState(false)
   const descRef = useRef<HTMLTextAreaElement>(null)
   const pending = usePendingImages()
   const drop = useImageDropHandlers(pending.add)
 
   useEffect(() => {
     if (open) {
-      setTitle('')
-      setDescription('')
+      const prefill = useStore.getState().newTaskPrefill
+      setTitle(prefill?.title ?? '')
+      setDescription(prefill?.description ?? '')
+      setMakePlan(prefill?.mode === 'plan')
+      set({ newTaskPrefill: null })
       pending.clear()
       setTimeout(() => descRef.current?.focus(), 30)
     }
@@ -32,7 +37,7 @@ export function NewTaskDialog() {
     if (!project || (!title.trim() && !description.trim())) return
     try {
       const images = await pending.toUploads()
-      const task = await window.aide.tasks.create({ projectId: project.id, title: title.trim(), description: description.trim(), images })
+      const task = await window.aide.tasks.create({ projectId: project.id, title: title.trim(), description: description.trim(), images, mode: makePlan ? 'plan' : 'implement' })
       close()
       if (startNow) void window.aide.tasks.start(task.id)
     } catch (e) {
@@ -41,7 +46,7 @@ export function NewTaskDialog() {
   }
 
   return (
-    <Dialog open={open} onClose={close} title="New task" description={project ? `in ${project.name}` : undefined} className="w-[560px]">
+    <Dialog open={open} onClose={close} title={makePlan ? 'New plan' : 'New task'} description={project ? `in ${project.name}` : undefined} className="w-[680px] max-w-[calc(100vw-32px)]">
       <div
         className="space-y-3"
         onDragOver={drop.onDragOver}
@@ -51,7 +56,7 @@ export function NewTaskDialog() {
         }}
       >
         <div>
-          <Label hint="Markdown, context, acceptance criteria">What should be done?</Label>
+          <Label hint="Markdown, context, acceptance criteria">{makePlan ? 'What should be planned?' : 'What should be done?'}</Label>
           <FileMentionTextarea
             ref={descRef}
             projectId={project?.id}
@@ -72,9 +77,13 @@ export function NewTaskDialog() {
             onKeyDown={(e) => e.key === 'Enter' && !e.metaKey && !e.ctrlKey && void submit()}
           />
         </div>
-        <div className="flex items-center justify-between pt-1">
+        <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
           <div className="flex items-center gap-2">
             <AttachButton onFiles={pending.add} title="Attach images (or paste / drop them)" />
+            <label className="flex items-center gap-2 text-[12px] text-muted" title={`Agent only writes a Markdown plan into ${docsDir(project?.settings ?? {})}/, no code changes`}>
+              <input type="checkbox" role="switch" checked={makePlan} onChange={(e) => setMakePlan(e.target.checked)} className="accent-[#8b7bff]" />
+              Make plan
+            </label>
             <label className="flex items-center gap-2 text-[12px] text-muted">
               <input type="checkbox" checked={startNow} onChange={(e) => setStartNow(e.target.checked)} className="accent-[#8b7bff]" />
               Start agents right away
@@ -85,7 +94,7 @@ export function NewTaskDialog() {
               Cancel
             </Button>
             <Button variant="gradient" onClick={() => void submit()} disabled={!title.trim() && !description.trim()}>
-              Create task <Kbd className="border-white/25 bg-white/10 text-white/80">{mod}↵</Kbd>
+              {makePlan ? 'Create plan' : 'Create task'} <Kbd className="border-white/25 bg-white/10 text-white/80">{mod}↵</Kbd>
             </Button>
           </div>
         </div>

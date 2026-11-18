@@ -11,6 +11,8 @@ import { getDeployCommand } from '@shared/deployCommands'
 import { getRepoDescription } from '@shared/repoDescriptions'
 import {
   DEFAULT_SETTINGS,
+  normalizeDocsDir,
+  docsDir,
   MAX_REPO_SCAN_DEPTH,
   repoScanDepth,
   TIERS,
@@ -56,6 +58,9 @@ function SettingsBody({ project, onClose }: { project: Project; onClose: () => v
   const [mcpServers, setMcpServers] = useState<McpServerView[]>([])
   const [ctx, setCtx] = useState<ProjectContextFiles | null>(null)
   const [preview, setPreview] = useState<'claudeMd' | 'agentsMd' | null>(null)
+  const rawDocsDir = draft.settings.docsDir?.trim() ?? ''
+  const normalizedDocsDir = docsDir(draft.settings)
+  const docsDirError = !!rawDocsDir && normalizeDocsDir(rawDocsDir) === null
   const dirty = JSON.stringify(draft) !== JSON.stringify(project)
 
   const loadCtx = () => window.aide.projects.context(project.id).then(setCtx)
@@ -140,6 +145,7 @@ function SettingsBody({ project, onClose }: { project: Project; onClose: () => v
     setDraft((d) => ({ ...d, settings: { ...d.settings, [k]: v } }))
 
   const save = async () => {
+    if (docsDirError) return
     const commands = Object.fromEntries(Object.entries(draft.settings.deployCommands ?? {}).filter(([, command]) => typeof command === 'string' && command.trim()))
     const descriptions = Object.fromEntries(
       Object.entries(draft.settings.repoDescriptions ?? {})
@@ -150,6 +156,7 @@ function SettingsBody({ project, onClose }: { project: Project; onClose: () => v
       ...draft,
       settings: {
         ...draft.settings,
+        docsDir: rawDocsDir ? normalizedDocsDir : undefined,
         deployCommands: Object.keys(commands).length ? commands : undefined,
         repoDescriptions: Object.keys(descriptions).length ? descriptions : undefined
       }
@@ -193,6 +200,11 @@ function SettingsBody({ project, onClose }: { project: Project; onClose: () => v
         <Section title="General">
           <Label>Name</Label>
           <Input value={draft.name} onChange={(e) => setDraft({ ...draft, name: e.target.value })} />
+          <div className="mt-3">
+            <Label hint="Plans are saved here, relative to the project folder">Documents folder</Label>
+            <Input value={draft.settings.docsDir ?? ''} placeholder="docs" onChange={(e) => setSetting('docsDir', e.target.value)} aria-invalid={docsDirError} />
+            {docsDirError && <p className="mt-1 text-[12px] text-failed">Use a relative folder without .. or .git paths.</p>}
+          </div>
           {ctx && !ctx.isGitRepo && (ctx.repos ?? []).some((r) => r !== '.') && (
             <div className="mt-3 flex items-start gap-3 rounded-xl border border-line bg-raised/60 p-3 text-[12px]">
               <GitBranch size={15} className="mt-0.5 text-muted" />
@@ -461,7 +473,7 @@ function SettingsBody({ project, onClose }: { project: Project; onClose: () => v
         <Button variant="ghost" onClick={onClose}>
           Close
         </Button>
-        <Button variant="gradient" disabled={!dirty} onClick={() => void save()}>
+        <Button variant="gradient" disabled={!dirty || docsDirError} onClick={() => void save()}>
           Save changes
         </Button>
       </footer>

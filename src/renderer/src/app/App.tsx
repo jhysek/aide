@@ -1,11 +1,12 @@
 import { useEffect, useRef } from 'react'
 import { Toaster } from 'sonner'
-import { FolderPlus, GitBranch, KanbanSquare, MessageSquare } from 'lucide-react'
+import { FileText, FolderPlus, GitBranch, KanbanSquare, MessageSquare } from 'lucide-react'
 import { cn } from '@/lib/cn'
 import { Button } from '@/components/ui'
 import { ErrorBoundary } from '@/components/ErrorBoundary'
 import { useActiveProject, useStore, type ProjectTab } from '@/store/useStore'
 import { ChatView } from '@/features/chat/ChatView'
+import { DocumentsView } from '@/features/documents/DocumentsView'
 import { Board } from '@/features/board/Board'
 import { NewTaskDialog, PendingMoveDialog } from '@/features/board/Dialogs'
 import { Sidebar } from '@/features/projects/Sidebar'
@@ -40,7 +41,7 @@ function useShortcuts() {
         const target = e.target as HTMLElement | null
         const tag = target?.tagName
         if (tag !== 'INPUT' && tag !== 'TEXTAREA' && tag !== 'SELECT' && !target?.isContentEditable && !target?.closest('.xterm')) {
-          const tabs: ProjectTab[] = ['tasks', 'chat', 'repos']
+          const tabs: ProjectTab[] = ['tasks', 'chat', 'repos', 'documents']
           const current = s.projectTab[s.activeProjectId] ?? 'tasks'
           const direction = e.key === 'ArrowRight' ? 1 : -1
           const next = tabs[(tabs.indexOf(current) + direction + tabs.length) % tabs.length]
@@ -98,8 +99,8 @@ export function App() {
             <div className="flex min-w-0 flex-1 flex-col pb-0">
               {ready && project && <ProjectTabs key={project.id} projectId={project.id} tab={tab} />}
               <div className="min-h-0 flex-1">
-                <ErrorBoundary key={`${project?.id}:${tab}`} label={tab === 'chat' ? 'Chat' : tab === 'repos' ? 'Repos' : 'Board'}>
-                  {ready && (project ? tab === 'chat' ? <ChatView key={project.id} project={project} /> : tab === 'repos' ? <ReposView key={project.id} project={project} /> : <Board /> : <Welcome />)}
+                <ErrorBoundary key={`${project?.id}:${tab}`} label={tab === 'chat' ? 'Chat' : tab === 'repos' ? 'Repos' : tab === 'documents' ? 'Documents' : 'Board'}>
+                  {ready && (project ? tab === 'chat' ? <ChatView key={project.id} project={project} /> : tab === 'repos' ? <ReposView key={project.id} project={project} /> : tab === 'documents' ? <DocumentsView key={project.id} project={project} /> : <Board /> : <Welcome />)}
                 </ErrorBoundary>
               </div>
             </div>
@@ -169,7 +170,8 @@ function ProjectTabs({ projectId, tab }: { projectId: string; tab: ProjectTab })
   const items = [
     { id: 'tasks' as const, label: 'Tasks', icon: KanbanSquare },
     { id: 'chat' as const, label: 'Chat', icon: MessageSquare },
-    { id: 'repos' as const, label: 'Repos', icon: GitBranch }
+    { id: 'repos' as const, label: 'Repos', icon: GitBranch },
+    { id: 'documents' as const, label: 'Documents', icon: FileText }
   ]
   return (
     <div className="flex shrink-0 items-center gap-1 border-b border-line px-4 pt-1.5">
