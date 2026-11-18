@@ -83,6 +83,20 @@ The phone matches the completed transfer by SHA-256 (base64url without padding),
 then parses its UTF-8 bytes into the original `RemoteResponse`. Above 25 MiB it
 receives `{ ok: false, error: { code: 'busy', message: 'Response too large.' } }`.
 
+## Documents
+
+These read queries require access to the project:
+
+| Method | Params | Result |
+| --- | --- | --- |
+| `documents.list` | `{ projectId }` | `ProjectDocument[]`, newest first; each item has `path`, `name`, `title`, `size`, `modifiedAt` (milliseconds since epoch), and `taskId` (or `null`) |
+| `documents.read` | `{ projectId, path }` | Markdown content as a string |
+
+Paths are project-relative POSIX paths. The list is empty when there are no
+documents. Reads are limited to Markdown files in the documents folder or saved
+plan links, and to 2 MB per file. Missing files return `not_found`, disallowed
+paths return `forbidden`, and oversized files return `invalid_request`.
+
 ## Optional remote terminal
 
 **Allow terminal access from paired phones** is off by default, including for

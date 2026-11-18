@@ -3,6 +3,7 @@ import { getSubscriptionUsage } from '../usage'
 import { getKeepAwake, setKeepAwake } from '../power/keepAwake'
 import { getNotification } from './notifications'
 import * as repo from '../repo'
+import { listDocuments, readDocument } from '../documents'
 import { tasks, assertTaskInProject, assertRunInTask } from '../services/tasks'
 import { chat } from '../services/chat'
 import { repos, resolveRepo, statusAll, assertRepoFile } from '../services/repos'
@@ -97,6 +98,22 @@ export const operations: Readonly<Record<string, Operation>> = Object.freeze({
     if (!repo.getTask(p.taskId).attachments.some((a) => a.id === p.attachmentId)) throw new ServiceError('not_found', 'Attachment not found in this task.')
   }),
   'chat.history': operation('query', v.object(project), (p) => chat.history(p.projectId)),
+  'documents.list': operation('query', v.object(project), (p) => listDocuments(repo.getProject(p.projectId), repo.listTasks(p.projectId))),
+  'documents.read': operation('query', v.object({ ...project, path: v.string(4096, true) }), (p) => {
+    const project = repo.getProject(p.projectId)
+    const tasks = repo.listTasks(p.projectId)
+    try { return readDocument(project, p.path, tasks) } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') throw new ServiceError('not_found', 'Document not found.')
+      if (error instanceof Error) {
+        if (error.message === 'Document is larger than 2 MB.') throw new ServiceError('invalid_request', error.message)
+        if (error.message === 'Document must be a Markdown file inside the project folder.' ||
+            (error.message.startsWith('Resolve repository path failed in ') && error.message.endsWith(': path must stay inside the project folder.'))) {
+          throw new ServiceError('forbidden', 'Document path is not allowed.')
+        }
+      }
+      throw error
+    }
+  }),
   // Remote reads do not trigger discovery or modify project metadata.
   'repos.list': operation('query', v.object(project), async (p) => {
     const deployCommands = repo.getProject(p.projectId).settings.deployCommands

@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { mkdtempSync, mkdirSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, mkdirSync, readdirSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
 import { execFileSync } from 'node:child_process'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -32,6 +32,7 @@ import { startTask, isRunning } from '../src/main/orchestration/pipeline'
 import { applyToMain, removeWorktree } from '../src/main/git/worktrees'
 import { cancelAllChats, chatHistory } from '../src/main/chat/service'
 import { MAX_IMAGE_BYTES } from '../src/shared/types'
+import { MAX_DOCUMENT_BYTES } from '../src/main/documents'
 
 let dir: string
 let project: Project
@@ -148,6 +149,47 @@ describe('remote allowlist and authorization', () => {
     expect(await call('repos.status', { projectId: project.id, repoPath: 'outside' })).toMatchObject({ error: { code: 'forbidden' } })
     expect(await call('repos.list', { projectId: project.id })).toMatchObject({ error: { code: 'forbidden' } })
     expect(() => repos.status(project.id, 'outside')).toThrow('outside')
+  })
+})
+
+describe('remote documents', () => {
+  const params = (path: string) => ({ projectId: project.id, path })
+  it('lists documents newest first and reads their Markdown with read permission', async () => {
+    mkdirSync(join(project.path, 'docs', 'nested'), { recursive: true })
+    writeFileSync(join(project.path, 'docs', 'first.md'), 'First document')
+    writeFileSync(join(project.path, 'docs', 'nested', 'second.md'), '# Heading\n\nContent\n')
+    utimesSync(join(project.path, 'docs', 'first.md'), 1000, 1000)
+    utimesSync(join(project.path, 'docs', 'nested', 'second.md'), 2000, 2000)
+    for (const op of ['documents.list', 'documents.read']) expect(operations[op]).toMatchObject({ kind: 'query', permission: 'read' })
+    expect(await call('documents.list', { projectId: project.id }, undefined, 'reader')).toEqual({ ok: true, result: [
+      { path: 'docs/nested/second.md', name: 'second.md', title: 'Heading', size: 19, modifiedAt: 2000000, taskId: null },
+      { path: 'docs/first.md', name: 'first.md', title: 'first', size: 14, modifiedAt: 1000000, taskId: null }
+    ] })
+    expect(await call('documents.read', params('docs/nested/second.md'), undefined, 'reader')).toEqual({ ok: true, result: '# Heading\n\nContent\n' })
+  })
+  it('returns an empty list without a documents folder and checks project access', async () => {
+    expect(await call('documents.list', { projectId: project.id })).toEqual({ ok: true, result: [] })
+    expect(await call('documents.list', { projectId: other.id })).toMatchObject({ ok: false, error: { code: 'forbidden' } })
+    expect(await call('documents.read', { projectId: other.id, path: 'docs/test.md' })).toMatchObject({ ok: false, error: { code: 'forbidden' } })
+  })
+  it('maps invalid paths, missing and oversized files, and validates path parameters', async () => {
+    mkdirSync(join(project.path, 'docs'))
+    writeFileSync(join(project.path, 'outside.md'), 'Outside')
+    writeFileSync(join(project.path, 'docs', 'large.md'), Buffer.alloc(MAX_DOCUMENT_BYTES + 1))
+    symlinkSync(join(project.path, 'outside.md'), join(project.path, 'docs', 'link.md'))
+    for (const path of ['../outside.md', 'outside.md', 'docs/file.txt', 'docs/link.md']) {
+      expect(await call('documents.read', params(path))).toMatchObject({ ok: false, error: { code: 'forbidden' } })
+    }
+    expect(await call('documents.read', params('docs/missing.md'))).toMatchObject({ ok: false, error: { code: 'not_found' } })
+    expect(await call('documents.read', params('docs/large.md'))).toEqual({ ok: false, error: { code: 'invalid_request', message: 'Document is larger than 2 MB.' } })
+    for (const path of ['', 'x'.repeat(4097)]) expect(await call('documents.read', params(path))).toMatchObject({ ok: false, error: { code: 'invalid_request' } })
+  })
+  it('allows saved plan links outside the documents folder', async () => {
+    writeFileSync(join(project.path, 'plan.md'), '# Saved plan')
+    const task = repo.createTask({ ...input(), mode: 'plan' })
+    repo.updateTask(task.id, { documentPath: 'plan.md' })
+    expect(await call('documents.read', params('plan.md'))).toEqual({ ok: true, result: '# Saved plan' })
+    expect(await call('documents.list', { projectId: project.id })).toMatchObject({ ok: true, result: [{ path: 'plan.md', title: 'Saved plan', taskId: task.id }] })
   })
 })
 
