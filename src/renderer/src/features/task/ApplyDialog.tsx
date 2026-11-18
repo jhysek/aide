@@ -1,10 +1,13 @@
 import { useEffect, useState } from 'react'
 import { toast } from 'sonner'
-import { AlertTriangle, ArrowUpRight, Bot, ClipboardCopy, FileDiff, Loader2, TerminalSquare } from 'lucide-react'
+import { AlertTriangle, ArrowUpRight, Bot, CheckCircle2, ClipboardCopy, FileDiff, Loader2, Rocket, TerminalSquare, Upload } from 'lucide-react'
 import { Button, Dialog } from '@/components/ui'
 import { useStore } from '@/store/useStore'
 import { useConflictActions } from './ConflictPanel'
+import { applyFollowUp } from '@shared/applyFollowUp'
 import type { ApplyResult, DiffSummary } from '@shared/types'
+
+const MAX_OUTPUT = 200 * 1024
 
 export function ApplyDialog() {
   const taskId = useStore((s) => s.applyTaskId)
@@ -17,8 +20,20 @@ export function ApplyDialog() {
   const [result, setResult] = useState<ApplyResult | null>(null)
   const [existing, setExisting] = useState<string[]>([])
   const [inWorktree, setInWorktree] = useState(false)
+  const [applied, setApplied] = useState<{ commit: string } | null>(null)
+  const [pushState, setPushState] = useState<'idle' | 'running' | 'done'>('idle')
+  const [deployState, setDeployState] = useState<'idle' | 'running' | 'done'>('idle')
+  const [deployOutput, setDeployOutput] = useState('')
+
+  const followUp = applyFollowUp(task?.repo, project?.settings)
+  const projectId = project?.id
+  const repoPath = followUp.repoPath
 
   useEffect(() => {
+    setApplied(null)
+    setPushState('idle')
+    setDeployState('idle')
+    setDeployOutput('')
     setSummary(null)
     setResult(null)
     setExisting([])
@@ -34,6 +49,53 @@ export function ApplyDialog() {
     )
   }, [taskId])
 
+  useEffect(() => {
+    if (!projectId || !repoPath) return
+    return window.aide.on.deployOutput((p) => {
+      if (p.projectId !== projectId || p.repoPath !== repoPath) return
+      setDeployOutput((o) => (o + p.data).slice(-MAX_OUTPUT))
+    })
+  }, [projectId, repoPath])
+
+  const push = async () => {
+    if (!projectId || !repoPath) return
+    setPushState('running')
+    try {
+      const r = await window.aide.repos.push(projectId, repoPath)
+      if (r.ok) {
+        setPushState('done')
+        toast.success('Pushed', { description: r.message })
+      } else {
+        setPushState('idle')
+        toast.error('Push failed', { description: r.message })
+      }
+    } catch (e) {
+      setPushState('idle')
+      toast.error('Push failed', { description: String(e) })
+    }
+  }
+
+  const deploy = async () => {
+    if (!projectId || !repoPath) return
+    setDeployState('running')
+    setDeployOutput('')
+    try {
+      const r = await window.aide.repos.deploy(projectId, repoPath)
+      if (r.ok) {
+        setDeployState('done')
+        toast.success('Deployed')
+      } else {
+        setDeployState('idle')
+        toast.error('Deployment failed')
+      }
+      if (r.message) setDeployOutput(r.message.slice(-MAX_OUTPUT))
+    } catch (e) {
+      setDeployState('idle')
+      setDeployOutput(String(e))
+      toast.error('Deployment failed')
+    }
+  }
+
   const close = () => set({ applyTaskId: null })
   const { busy: cBusy, resolveWithAi, resolveInTerminal, copyToMain } = useConflictActions(task, close)
   const conflictFiles = result && !result.ok && result.reason === 'conflict' ? result.files : existing
@@ -47,8 +109,7 @@ export function ApplyDialog() {
     const res = await window.aide.tasks.apply(taskId, { stash })
     setBusy(false)
     if (res.ok) {
-      toast.success('Applied to main', { description: `${task.title} · ${res.commit}` })
-      close()
+      setApplied({ commit: res.commit })
     } else {
       setResult(res)
     }
@@ -58,7 +119,32 @@ export function ApplyDialog() {
 
   return (
     <Dialog open={!!taskId} onClose={close} title="Apply to main" description={task?.title} className="w-[560px]">
-      {!summary ? (
+      {applied ? (
+        <>
+          <div className="flex items-center gap-2 text-[13px] text-success">
+            <CheckCircle2 size={16} />
+            Applied to main as <span className="font-mono">{applied.commit}</span>
+          </div>
+          {deployOutput && (
+            <pre className="selectable mt-3 max-h-48 overflow-auto rounded-xl border border-line bg-black/20 p-3 font-mono text-[11px] whitespace-pre-wrap text-muted">{deployOutput}</pre>
+          )}
+          <div className="mt-4 flex justify-end gap-2">
+            {followUp.canPush && (
+              <Button variant="secondary" disabled={pushState !== 'idle'} onClick={() => void push()}>
+                {pushState === 'running' ? <Loader2 size={14} className="animate-spin" /> : <Upload size={14} />} {pushState === 'done' ? 'Pushed' : 'Push'}
+              </Button>
+            )}
+            {followUp.canDeploy && (
+              <Button variant="secondary" disabled={deployState !== 'idle'} onClick={() => void deploy()}>
+                {deployState === 'running' ? <Loader2 size={14} className="animate-spin" /> : <Rocket size={14} />} {deployState === 'done' ? 'Deployed' : 'Deploy'}
+              </Button>
+            )}
+            <Button variant="gradient" onClick={close}>
+              Close
+            </Button>
+          </div>
+        </>
+      ) : !summary ? (
         <div className="flex h-24 items-center justify-center text-muted">
           <Loader2 className="animate-spin" size={18} />
         </div>
