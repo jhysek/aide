@@ -3,7 +3,8 @@ import { existsSync, statSync } from 'node:fs'
 import { dirname, join, relative } from 'node:path'
 import { getRepoDescription } from '@shared/repoDescriptions'
 import { TIERS, WORKSPACE_TARGET, repoScanDepth, type AgentConfig, type AgentEvent, type AgentRole, type ImageRequest, type Project, type Task, type Tier } from '@shared/types'
-import { fallbackAgent, isUsageLimitError } from '../agents/fallback'
+import { fallbackChain, isUsageLimitError } from '../agents/fallback'
+import { openRouterFallbacks } from '../openrouter/catalog'
 import { getAdapter } from '../agents/registry'
 import type { AgentProcess, AgentResult, AgentRunOptions } from '../agents/types'
 import { copyAttachments } from '../attachments'
@@ -114,8 +115,8 @@ function setStatus(taskId: string, statusText: string, extra: Partial<Task> = {}
 }
 
 /**
- * Runs one agent, switching once to the analogous model on the other provider when the
- * usage limit is hit. Returns the agent that actually ran.
+ * Runs one agent, moving down the fallback chain (other provider's pair, then OpenRouter
+ * models) when the usage limit is hit. Returns the agent that actually ran.
  */
 async function runAgent(
   ctl: Control,
@@ -133,27 +134,31 @@ async function runAgent(
       resumeSessionId: null, note: [opts.note, note].filter(Boolean).join('\n') }
     return to
   }
-  const preFallback = ctl.exhausted.has(agentKey(agent)) ? fallbackAgent(agent) : null
-  if (preFallback) {
-    agent = switchTo(
-      preFallback,
-      `${label(agent)} is out of usage — using ${label(preFallback)} instead`
-    )
+  const chain = fallbackChain(agent, role, (tier) => openRouterFallbacks(tier, { structuredOutput: !!opts.jsonSchema, imageInput: !!opts.images?.length }))
+  const describe = (a: AgentConfig) => a.provider === 'openrouter' ? `${label(a)} (OpenRouter${a.tier ? `, ${a.tier}` : ''})` : label(a)
+  const original = agent
+  let idx = 0
+  const nextIndex = (from: number) => { let i = from; while (i < chain.length && ctl.exhausted.has(agentKey(chain[i]))) i++; return i }
+  const start = ctl.exhausted.has(agentKey(agent)) ? nextIndex(1) : 0
+  if (start > 0 && start < chain.length) {
+    idx = start
+    agent = switchTo(chain[idx], `${label(original)} is out of usage — using ${describe(chain[idx])} instead`)
   }
-  const first = await runOnce(ctl, task, role, agent, opts)
-  if (first.interrupted) return { res: first.res, agent, interrupted: true }
-  if (!first.res.isError || !isUsageLimitError(first.res)) return finish(first, role, agent)
-  ctl.exhausted.add(agentKey(agent))
-  const alt = fallbackAgent(agent)
-  if (!alt || ctl.exhausted.has(agentKey(alt))) return finish(first, role, agent)
-  const msg = `${label(agent)} hit its usage limit — switching to ${label(alt)}`
-  repo.addRunEvent(first.runId, task.id, { type: 'system', text: msg })
-  setStatus(task.id, `${roleTitle(role)} · ${msg}`.slice(0, 160))
-  const next = switchTo(alt, `Continuing on ${label(alt)} after ${label(agent)} hit its usage limit`)
-  const second = await runOnce(ctl, task, role, next, opts)
-  if (second.interrupted) return { res: second.res, agent: next, interrupted: true }
-  if (second.res.isError && isUsageLimitError(second.res)) ctl.exhausted.add(agentKey(next))
-  return finish(second, role, next, agent)
+  for (;;) {
+    const r = await runOnce(ctl, task, role, agent, opts)
+    if (r.interrupted) return { res: r.res, agent, interrupted: true }
+    if (!r.res.isError || !isUsageLimitError(r.res)) return finish(r, role, agent, agent === original ? undefined : original)
+    ctl.exhausted.add(agentKey(agent))
+    const n = nextIndex(idx + 1)
+    if (n >= chain.length) return finish(r, role, agent, agent === original ? undefined : original)
+    const alt = chain[n]
+    const msg = `${label(agent)} hit its usage limit — switching to ${describe(alt)}`
+    repo.addRunEvent(r.runId, task.id, { type: 'system', text: msg })
+    setStatus(task.id, `${roleTitle(role)} · ${msg}`.slice(0, 160))
+    const prev = agent
+    agent = switchTo(alt, `Continuing on ${describe(alt)} after ${label(prev)} hit its usage limit`)
+    idx = n
+  }
 }
 
 function finish(

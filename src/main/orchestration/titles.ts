@@ -1,4 +1,5 @@
 import { fallbackAgent, isUsageLimitError } from '../agents/fallback'
+import { openRouterFallbacks } from '../openrouter/catalog'
 import { getAdapter } from '../agents/registry'
 import * as repo from '../repo'
 import { pickWorker } from './routing'
@@ -49,6 +50,10 @@ async function run(taskId: string): Promise<void> {
     let res = await attempt(agent)
     const alt = isUsageLimitError(res) ? fallbackAgent(agent) : null
     if (alt) res = await attempt(alt)
+    if (agent.provider !== 'openrouter' && isUsageLimitError(res)) {
+      const or = openRouterFallbacks('trivial', { structuredOutput: true })[0]
+      if (or) res = await attempt(or)
+    }
     if (res.isError || res.cancelled) return
     const title = extractTitle(res.structured, res.finalText)
     if (!title) return

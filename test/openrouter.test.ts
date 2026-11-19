@@ -7,7 +7,7 @@ import { configureMcpStorage } from '../src/main/mcp/registry'
 import { connection, credential, removeKey, saveKey, setting, testConnection, writeSetting } from '../src/main/openrouter/settings'
 import { budget, pendingRequests, reconcile, rememberGeneration, requestFinished, reserve, setBudget, settle, weekStart } from '../src/main/openrouter/ledger'
 import { usdUnits, validateLimit } from '../src/main/openrouter/money'
-import { cachedModels, enabledModelIds, setEnabledModels, modelMetadata, parseCatalog, refreshCatalog, validateCapabilities } from '../src/main/openrouter/catalog'
+import { cachedModels, enabledModelIds, setEnabledModels, setModelTier, modelTiers, fallbackEnabled, setFallbackEnabled, openRouterFallbacks, modelMetadata, parseCatalog, refreshCatalog, validateCapabilities } from '../src/main/openrouter/catalog'
 import { boundRequest } from '../src/main/openrouter/bounds'
 import { OpenRouterGateway } from '../src/main/openrouter/gateway'
 import { SseDecoder } from '../src/main/openrouter/sse'
@@ -97,6 +97,55 @@ describe('enabled OpenRouter models', () => {
     expect((await modelMetadata(model)).contextLength).toBe(1000)
     setEnabledModels({ models: ['missing/one', model] })
     expect(listModels().filter((m) => m.provider === 'openrouter').map((m) => m.model)).toEqual([model])
+  })
+})
+
+describe('OpenRouter model tiers and fallback', () => {
+  const mk = (id: string, structured = true) => ({ id, name: id, context_length: 1000,
+    architecture: { input_modalities: ['text'], output_modalities: ['text'] }, top_provider: {},
+    supported_parameters: structured ? ['tools', 'structured_outputs'] : ['tools'], endpoints: ['/api/v1/responses'],
+    pricing: { prompt: '0.000001', completion: '0.000002' } })
+  const seed = (ids: string[], noStructured: string[] = []) => {
+    writeSetting('openrouter.catalog', { fetchedAt: Date.now(), models: parseCatalog({ data: ids.map((id) => mk(id, !noStructured.includes(id))) }) })
+    setEnabledModels({ models: ids })
+  }
+  it('validates and stores tiers, rejecting disabled models', () => {
+    seed(['a/one', 'a/two'])
+    expect(setModelTier({ model: 'a/one', tier: 'hard' })).toEqual({ tiers: { 'a/one': 'hard' } })
+    expect(setModelTier({ model: 'a/one', tier: null })).toEqual({ tiers: {} })
+    for (const bad of [null, { model: 'a/one', tier: 'huge' }, { model: 'a/one' }, { model: 'a/three', tier: 'hard' }, { model: 'a/one', tier: 'hard', x: 1 }])
+      expect(() => setModelTier(bad)).toThrow(/Invalid OpenRouter model tier/)
+  })
+  it('prunes tiers when a model is disabled', () => {
+    seed(['a/one', 'a/two'])
+    setModelTier({ model: 'a/one', tier: 'hard' }); setModelTier({ model: 'a/two', tier: 'light' })
+    setEnabledModels({ models: ['a/two'] })
+    expect(modelTiers()).toEqual({ 'a/two': 'light' })
+  })
+  it('does not resurrect a tier after disabling and re-enabling a model', () => {
+    seed(['a/one', 'a/two'])
+    setModelTier({ model: 'a/one', tier: 'hard' })
+    setEnabledModels({ models: ['a/two'] })
+    setEnabledModels({ models: ['a/one', 'a/two'] })
+    expect(modelTiers()).toEqual({})
+  })
+  it('fallback flag defaults to true and toggles', () => {
+    expect(fallbackEnabled()).toBe(true)
+    expect(setFallbackEnabled({ enabled: false })).toEqual({ fallback: false })
+    expect(fallbackEnabled()).toBe(false)
+    expect(() => setFallbackEnabled({ enabled: 'no' })).toThrow(/Invalid/)
+  })
+  it('orders fallbacks by tier proximity and filters by capability', () => {
+    seed(['m/trivial', 'm/light', 'm/std', 'm/hard', 'm/hard2', 'm/untiered'], ['m/hard2'])
+    for (const [m, t] of [['m/trivial', 'trivial'], ['m/light', 'light'], ['m/std', 'standard'], ['m/hard', 'hard'], ['m/hard2', 'hard']] as const) setModelTier({ model: m, tier: t })
+    expect(openRouterFallbacks('light', {}).map((a) => a.model)).toEqual(['m/light', 'm/std', 'm/hard', 'm/hard2', 'm/trivial'])
+    expect(openRouterFallbacks('light', { structuredOutput: true }).map((a) => a.model)).toEqual(['m/light', 'm/std', 'm/hard', 'm/trivial'])
+    expect(openRouterFallbacks('hard', {})[0]).toEqual({ provider: 'openrouter', model: 'm/hard', label: 'm/hard', tier: 'hard' })
+    setFallbackEnabled({ enabled: false })
+    expect(openRouterFallbacks('light', {})).toEqual([])
+    setFallbackEnabled({ enabled: true })
+    removeKey()
+    expect(openRouterFallbacks('light', {})).toEqual([])
   })
 })
 

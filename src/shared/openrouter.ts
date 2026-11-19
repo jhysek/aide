@@ -30,8 +30,10 @@ export interface OpenRouterApi {
   setBudget(input: { limitUsd: number | null }): Promise<OpenRouterBudget>
   refreshModels(): Promise<import('./types').ModelOption[]>
   /** Full cached catalog plus the IDs the user enabled for pickers. */
-  catalog(): Promise<{ models: import('./types').ModelOption[]; enabled: string[] }>
+  catalog(): Promise<{ models: import('./types').ModelOption[]; enabled: string[]; tiers: Record<string, import('./types').Tier>; fallback: boolean }>
   setEnabledModels(input: { models: string[] }): Promise<{ enabled: string[] }>
+  setModelTier(input: { model: string; tier: import('./types').Tier | null }): Promise<{ tiers: Record<string, import('./types').Tier> }>
+  setFallbackEnabled(input: { enabled: boolean }): Promise<{ fallback: boolean }>
   onChanged(cb: () => void): () => void
 }
 

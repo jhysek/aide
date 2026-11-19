@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { fallbackAgent, isUsageLimitError } from '../src/main/agents/fallback'
+import { fallbackChain, fallbackAgent, isUsageLimitError } from '../src/main/agents/fallback'
 
 const fail = (errorMessage: string, extra = {}) => ({ isError: true, cancelled: false, errorMessage, finalText: '', ...extra })
 
@@ -45,5 +45,28 @@ describe('isUsageLimitError', () => {
     expect(isUsageLimitError(fail('claude exited with 1'))).toBe(false)
     expect(isUsageLimitError(fail('usage limit', { cancelled: true }))).toBe(false)
     expect(isUsageLimitError({ ...fail('usage limit'), isError: false })).toBe(false)
+  })
+})
+
+describe('fallbackChain', () => {
+  const or = (model: string) => ({ provider: 'openrouter' as const, model, tier: 'standard' as const })
+  const opus = { provider: 'claude' as const, model: 'claude-opus-5-5' }
+  it('goes subscription → pair → OpenRouter in tier order', () => {
+    const seen: string[] = []
+    const chain = fallbackChain({ ...opus, tier: 'light' }, 'worker', (t) => { seen.push(t); return [or('x/a'), or('x/b')] })
+    expect(chain.map((a) => `${a.provider}:${a.model}`)).toEqual(['claude:claude-opus-5-5', 'codex:gpt-6.1-sol', 'openrouter:x/a', 'openrouter:x/b'])
+    expect(seen).toEqual(['light'])
+  })
+  it('uses hard for orchestrator and standard for reviewer', () => {
+    const seen: string[] = []
+    fallbackChain(opus, 'orchestrator', (t) => { seen.push(t); return [] })
+    fallbackChain(opus, 'reviewer', (t) => { seen.push(t); return [] })
+    expect(seen).toEqual(['hard', 'standard'])
+  })
+  it('has no further chain for openrouter agents', () => {
+    expect(fallbackChain(or('x/a'), 'worker', () => [or('x/b')])).toEqual([or('x/a')])
+  })
+  it('gives the image generator no OpenRouter candidates', () => {
+    expect(fallbackChain(opus, 'imageGenerator', () => [or('x/a')]).map((a) => a.provider)).toEqual(['claude', 'codex'])
   })
 })

@@ -24,6 +24,8 @@ const api: AideApi = {
     refreshModels: invoke(IPC.openrouterRefreshModels),
     catalog: invoke(IPC.openrouterCatalog),
     setEnabledModels: invoke(IPC.openrouterSetEnabledModels),
+    setModelTier: invoke(IPC.openrouterSetModelTier),
+    setFallbackEnabled: invoke(IPC.openrouterSetFallbackEnabled),
     onChanged: subscribe(IPC.evOpenrouterChanged)
   },
   mcp: {

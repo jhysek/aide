@@ -126,6 +126,8 @@ export const IPC = {
   openrouterRefreshModels: 'openrouter:refreshModels',
   openrouterCatalog: 'openrouter:catalog',
   openrouterSetEnabledModels: 'openrouter:setEnabledModels',
+  openrouterSetModelTier: 'openrouter:setModelTier',
+  openrouterSetFallbackEnabled: 'openrouter:setFallbackEnabled',
   evOpenrouterChanged: 'openrouter:changed',
   mcpList: 'mcp:list',
   mcpSave: 'mcp:save',

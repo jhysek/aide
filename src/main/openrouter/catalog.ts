@@ -1,7 +1,7 @@
 import { z } from 'zod'
-import type { ModelOption } from '@shared/types'
-import type { OpenRouterModelMetadata } from '@shared/openrouter'
-import { changed, OPENROUTER_API, setting, writeSetting } from './settings'
+import { TIERS, type AgentConfig, type ModelOption, type Tier } from '@shared/types'
+import { openRouterIssues, type OpenRouterModelMetadata, type OpenRouterRequirements } from '@shared/openrouter'
+import { changed, connection, OPENROUTER_API, setting, writeSetting } from './settings'
 
 const TTL = 15 * 60_000
 const strings = (value: unknown): string[] => Array.isArray(value) ? value.filter((v): v is string => typeof v === 'string' && v.length < 256) : []
@@ -36,8 +36,59 @@ export function setEnabledModels(input: unknown): { enabled: string[] } {
   if (!parsed.success) throw Error('Invalid OpenRouter model selection.')
   const enabled = [...new Set(parsed.data.models)]
   writeSetting('openrouter.enabledModels', enabled)
+  let raw: unknown
+  try { raw = setting<unknown>('openrouter.modelTiers', {}) } catch { raw = {} }
+  if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+    const entries = Object.entries(raw as Record<string, unknown>)
+    const kept = entries.filter(([id]) => enabled.includes(id))
+    if (kept.length !== entries.length) writeSetting('openrouter.modelTiers', Object.fromEntries(kept))
+  }
   changed()
   return { enabled }
+}
+const TIER_IDS = TIERS.map((t) => t.id) as Tier[]
+export function modelTiers(): Record<string, Tier> {
+  let raw: unknown
+  try { raw = setting<unknown>('openrouter.modelTiers', {}) } catch { return {} }
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {}
+  const enabled = new Set(enabledModelIds())
+  return Object.fromEntries(Object.entries(raw as Record<string, unknown>).filter(
+    ([id, tier]) => MODEL_ID.test(id) && enabled.has(id) && typeof tier === 'string' && (TIER_IDS as string[]).includes(tier))) as Record<string, Tier>
+}
+export function setModelTier(input: unknown): { tiers: Record<string, Tier> } {
+  const parsed = z.object({ model: z.string().regex(MODEL_ID), tier: z.enum(TIER_IDS as [Tier, ...Tier[]]).nullable() }).strict().safeParse(input)
+  if (!parsed.success || !enabledModelIds().includes(parsed.data.model)) throw Error('Invalid OpenRouter model tier.')
+  const tiers = { ...modelTiers() }
+  if (parsed.data.tier) tiers[parsed.data.model] = parsed.data.tier
+  else delete tiers[parsed.data.model]
+  writeSetting('openrouter.modelTiers', tiers)
+  changed()
+  return { tiers }
+}
+export function fallbackEnabled(): boolean {
+  try { return setting<unknown>('openrouter.fallbackEnabled', true) !== false } catch { return true }
+}
+export function setFallbackEnabled(input: unknown): { fallback: boolean } {
+  const parsed = z.object({ enabled: z.boolean() }).strict().safeParse(input)
+  if (!parsed.success) throw Error('Invalid OpenRouter fallback setting.')
+  writeSetting('openrouter.fallbackEnabled', parsed.data.enabled)
+  changed()
+  return { fallback: parsed.data.enabled }
+}
+/** Tiered OpenRouter models usable as a fallback for `tier`: requested tier, then more capable, then less capable. */
+export function openRouterFallbacks(tier: Tier, req: OpenRouterRequirements): AgentConfig[] {
+  if (!fallbackEnabled()) return []
+  try { if (!connection().hasKey) return [] } catch { return [] }
+  const tiers = modelTiers()
+  const byId = new Map(cachedModels().map((m) => [m.model, m]))
+  const start = TIER_IDS.indexOf(tier)
+  const order = [...TIER_IDS.slice(start), ...TIER_IDS.slice(0, start).reverse()]
+  return order.flatMap((t) => enabledModelIds().flatMap((id): AgentConfig[] => {
+    if (tiers[id] !== t) return []
+    const meta = byId.get(id)
+    if (!meta || openRouterIssues(meta.openrouter, req).length) return []
+    return [{ provider: 'openrouter', model: id, label: meta.label ?? id, tier: t }]
+  }))
 }
 /** Cached catalog filtered to the enabled IDs, in enabled order. */
 export function enabledCatalogModels(): ModelOption[] {

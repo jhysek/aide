@@ -1,4 +1,4 @@
-import type { AgentConfig } from '@shared/types'
+import type { AgentConfig, AgentRole, Tier } from '@shared/types'
 import type { AgentResult } from './types'
 
 interface Target {
@@ -28,6 +28,22 @@ const PAIRS: Record<string, Target> = {
 export function fallbackAgent(agent: AgentConfig): AgentConfig | null {
   const t = PAIRS[`${agent.provider}:${agent.model}`]
   return t ? { provider: t.provider, model: t.model, label: t.label, tier: agent.tier } : null
+}
+
+/**
+ * Ordered agents to try: the agent itself, its pair on the other provider, then OpenRouter
+ * models of the role's tier. OpenRouter agents and the image generator get no OpenRouter fallback.
+ */
+export function fallbackChain(agent: AgentConfig, role: AgentRole, openRouter: (tier: Tier) => AgentConfig[]): AgentConfig[] {
+  if (agent.provider === 'openrouter') return [agent]
+  const chain = [agent]
+  const pair = fallbackAgent(agent)
+  if (pair) chain.push(pair)
+  if (role !== 'imageGenerator') {
+    const tier: Tier = role === 'orchestrator' ? 'hard' : role === 'reviewer' ? 'standard' : agent.tier ?? 'standard'
+    chain.push(...openRouter(tier))
+  }
+  return chain
 }
 
 const LIMIT_RE =
