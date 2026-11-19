@@ -31,8 +31,8 @@ function GlobalSettingsDialog() {
   }, [set])
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-5 backdrop-blur-sm" role="dialog" aria-modal="true" aria-label="Settings" onMouseDown={(e) => { if (e.target === e.currentTarget) close() }}>
-      <div className="glass popup flex max-h-[90vh] w-[720px] max-w-full flex-col overflow-hidden rounded-2xl">
-        <div className="flex items-center justify-between border-b border-line p-5">
+      <div className="glass popup flex h-[min(90vh,760px)] w-[720px] max-w-full flex-col overflow-hidden rounded-2xl">
+        <div className="flex shrink-0 items-center justify-between border-b border-line p-5">
           <h2 className="flex items-center gap-2 text-lg font-semibold"><Settings size={19} /> Settings</h2>
           <Button variant="ghost" size="icon" aria-label="Close settings" onClick={close}><X size={16} /></Button>
         </div>
@@ -54,7 +54,7 @@ function GlobalSettingsDialog() {
             </button>
           ))}
         </div>
-        <div className="overflow-y-auto p-5 text-[13px]">
+        <div className="min-h-0 flex-1 overflow-y-auto p-5 text-[13px]">
           {tabs.map(({ id, Panel }) => (visited.includes(id) || tab === id) && (
             <div key={id} role="tabpanel" id={`settings-panel-${id}`} aria-labelledby={`settings-tab-${id}`} hidden={tab !== id}>
               <Panel />

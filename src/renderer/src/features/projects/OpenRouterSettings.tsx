@@ -66,9 +66,9 @@ function OpenRouterModelChooser({ catalog, busy, onChange, onTier, onFallback }:
     {catalog.enabled.length > 0 && <ul className="space-y-1" aria-label="Enabled OpenRouter models">
       {catalog.enabled.map((id) => {
         const m = byId.get(id)
-        return <li key={id} className="flex items-center justify-between gap-2 rounded border border-line px-2 py-1 text-xs">
-          <span className="min-w-0 truncate">{m?.label ?? id} <span className="text-muted">{id}</span>{!m && <span className="text-waiting"> · not in catalog</span>}</span>
-          <select aria-label={`Tier for ${id}`} disabled={busy} value={catalog.tiers[id] ?? ''} className="shrink-0 rounded border border-line bg-transparent px-1 py-0.5 text-xs" onChange={(e) => onTier(id, (e.target.value || null) as Tier | null)}>
+        return <li key={id} className="flex items-center gap-2 rounded border border-line px-2 py-1 text-xs">
+          <span className="min-w-0 flex-1 truncate">{m?.label ?? id} <span className="text-muted">{id}</span>{!m && <span className="text-waiting"> · not in catalog</span>}</span>
+          <select aria-label={`Tier for ${id}`} disabled={busy} value={catalog.tiers[id] ?? ''} className="w-32 shrink-0 rounded border border-line bg-transparent px-1 py-0.5 text-xs" onChange={(e) => onTier(id, (e.target.value || null) as Tier | null)}>
             <option value="">No tier</option>
             {TIERS.map((t) => <option key={t.id} value={t.id}>{t.title}</option>)}
           </select>
