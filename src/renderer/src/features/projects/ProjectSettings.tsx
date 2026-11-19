@@ -40,7 +40,7 @@ export function ProjectSettings() {
             animate={{ x: 0, opacity: 1 }}
             exit={{ x: 60, opacity: 0 }}
             transition={{ type: 'spring', stiffness: 380, damping: 38 }}
-            className="glass m-3 flex w-[680px] max-w-[calc(100vw-24px)] flex-col overflow-hidden rounded-2xl bg-surface/95"
+            className="glass popup m-3 flex w-[680px] max-w-[calc(100vw-24px)] flex-col overflow-hidden rounded-2xl"
           >
             <SettingsBody key={project.id} project={project} onClose={() => set({ settingsOpen: false })} />
           </motion.div>

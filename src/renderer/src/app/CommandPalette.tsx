@@ -40,7 +40,7 @@ export function CommandPalette() {
             animate={{ opacity: 1, scale: 1, y: 0 }}
             exit={{ opacity: 0, scale: 0.98 }}
             transition={{ type: 'spring', stiffness: 500, damping: 34 }}
-            className="glass w-[580px] overflow-hidden rounded-2xl bg-surface/95 shadow-2xl shadow-black/60"
+            className="glass popup w-[580px] overflow-hidden rounded-2xl shadow-2xl shadow-black/60"
           >
             <Command
               loop

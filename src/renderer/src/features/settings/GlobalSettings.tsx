@@ -30,8 +30,8 @@ function GlobalSettingsDialog() {
     return () => window.removeEventListener('keydown', key)
   }, [set])
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-5 backdrop-blur-sm" role="dialog" aria-modal="true" aria-label="Settings" onMouseDown={(e) => { if (e.target === e.currentTarget) close() }}>
-      <div className="glass flex max-h-[90vh] w-[720px] max-w-full flex-col overflow-hidden rounded-2xl bg-surface/95">
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-5 backdrop-blur-sm" role="dialog" aria-modal="true" aria-label="Settings" onMouseDown={(e) => { if (e.target === e.currentTarget) close() }}>
+      <div className="glass popup flex max-h-[90vh] w-[720px] max-w-full flex-col overflow-hidden rounded-2xl">
         <div className="flex items-center justify-between border-b border-line p-5">
           <h2 className="flex items-center gap-2 text-lg font-semibold"><Settings size={19} /> Settings</h2>
           <Button variant="ghost" size="icon" aria-label="Close settings" onClick={close}><X size={16} /></Button>

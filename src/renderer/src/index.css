@@ -9,6 +9,7 @@
   --color-canvas: #15151c;
   --color-surface: #1b1b23;
   --color-raised: #23232c;
+  --color-popup: #272732;
   --color-line: rgb(255 255 255 / 0.08);
   --color-line-strong: rgb(255 255 255 / 0.14);
   --color-fg: #ededf2;
@@ -104,6 +105,11 @@
   background: linear-gradient(180deg, rgb(255 255 255 / 0.045), rgb(255 255 255 / 0.02));
   border: 1px solid var(--color-line);
   backdrop-filter: blur(18px) saturate(140%);
+}
+
+/* Popup panels: opaque, lighter than surface. Unlayered so it overrides .glass. */
+.glass.popup {
+  background: linear-gradient(180deg, rgb(255 255 255 / 0.04), rgb(255 255 255 / 0.015)), var(--color-popup);
 }
 
 .drag-region {

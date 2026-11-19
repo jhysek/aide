@@ -179,7 +179,7 @@ export function Dialog({
     <AnimatePresence>
       {open && (
         <motion.div
-          className="fixed inset-0 z-50 flex items-start justify-center bg-black/55 pt-[12vh] backdrop-blur-sm"
+          className="fixed inset-0 z-50 flex items-start justify-center bg-black/45 pt-[12vh] backdrop-blur-sm"
           initial={{ opacity: 0 }}
           animate={{ opacity: 1 }}
           exit={{ opacity: 0 }}
@@ -187,7 +187,7 @@ export function Dialog({
           onMouseDown={(e) => e.target === e.currentTarget && onClose()}
         >
           <motion.div
-            className={cn('glass relative w-[520px] max-w-[calc(100vw-32px)] rounded-2xl bg-surface/90 p-5 shadow-2xl shadow-black/60', className)}
+            className={cn('glass popup relative w-[520px] max-w-[calc(100vw-32px)] rounded-2xl p-5 shadow-2xl shadow-black/60', className)}
             initial={{ opacity: 0, y: 12, scale: 0.97 }}
             animate={{ opacity: 1, y: 0, scale: 1 }}
             exit={{ opacity: 0, y: 8, scale: 0.98 }}
