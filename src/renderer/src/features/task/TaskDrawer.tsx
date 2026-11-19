@@ -19,6 +19,7 @@ import {
 } from 'lucide-react'
 import { cn } from '@/lib/cn'
 import { Button, Dialog, ProviderDot, RunStateBadge } from '@/components/ui'
+import { Markdown } from '@/components/Markdown'
 import { FileMentionTextarea } from '@/components/FileMentionTextarea'
 import { AttachButton, filesToUploads, ThumbStrip, useImageDropHandlers } from '@/components/ImageAttachments'
 import { useStore } from '@/store/useStore'
@@ -67,6 +68,7 @@ function DrawerContent({ task, expanded }: { task: Task; expanded: boolean }) {
   const [conflicts, setConflicts] = useState({ withMain: [] as string[], inWorktree: [] as string[] })
   const [title, setTitle] = useState(task.title)
   const [description, setDescription] = useState(task.description)
+  const [editingDesc, setEditingDesc] = useState(false)
   const syncedTitle = useRef(task.title)
   const [workerMenu, setWorkerMenu] = useState(false)
   const isPlan = task.mode === 'plan'
@@ -87,6 +89,7 @@ function DrawerContent({ task, expanded }: { task: Task; expanded: boolean }) {
     setTitle(task.title)
     syncedTitle.current = task.title
     setDescription(task.description)
+    setEditingDesc(false)
     setViewing(null)
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [task.id])
@@ -181,18 +184,57 @@ function DrawerContent({ task, expanded }: { task: Task; expanded: boolean }) {
             onKeyDown={(e) => e.key === 'Enter' && (e.target as HTMLInputElement).blur()}
             className={cn('mt-2 w-full bg-transparent font-semibold tracking-tight text-fg outline-none', expanded ? 'text-[20px]' : 'text-[16px]')}
           />
-          <FileMentionTextarea
-            projectId={task.projectId}
-            value={description}
-            onValueChange={setDescription}
-            onBlur={saveText}
-            onPaste={descDrop.onPaste}
-            onDragOver={descDrop.onDragOver}
-            onDrop={descDrop.onDrop}
-            placeholder="Add a description…"
-            rows={Math.min(expanded ? 12 : 6, Math.max(2, description.split('\n').length))}
-            className="mt-1 border-transparent bg-transparent px-0 text-muted focus:border-transparent focus:bg-transparent"
-          />
+          {!editingDesc && description.trim() ? (
+            <div
+              role="button"
+              tabIndex={0}
+              title="Click to edit"
+              onClick={(e) => {
+                if ((e.target as HTMLElement).closest('a')) return
+                if (window.getSelection()?.toString()) return
+                setEditingDesc(true)
+              }}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && e.target === e.currentTarget) {
+                  e.preventDefault()
+                  setEditingDesc(true)
+                }
+              }}
+              onPaste={descDrop.onPaste}
+              onDragOver={descDrop.onDragOver}
+              onDrop={descDrop.onDrop}
+              className={cn(
+                'mt-1 cursor-text overflow-y-auto rounded-md outline-none hover:bg-white/[0.03] focus-visible:bg-white/[0.03]',
+                expanded ? 'max-h-80' : 'max-h-48'
+              )}
+            >
+              <Markdown className="markdown-compact selectable text-muted">{description}</Markdown>
+            </div>
+          ) : (
+            <FileMentionTextarea
+              projectId={task.projectId}
+              value={description}
+              onValueChange={setDescription}
+              onBlur={() => {
+                saveText()
+                setEditingDesc(false)
+              }}
+              onKeyDown={(e) => {
+                if (e.key === 'Escape') {
+                  e.preventDefault()
+                  e.stopPropagation()
+                  e.currentTarget.blur()
+                }
+              }}
+              autoFocus={editingDesc}
+              onPaste={descDrop.onPaste}
+              onDragOver={descDrop.onDragOver}
+              onDrop={descDrop.onDrop}
+              placeholder="Add a description…"
+              rows={Math.min(expanded ? 12 : 6, Math.max(2, description.split('\n').length))}
+              className="mt-1 border-transparent bg-transparent px-0 text-muted focus:border-transparent focus:bg-transparent"
+            />
+          )}
           {(task.attachments.length > 0 || !running) && (
             <div className="mt-1 flex flex-wrap items-center gap-2">
               <ThumbStrip

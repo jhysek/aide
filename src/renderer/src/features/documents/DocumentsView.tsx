@@ -1,6 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import ReactMarkdown from 'react-markdown'
-import remarkGfm from 'remark-gfm'
+import { Markdown } from '@/components/Markdown'
 import { CircleHelp, FileText, FolderOpen, History, ListTodo, LoaderCircle, Plus, Trash2 } from 'lucide-react'
 import { toast } from 'sonner'
 import { docsDir, type Project, type ProjectDocument } from '@shared/types'
@@ -139,11 +138,7 @@ export function DocumentsView({ project }: { project: Project }) {
             <div className="flex min-w-0 flex-1 flex-col">
             <div className="selectable min-h-0 flex-1 overflow-auto p-6">
               {readError ? <p className="text-[13px] text-failed">{readError}</p> : content === null ? <p className="text-[13px] text-muted">Loading document…</p> : (
-                <article className="document-markdown mx-auto max-w-4xl">
-                  <ReactMarkdown remarkPlugins={[remarkGfm]} skipHtml components={{
-                    a: ({ href, children }) => <a href={href && /^https?:\/\//i.test(href) ? href : undefined} target="_blank" rel="noopener noreferrer" onClick={(e) => { if (!href || !/^https?:\/\//i.test(href)) e.preventDefault() }}>{children}</a>
-                  }}>{content}</ReactMarkdown>
-                </article>
+                <Markdown className="mx-auto max-w-4xl">{content}</Markdown>
               )}
             </div>
               {linkedTask ? (
