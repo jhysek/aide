@@ -5,6 +5,7 @@ import { join } from 'node:path'
 import { parseCodexLine, type CodexParseState } from './parsers'
 import { refineErrorMessage } from './diagnostics'
 import { spawnLines } from './process'
+import { accountEnv } from '../subscriptions/store'
 import type { AgentAdapter, AgentProcess, AgentRunOptions } from './types'
 import type { AgentEvent } from '@shared/types'
 
@@ -16,7 +17,9 @@ export const codexAdapter: AgentAdapter = {
   provider: 'codex',
   run(opts, onEvent) {
     if (opts.resumeSessionId?.startsWith('openrouter:')) throw Error('Cannot resume an OpenRouter session with a subscription adapter.')
-    return runCodex(opts, onEvent)
+    // CODEX_HOME selects the subscription account. OpenRouter runs call runCodex directly and never get it.
+    const env = accountEnv('codex', opts.accountId)
+    return runCodex(opts, onEvent, Object.keys(env).length ? { env } : {})
   }
 }
 

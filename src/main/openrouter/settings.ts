@@ -1,20 +1,16 @@
 import { randomUUID } from 'node:crypto'
-import { eq } from 'drizzle-orm'
 import { z } from 'zod'
 import type { OpenRouterConnection } from '@shared/openrouter'
-import { getDb, schema } from '../db'
+import { getDb } from '../db'
+import { setting, writeSetting } from '../appSettings'
 import { requireSecureStorage } from '../mcp/registry'
+
+export { setting, writeSetting }
 
 export const OPENROUTER_API = 'https://openrouter.ai/api/v1'
 const listeners = new Set<() => void>()
 export const onOpenRouterChanged = (fn: () => void): (() => void) => { listeners.add(fn); return () => { listeners.delete(fn) } }
 export function changed(): void { for (const fn of listeners) { try { fn() } catch { /* A closed window cannot affect billing. */ } } }
-export function setting<T>(key: string, fallback: T): T {
-  return (getDb().select().from(schema.appSettings).where(eq(schema.appSettings.key, key)).get()?.value as T | undefined) ?? fallback
-}
-export function writeSetting(key: string, value: unknown): void {
-  getDb().$client.prepare('INSERT INTO app_settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value').run(key, JSON.stringify(value))
-}
 interface Credentials { active: string | null; encrypted: Record<string, string> }
 const credentials = (): Credentials => setting('openrouter.credentials', { active: null, encrypted: {} })
 export function credential(id = credentials().active): { id: string; key: string } | null {

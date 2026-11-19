@@ -42,6 +42,10 @@ export function initDb(userDataDir: string): DB {
       sqlite.pragma('user_version = 1')
     })()
   }
+  // Subscription account a run used (Settings → Subscriptions): sessions live in that account's
+  // config dir, so a resume must reuse it. Kept out of the Drizzle schema so Run payloads stay unchanged.
+  const runCols = sqlite.prepare('PRAGMA table_info(runs)').all() as { name: string }[]
+  if (!runCols.some((c) => c.name === 'account_id')) sqlite.exec('ALTER TABLE runs ADD COLUMN account_id TEXT')
   const deviceCols = sqlite.prepare('PRAGMA table_info(remote_devices)').all() as { name: string }[]
   for (const [name, type] of Object.entries({ public_key: 'TEXT', relay_url: 'TEXT', paired_at: 'INTEGER', last_seen_at: 'INTEGER', relay_revoke_pending: 'INTEGER NOT NULL DEFAULT 0', event_seq: 'INTEGER NOT NULL DEFAULT 0' })) {
     if (!deviceCols.some((c) => c.name === name)) sqlite.exec(`ALTER TABLE remote_devices ADD COLUMN ${name} ${type}`)

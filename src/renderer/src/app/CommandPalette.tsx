@@ -73,6 +73,7 @@ export function CommandPalette() {
                       Project settings
                     </Item>
                   )}
+                  <Item icon={<Settings2 size={14} />} onSelect={run(() => set({ globalSettingsOpen: true, globalSettingsTab: 'subscriptions' }))}>Settings: Subscriptions</Item>
                   <Item icon={<Settings2 size={14} />} onSelect={run(() => set({ globalSettingsOpen: true, globalSettingsTab: 'openrouter' }))}>Settings: OpenRouter &amp; spending</Item>
                   <Item icon={<Settings2 size={14} />} onSelect={run(() => set({ globalSettingsOpen: true, globalSettingsTab: 'remote' }))}>Settings: Remote access</Item>
                   {SHOW_MCP_SETTINGS && <Item icon={<Settings2 size={14} />} onSelect={run(() => set({ globalSettingsOpen: true, globalSettingsTab: 'mcp' }))}>Settings: MCP servers</Item>}

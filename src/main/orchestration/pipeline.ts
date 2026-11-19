@@ -13,6 +13,8 @@ import { describeRepos, repoRoot, scanRepos, taskTargets } from '../git/repos'
 import { assertWorktree, commitAll, createWorktree, diffSummary, fullDiff, git, isRepositoryRoot, mergeMainIntoWorktree, validateWorktree } from '../git/worktrees'
 import { canonicalPath, projectPath } from '../git/paths'
 import * as repo from '../repo'
+import { DEFAULT_ACCOUNT_ID } from '@shared/subscriptions'
+import { accountExists, activeAccountId } from '../subscriptions/store'
 import { setKeepAwake } from '../sleepGuard'
 import { loadProjectContext, projectInstructions } from './context'
 import { pickWorker } from './routing'
@@ -132,8 +134,18 @@ async function runAgent(
       ...opts,
       prompt,
       systemAppend: opts.systemAppendFor ? opts.systemAppendFor(to) : opts.systemAppend,
-      resumeSessionId: null, note: [opts.note, note].filter(Boolean).join('\n') }
+      resumeSessionId: null, accountId: undefined, note: [opts.note, note].filter(Boolean).join('\n') }
     return to
+  }
+  // CLI sessions live in the subscription account's config dir: resume with the account that created it.
+  if (opts.resumeSessionId && agent.provider !== 'openrouter') {
+    const recorded = repo.sessionAccount(task.id, agent.provider, opts.resumeSessionId)
+    const accountId = recorded === null ? DEFAULT_ACCOUNT_ID[agent.provider] : recorded
+    if (accountId && !accountExists(accountId, agent.provider)) {
+      agent = switchTo(agent, `The subscription account of the earlier ${label(agent)} session was removed — starting a fresh session on the active account`)
+    } else if (accountId) {
+      opts = { ...opts, accountId }
+    }
   }
   const chain = fallbackChain(agent, role, (tier) => openRouterFallbacks(tier, { structuredOutput: !!opts.jsonSchema, imageInput: !!opts.images?.length }))
   const describe = (a: AgentConfig) => a.provider === 'openrouter' ? `${label(a)} (OpenRouter${a.tier ? `, ${a.tier}` : ''})` : label(a)
@@ -188,6 +200,9 @@ async function runOnce(
   if (ctl.cancelled) throw new CancelledError()
   const run = repo.createRun({ taskId: task.id, role, provider: agent.provider, model: agent.model })
   const { note, systemAppendFor: _unused, repoCtx: _ctx, repoDesc: _desc, ...agentOpts } = opts
+  // New sessions use the active account; resumed ones keep the account runAgent resolved.
+  const accountId = agent.provider === 'openrouter' ? null : (agentOpts.resumeSessionId && agentOpts.accountId) || activeAccountId(agent.provider)
+  repo.setRunAccount(run.id, accountId)
   if (note) repo.addRunEvent(run.id, task.id, { type: 'system', text: note })
   if (role === 'imageGenerator' && agent.provider === 'claude') {
     repo.addRunEvent(run.id, task.id, { type: 'system', text: `${label(agent)} uses Claude Code, which has no native bitmap generation. If no image generation tool is available, images will be reported as missing.` })
@@ -220,7 +235,7 @@ async function runOnce(
     if (ctl.cancelled) throw new CancelledError()
     const mcpMessage = mcpRunMessage(mcp)
     if (mcpMessage) onEvent({ type: 'system', text: mcpMessage })
-    const proc = getAdapter(agent.provider).run({ ...agentOpts, model: agent.model, ...(mcp.servers.length ? { mcpServers: mcp.servers } : {}) }, onEvent)
+    const proc = getAdapter(agent.provider).run({ ...agentOpts, ...(accountId ? { accountId } : {}), model: agent.model, ...(mcp.servers.length ? { mcpServers: mcp.servers } : {}) }, onEvent)
     ctl.current = proc
     ctl.currentRole = role
     const res = await proc.result

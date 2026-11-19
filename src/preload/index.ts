@@ -37,6 +37,15 @@ const api: AideApi = {
     logout: invoke(IPC.mcpLogout) as AideApi['mcp']['logout'],
     test: invoke(IPC.mcpTest) as AideApi['mcp']['test']
   },
+  subscriptions: {
+    list: invoke(IPC.subscriptionsList) as AideApi['subscriptions']['list'],
+    add: invoke(IPC.subscriptionsAdd) as AideApi['subscriptions']['add'],
+    login: invoke(IPC.subscriptionsLogin) as AideApi['subscriptions']['login'],
+    remove: invoke(IPC.subscriptionsRemove) as AideApi['subscriptions']['remove'],
+    setActive: invoke(IPC.subscriptionsSetActive) as AideApi['subscriptions']['setActive'],
+    rename: invoke(IPC.subscriptionsRename) as AideApi['subscriptions']['rename'],
+    onChanged: subscribe(IPC.evSubscriptionsChanged)
+  },
   remoteAccess: {
     getSettings: invoke('remoteAccess.getSettings') as AideApi['remoteAccess']['getSettings'],
     setSettings: invoke('remoteAccess.setSettings') as AideApi['remoteAccess']['setSettings'],

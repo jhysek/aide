@@ -25,6 +25,7 @@ export interface AideApi {
   openrouter: import('./openrouter').OpenRouterApi
   remoteAccess: import('./remoteAccess').RemoteAccessApi
   mcp: import('./mcp').McpApi
+  subscriptions: import('./subscriptions').SubscriptionsApi
   projects: {
     list(): Promise<Project[]>
     /** Opens a folder picker; returns null when cancelled. */
@@ -136,6 +137,13 @@ export const IPC = {
   mcpCancelLogin: 'mcp:cancelLogin',
   mcpLogout: 'mcp:logout',
   mcpTest: 'mcp:test',
+  subscriptionsList: 'subscriptions:list',
+  subscriptionsAdd: 'subscriptions:add',
+  subscriptionsLogin: 'subscriptions:login',
+  subscriptionsRemove: 'subscriptions:remove',
+  subscriptionsSetActive: 'subscriptions:setActive',
+  subscriptionsRename: 'subscriptions:rename',
+  evSubscriptionsChanged: 'subscriptions:changed',
   evRemoteAccessStatus: 'remoteAccess:status',
   evRemoteAccessPairing: 'remoteAccess:pairing',
   evRemoteAccessDevices: 'remoteAccess:devices',

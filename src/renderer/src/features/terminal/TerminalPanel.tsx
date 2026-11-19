@@ -1,13 +1,12 @@
 import { useEffect, useRef } from 'react'
-import { Terminal } from '@xterm/xterm'
+import type { Terminal } from '@xterm/xterm'
 import { FitAddon } from '@xterm/addon-fit'
-import { WebglAddon } from '@xterm/addon-webgl'
 import { ChevronDown, ChevronUp, FolderGit2, GitBranch, SquareTerminal, X } from 'lucide-react'
 import { cn } from '@/lib/cn'
 import { Kbd } from '@/components/ui'
 import { projectTerminalId, useActiveProject, useStore, type TerminalTab } from '@/store/useStore'
+import { createXterm, openXterm, TERMINAL_BG as BG } from './xterm'
 
-const BG = '#18181f'
 const NO_TABS: TerminalTab[] = []
 
 interface Entry {
@@ -33,39 +32,7 @@ function getEntry(tab: TerminalTab): Entry {
   const existing = entries.get(tab.id)
   if (existing) return existing
 
-  const term = new Terminal({
-    fontFamily: '"JetBrains Mono Variable", ui-monospace, monospace',
-    fontSize: 12.5,
-    lineHeight: 1.25,
-    cursorBlink: true,
-    cursorStyle: 'bar',
-    allowProposedApi: true,
-    scrollback: 10000,
-    macOptionIsMeta: true,
-    theme: {
-      background: BG,
-      foreground: '#e6e6ee',
-      cursor: '#b9b0ff',
-      cursorAccent: BG,
-      selectionBackground: 'rgba(139,123,255,0.35)',
-      black: '#1b1b24',
-      brightBlack: '#5c5c68',
-      red: '#f2555a',
-      brightRed: '#ff7b7f',
-      green: '#3ddc97',
-      brightGreen: '#6ff0b5',
-      yellow: '#f5b544',
-      brightYellow: '#ffd27a',
-      blue: '#7aa2ff',
-      brightBlue: '#a5c0ff',
-      magenta: '#b48cff',
-      brightMagenta: '#d0b5ff',
-      cyan: '#3cc8f0',
-      brightCyan: '#7fdcf7',
-      white: '#d6d6e0',
-      brightWhite: '#ffffff'
-    }
-  })
+  const term = createXterm()
   const fit = new FitAddon()
   term.loadAddon(fit)
   const el = document.createElement('div')
@@ -97,16 +64,7 @@ function mount(entry: Entry, host: HTMLDivElement): void {
   if (entry.el.parentElement !== host) {
     host.replaceChildren(entry.el)
   }
-  if (!entry.term.element) {
-    entry.term.open(entry.el)
-    try {
-      const webgl = new WebglAddon()
-      webgl.onContextLoss(() => webgl.dispose())
-      entry.term.loadAddon(webgl)
-    } catch {
-      // canvas renderer fallback
-    }
-  }
+  if (!entry.term.element) openXterm(entry.term, entry.el)
   requestAnimationFrame(() => {
     try {
       entry.fit.fit()

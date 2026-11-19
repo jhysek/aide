@@ -7,6 +7,7 @@ import { configureMcpStorage } from './mcp/registry'
 import { configureMcpOAuth, getMcpOAuth } from './mcp/oauth'
 import { app, BrowserWindow, safeStorage, shell } from 'electron'
 import { initAttachments } from './attachments'
+import { configureSubscriptions } from './subscriptions/store'
 import { initDb } from './db'
 import { loadShellPath } from './env'
 import { registerIpc } from './ipc'
@@ -72,6 +73,7 @@ app.whenReady().then(() => {
   })
   configureMcpOAuth({ fetch: (...args) => fetch(...args), openExternal: (url) => shell.openExternal(url) })
   initAttachments(join(app.getPath('userData'), 'attachments'))
+  configureSubscriptions(join(app.getPath('userData'), 'subscriptions'))
   recoverStaleRuns()
   recoverStaleChatTurns()
   registerIpc()

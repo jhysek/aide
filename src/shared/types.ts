@@ -353,6 +353,8 @@ export interface ProviderUsage {
   message?: string
   source?: 'api' | 'session-log'
   fetchedAt: number
+  /** Label of the active added account (Settings → Subscriptions); absent for the default login. */
+  accountLabel?: string
 }
 
 export interface SubscriptionUsage {

@@ -226,6 +226,22 @@ export function updateRun(id: string, patch: Partial<Omit<Run, 'id' | 'taskId'>>
   return run
 }
 
+/** Records which subscription account a run used (null for OpenRouter). */
+export function setRunAccount(runId: string, accountId: string | null): void {
+  getDb().$client.prepare('UPDATE runs SET account_id = ? WHERE id = ?').run(accountId, runId)
+}
+
+/**
+ * Account that created a CLI session: `undefined` when no run of this task has the session,
+ * null for runs from before accounts existed (they used the default login).
+ */
+export function sessionAccount(taskId: string, provider: Run['provider'], cliSessionId: string): string | null | undefined {
+  const row = getDb().$client
+    .prepare('SELECT account_id FROM runs WHERE task_id = ? AND provider = ? AND cli_session_id = ? ORDER BY started_at DESC LIMIT 1')
+    .get(taskId, provider, cliSessionId) as { account_id: string | null } | undefined
+  return row ? row.account_id : undefined
+}
+
 export function listRuns(taskId: string): Run[] {
   return getDb().select().from(runs).where(eq(runs.taskId, taskId)).orderBy(asc(runs.startedAt)).all()
 }

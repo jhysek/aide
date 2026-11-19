@@ -10,6 +10,8 @@ export interface AgentRunOptions {
   systemAppend?: string
   /** Continue an earlier CLI session (worker fix-up rounds). */
   resumeSessionId?: string | null
+  /** Subscription account (Settings → Subscriptions) to run under; omitted = the provider's active account. */
+  accountId?: string | null
   /** When set, the agent must answer with JSON matching this schema. */
   jsonSchema?: Record<string, unknown>
   /** Read-only roles (orchestrator, reviewer) cannot edit files. */

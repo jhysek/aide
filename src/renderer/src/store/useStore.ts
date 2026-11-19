@@ -35,7 +35,7 @@ export interface PendingMove {
   reason: 'running' | 'unapplied'
 }
 
-export type GlobalSettingsTab = 'openrouter' | 'remote' | 'mcp'
+export type GlobalSettingsTab = 'subscriptions' | 'openrouter' | 'remote' | 'mcp'
 export type ProjectTab = 'tasks' | 'repos' | 'chat' | 'documents'
 
 interface State {
@@ -107,7 +107,7 @@ export const useStore = create<State>((set, get) => ({
   drawerExpanded: load('drawerExpanded', false),
   settingsOpen: false,
   globalSettingsOpen: false,
-  globalSettingsTab: 'openrouter',
+  globalSettingsTab: 'subscriptions',
   newTaskOpen: false,
   newTaskPrefill: null,
   selectedDocument: {},

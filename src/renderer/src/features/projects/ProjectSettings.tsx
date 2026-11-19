@@ -244,6 +244,7 @@ function SettingsBody({ project, onClose }: { project: Project; onClose: () => v
         </Section>}
 
         <Section title="Agents" description="Who does what. Subscriptions are used through the Claude Code and Codex CLIs; OpenRouter models use your API key through Codex and the shared weekly limit.">
+          <Button size="sm" variant="ghost" className="mb-2" onClick={() => useStore.getState().set({ globalSettingsOpen: true, globalSettingsTab: 'subscriptions' })}>Manage subscriptions</Button>
           <div className="space-y-2">
             <RoleRow icon={<Network size={14} />} title="Orchestrator" hint="Plans tasks and picks a worker">
               <ModelPicker models={models} value={agents.orchestrator} requires={{ structuredOutput: true }} onChange={(a) => setAgents({ orchestrator: a })} />

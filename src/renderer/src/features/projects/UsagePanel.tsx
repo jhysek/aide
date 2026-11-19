@@ -92,6 +92,7 @@ function Provider({ name, u }: { name: string; u: ProviderUsage }) {
       <div className="flex items-baseline gap-1.5 text-[11px]">
         <span className="font-medium text-fg">{name}</span>
         {u.plan && <span className="truncate text-faint">{u.plan}</span>}
+        {u.accountLabel && <span className="truncate text-faint" title="Active account (Settings → Subscriptions)">· {u.accountLabel}</span>}
         {u.status === 'ok' && u.source === 'session-log' && (
           <span className="ml-auto shrink-0 text-[9px] text-faint">from last session</span>
         )}
@@ -143,12 +144,15 @@ export function UsagePanel() {
       clearTimeout(debounce)
       debounce = setTimeout(() => void load(true), 3000)
     })
+    // Switching or logging in an account (Settings → Subscriptions) changes what usage refers to.
+    const offAccounts = window.aide.subscriptions.onChanged(() => void load())
     return () => {
       clearInterval(poll)
       clearInterval(tick)
       clearTimeout(debounce)
       window.removeEventListener('focus', onFocus)
       off()
+      offAccounts()
     }
   }, [load])
 

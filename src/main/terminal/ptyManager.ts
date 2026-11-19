@@ -12,22 +12,34 @@ interface Session {
 
 const sessions = new Map<string, Session>()
 
+/** Runs a specific command instead of the login shell. */
+export interface TerminalLaunch {
+  command: string
+  args?: string[]
+  /** Merged over the normal terminal env. */
+  env?: Record<string, string>
+  cols?: number
+  rows?: number
+  /** Called once when the process exits, also when it is killed. */
+  onExit?: (code: number) => void
+}
+
 /**
  * Terminals are keyed by an id chosen by the renderer (one per project, plus one per
  * worktree when opened). They live in the main process, so switching projects or
  * remounting the panel keeps the shell and its scrollback.
  */
-export function ensureTerminal(id: string, cwd: string): string {
+export function ensureTerminal(id: string, cwd: string, launch?: TerminalLaunch): string {
   const existing = sessions.get(id)
   if (existing) return existing.buffer
 
   const shell = process.env.SHELL || '/bin/zsh'
-  const proc = pty.spawn(shell, ['-l'], {
+  const proc = pty.spawn(launch?.command ?? shell, launch ? launch.args ?? [] : ['-l'], {
     name: 'xterm-256color',
-    cols: 100,
-    rows: 24,
+    cols: launch?.cols ?? 100,
+    rows: launch?.rows ?? 24,
     cwd,
-    env: terminalEnv()
+    env: { ...terminalEnv(), ...launch?.env }
   })
   const session: Session = { proc, buffer: '', cwd }
   sessions.set(id, session)
@@ -39,6 +51,7 @@ export function ensureTerminal(id: string, cwd: string): string {
     emit.terminalData(id, data)
   })
   proc.onExit(({ exitCode }) => {
+    try { launch?.onExit?.(exitCode) } catch { /* listeners must not break terminal cleanup */ }
     // A closed terminal can be reopened before the old process reports its exit.
     if (sessions.has(id) && sessions.get(id) !== session) return
     sessions.delete(id)

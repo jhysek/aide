@@ -1,9 +1,10 @@
-import { execFile } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { open, readdir, readFile, stat } from 'node:fs/promises'
-import { homedir } from 'node:os'
 import { join } from 'node:path'
 import type { ProviderUsage, SubscriptionUsage, UsageWindow } from '@shared/types'
+import type { SubscriptionProvider } from '@shared/subscriptions'
+import { claudeCredentials, codexHome } from './subscriptions/credentials'
+import { accountConfigDir, activeAccountId, activeAccountLabel } from './subscriptions/store'
 
 type Windows = { fiveHour: UsageWindow | null; weekly: UsageWindow | null; plan?: string }
 
@@ -86,43 +87,29 @@ export function normalizeCodexRateLimits(rateLimits: unknown, eventTs: number, n
 
 // ---------- IO ----------
 
-const run = (cmd: string, args: string[]) =>
-  new Promise<string>((resolve, reject) =>
-    execFile(cmd, args, { timeout: 5000 }, (err, stdout) => (err ? reject(err) : resolve(stdout)))
-  )
+const LOGIN_HINT = 'Settings → Subscriptions'
 
-async function claudeCreds(): Promise<Record<string, any> | null> {
-  if (process.platform === 'darwin') {
-    try {
-      const o = obj(JSON.parse(await run('security', ['find-generic-password', '-s', 'Claude Code-credentials', '-w'])))
-      if (obj(o?.claudeAiOauth)?.accessToken) return o!.claudeAiOauth
-    } catch {
-      /* fall through */
-    }
-  }
+/** Config dir of the provider's active account; null = the CLI default. Never throws. */
+function activeDir(provider: SubscriptionProvider): string | null {
   try {
-    const o = obj(JSON.parse(await readFile(join(homedir(), '.claude', '.credentials.json'), 'utf8')))
-    return obj(o?.claudeAiOauth)
+    return accountConfigDir(activeAccountId(provider))
   } catch {
     return null
   }
 }
 
-const base = (provider: 'claude' | 'codex'): ProviderUsage => ({
-  provider,
-  status: 'unavailable',
-  fiveHour: null,
-  weekly: null,
-  fetchedAt: Date.now()
-})
+const base = (provider: 'claude' | 'codex'): ProviderUsage => {
+  const accountLabel = activeAccountLabel(provider)
+  return { provider, status: 'unavailable', fiveHour: null, weekly: null, fetchedAt: Date.now(), ...(accountLabel ? { accountLabel } : {}) }
+}
 
 async function fetchClaude(): Promise<ProviderUsage> {
   const out = base('claude')
-  const creds = await claudeCreds()
+  const { creds } = await claudeCredentials(activeDir('claude'))
   const token = creds && typeof creds.accessToken === 'string' ? creds.accessToken : null
-  if (!token) return { ...out, message: 'Not logged in — run `claude`' }
+  if (!token) return { ...out, message: `Not logged in — log in in ${LOGIN_HINT}` }
   const exp = num(creds!.expiresAt)
-  if (exp !== null && exp < Date.now()) return { ...out, message: 'Login expired — run `claude` to refresh' }
+  if (exp !== null && exp < Date.now()) return { ...out, message: `Login expired — log in again in ${LOGIN_HINT}` }
   const plan = typeof creds!.subscriptionType === 'string' ? creds!.subscriptionType : undefined
   try {
     const res = await fetch('https://api.anthropic.com/api/oauth/usage', {
@@ -134,7 +121,7 @@ async function fetchClaude(): Promise<ProviderUsage> {
       },
       signal: AbortSignal.timeout(8000)
     })
-    if (res.status === 401 || res.status === 403) return { ...out, message: 'Login expired — run `claude`' }
+    if (res.status === 401 || res.status === 403) return { ...out, message: `Login expired — log in again in ${LOGIN_HINT}` }
     if (!res.ok) return { ...out, status: 'error', message: `HTTP ${res.status}` }
     const w = normalizeClaudeUsage(await res.json())
     return { ...out, status: 'ok', ...w, plan, source: 'api' }
@@ -143,9 +130,9 @@ async function fetchClaude(): Promise<ProviderUsage> {
   }
 }
 
-async function codexFromApi(): Promise<ProviderUsage | null> {
+async function codexFromApi(home: string): Promise<ProviderUsage | null> {
   try {
-    const auth = obj(JSON.parse(await readFile(join(homedir(), '.codex', 'auth.json'), 'utf8')))
+    const auth = obj(JSON.parse(await readFile(join(home, 'auth.json'), 'utf8')))
     const t = obj(auth?.tokens)
     if (!t || typeof t.access_token !== 'string') return null
     const headers: Record<string, string> = { Authorization: `Bearer ${t.access_token}`, 'User-Agent': 'aide' }
@@ -192,9 +179,9 @@ async function readTail(path: string, max = 4 * 1024 * 1024): Promise<string> {
   }
 }
 
-async function codexFromLog(): Promise<ProviderUsage | null> {
+async function codexFromLog(home: string): Promise<ProviderUsage | null> {
   try {
-    const root = join(homedir(), '.codex', 'sessions')
+    const root = join(home, 'sessions')
     if (!existsSync(root)) return null
     const file = await newestRollout(root)
     if (!file) return null
@@ -221,9 +208,13 @@ async function codexFromLog(): Promise<ProviderUsage | null> {
 }
 
 async function fetchCodex(): Promise<ProviderUsage> {
+  const home = codexHome(activeDir('codex'))
   return (
-    (await codexFromApi()) ??
-    (await codexFromLog()) ?? { ...base('codex'), message: 'No Codex usage data — run `codex` once' }
+    (await codexFromApi(home)) ??
+    (await codexFromLog(home)) ?? {
+      ...base('codex'),
+      message: existsSync(join(home, 'auth.json')) ? 'No Codex usage data — run `codex` once' : `Not logged in — log in in ${LOGIN_HINT}`
+    }
   )
 }
 
@@ -231,20 +222,31 @@ async function fetchCodex(): Promise<ProviderUsage> {
 
 const TTL = 60_000
 let cache: { at: number; value: SubscriptionUsage } | null = null
-const inflight: { claude?: Promise<ProviderUsage>; codex?: Promise<ProviderUsage> } = {}
+let generation = 0
+let inflight: { claude?: Promise<ProviderUsage>; codex?: Promise<ProviderUsage> } = {}
 
 function once(key: 'claude' | 'codex', fn: () => Promise<ProviderUsage>): Promise<ProviderUsage> {
-  return (inflight[key] ??= fn()
+  const slot = inflight
+  return (slot[key] ??= fn()
     .catch((): ProviderUsage => ({ ...base(key), status: 'error', message: 'Unexpected error' }))
     .finally(() => {
-      inflight[key] = undefined
+      slot[key] = undefined
     }))
+}
+
+/** Drops cached usage, e.g. after the active account changed or a login finished. */
+export function invalidateUsageCache(): void {
+  generation++
+  cache = null
+  inflight = {}
 }
 
 export async function getSubscriptionUsage(opts?: { force?: boolean; minAge?: number }): Promise<SubscriptionUsage> {
   if (cache && Date.now() - cache.at < (opts?.force ? opts.minAge ?? 0 : TTL)) return cache.value
+  const gen = generation
   const [claude, codex] = await Promise.all([once('claude', fetchClaude), once('codex', fetchCodex)])
   const value = { claude, codex }
-  cache = { at: Date.now(), value }
+  // A result fetched for an account that is no longer active must not be cached.
+  if (gen === generation) cache = { at: Date.now(), value }
   return value
 }

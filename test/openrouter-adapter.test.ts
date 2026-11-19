@@ -12,6 +12,7 @@ import { budget, pendingRequests, setBudget } from '../src/main/openrouter/ledge
 import { saveKey, writeSetting } from '../src/main/openrouter/settings'
 import { configureMcpStorage } from '../src/main/mcp/registry'
 import { initDb, getDb } from '../src/main/db'
+import { configureSubscriptions, createAccount, setActiveAccount } from '../src/main/subscriptions/store'
 
 const realFetch = globalThis.fetch
 const KEY = 'sk-or-adapter-private-test-key'
@@ -41,6 +42,25 @@ afterEach(async () => {
   getDb().$client.close()
   rmSync(dir, { recursive: true, force: true })
   vi.unstubAllGlobals()
+})
+
+describe('subscription account env', () => {
+  it('gives subscription runs the active account dir and never gives it to OpenRouter runs', async () => {
+    configureSubscriptions(join(dir, 'subscriptions'))
+    const codex = createAccount('codex')
+    const claude = createAccount('claude')
+    setActiveAccount('codex', codex.id)
+    setActiveAccount('claude', claude.id)
+    await codexAdapter.run({ ...opts, model: 'gpt-6.1-sol' }, () => {}).result
+    await claudeAdapter.run({ ...opts, model: 'claude-opus-5-5' }, () => {}).result
+    await openrouterAdapter.run(opts, () => {}).result
+    const [codexRun, claudeRun, openrouterRun] = vi.mocked(spawnLines).mock.calls
+    expect(codexRun[2].env).toMatchObject({ CODEX_HOME: codex.configDir })
+    expect(claudeRun[2].env).toMatchObject({ CLAUDE_CONFIG_DIR: claude.configDir })
+    expect(openrouterRun[0]).toBe('codex')
+    expect(openrouterRun[2].env).not.toHaveProperty('CODEX_HOME')
+    expect(openrouterRun[2].env).not.toHaveProperty('CLAUDE_CONFIG_DIR')
+  })
 })
 
 describe('Codex-backed OpenRouter adapter', () => {

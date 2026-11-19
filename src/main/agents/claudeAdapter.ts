@@ -3,6 +3,7 @@ import { dirname } from 'node:path'
 import { parseClaudeLine, type ClaudeParseState } from './parsers'
 import { refineErrorMessage } from './diagnostics'
 import { spawnLines } from './process'
+import { accountEnv } from '../subscriptions/store'
 import type { AgentAdapter } from './types'
 
 /** Runs Claude Code headless. Uses the user's Claude subscription login (no API key). */
@@ -32,10 +33,12 @@ export const claudeAdapter: AgentAdapter = {
 
     const state: ClaudeParseState = { sessionId: null, finalText: '', structured: null, isError: false }
     let stderr = ''
+    // CLAUDE_CONFIG_DIR selects the subscription account; it wins over any inherited value.
+    const env = { ...mcp.env, ...accountEnv('claude', opts.accountId) }
     const proc = spawnLines(
       'claude',
       args,
-      { cwd: opts.cwd, stdin: opts.prompt, ...(mcp.env ? { env: mcp.env } : {}) },
+      { cwd: opts.cwd, stdin: opts.prompt, ...(Object.keys(env).length ? { env } : {}) },
       (line) => {
         let obj: unknown
         try {

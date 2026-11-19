@@ -1,5 +1,4 @@
 import { existsSync, readFileSync } from 'node:fs'
-import { homedir } from 'node:os'
 import { join } from 'node:path'
 import type { ModelOption, Provider } from '@shared/types'
 import { claudeAdapter } from './claudeAdapter'
@@ -7,6 +6,8 @@ import { codexAdapter } from './codexAdapter'
 import { openrouterAdapter } from './openrouterAdapter'
 import { enabledCatalogModels } from '../openrouter/catalog'
 import type { AgentAdapter } from './types'
+import { codexDefaultHome, codexHome } from '../subscriptions/credentials'
+import { accountConfigDir, activeAccountId } from '../subscriptions/store'
 
 const adapters: Record<Provider, AgentAdapter> = {
   claude: claudeAdapter,
@@ -33,7 +34,9 @@ const CODEX_FALLBACK: ModelOption[] = [
 
 /** Codex keeps the models available to the user's ChatGPT plan in a local cache. */
 function codexModels(): ModelOption[] {
-  const file = join(homedir(), '.codex', 'models_cache.json')
+  // Prefer the active account's cache (its plan decides the models), else the default login's.
+  const active = join(codexHome(accountConfigDir(activeAccountId('codex'))), 'models_cache.json')
+  const file = existsSync(active) ? active : join(codexDefaultHome(), 'models_cache.json')
   if (!existsSync(file)) return CODEX_FALLBACK
   try {
     const raw = JSON.parse(readFileSync(file, 'utf8'))
