@@ -43,7 +43,7 @@ describe('read-only chat CLI arguments', () => {
     await codexAdapter.run({ ...options, webSearch: false }, () => {}).result
     expect(vi.mocked(spawnLines).mock.calls[2][1]).not.toContain('--search')
     expect(vi.mocked(spawnLines).mock.calls[2][1]).not.toContain('web_search="live"')
-    await codexAdapter.run({ ...options, readOnly: false }, () => {}).result
+    await codexAdapter.run({ ...options, readOnly: false, webSearch: false }, () => {}).result
     expect(vi.mocked(spawnLines).mock.calls[3][1]).toContain('workspace-write')
     expect(vi.mocked(spawnLines).mock.calls[3][1]).not.toContain('--search')
     expect(vi.mocked(spawnLines).mock.calls[3][1]).not.toContain('web_search="live"')

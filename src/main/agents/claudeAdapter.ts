@@ -21,6 +21,7 @@ export const claudeAdapter: AgentAdapter = {
       // Workers edit a task worktree or workspace files. Auto mode lets them edit and run commands
       // without prompting, while a classifier still blocks risky actions.
       args.push('--permission-mode', 'auto')
+      if (opts.webSearch) args.push('--allowedTools', 'WebSearch,WebFetch')
     }
     if (opts.systemAppend) args.push('--append-system-prompt', opts.systemAppend)
     if (opts.jsonSchema) args.push('--json-schema', JSON.stringify(opts.jsonSchema))

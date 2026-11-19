@@ -37,6 +37,7 @@ import {
   REVIEW_SCHEMA,
   reviewerPrompt,
   steeringPrompt,
+  taskHasUrl,
   switchedProviderPrompt,
   repoTaskDescription,
   workerPrompt,
@@ -406,6 +407,7 @@ async function runPipeline(ctl: Control, taskId: string, opts: StartOptions): Pr
     let prompt: string
     let sessionId: string | null = null
     let imageRequests: ImageRequest[] = []
+    let planInstructions: string | undefined
 
     const previous = lastWorker(taskId, agents.workers)
     // A follow-up prompt is planned by the orchestrator first; only conflict resolution goes straight to a worker.
@@ -436,6 +438,7 @@ async function runPipeline(ctl: Control, taskId: string, opts: StartOptions): Pr
       worker = pickWorker(agents.workers, dispatched.tier, dispatched.workerIndex).worker
       prompt = workerPrompt(task, dispatched, opts.feedback, opts.feedbackImages, repoCtx, repoDesc)
       imageRequests = dispatched.images
+      planInstructions = dispatched.instructions
     } else if (opts.workerIndex !== undefined && !isFollowUp && agents.workers[opts.workerIndex]) {
       worker = agents.workers[opts.workerIndex]
       prompt = workerPrompt(task, null, opts.feedback, opts.feedbackImages, repoCtx, repoDesc)
@@ -445,6 +448,7 @@ async function runPipeline(ctl: Control, taskId: string, opts: StartOptions): Pr
         cwd,
         prompt: orchestratorPrompt(task, agents.workers, opts.feedback, opts.feedbackImages, repoDesc, isFollowUp && hasEarlierWork ? { applied: wasApplied } : undefined),
         images,
+        ...(taskHasUrl(task, opts.feedback) ? { webSearch: true } : {}),
         note: isFollowUp ? feedbackNote : undefined,
         systemAppend: instructionsFor(agents.orchestrator),
         systemAppendFor: instructionsFor,
@@ -473,6 +477,7 @@ async function runPipeline(ctl: Control, taskId: string, opts: StartOptions): Pr
         prompt = workerPrompt(task, plan, opts.feedback, opts.feedbackImages, repoCtx, repoDesc)
       }
       imageRequests = plan.images
+      planInstructions = plan.instructions
     }
 
     if (imageRequests.length && !opts.resolveConflicts) {
@@ -494,6 +499,7 @@ async function runPipeline(ctl: Control, taskId: string, opts: StartOptions): Pr
         cwd,
         prompt,
         images,
+        ...(taskHasUrl(task, opts.feedback, planInstructions) ? { webSearch: true } : {}),
         systemAppend: instructionsFor(worker),
         systemAppendFor: instructionsFor,
         resumeSessionId: sessionId,
@@ -533,6 +539,7 @@ async function runPipeline(ctl: Control, taskId: string, opts: StartOptions): Pr
           cwd,
           prompt: reviewerPrompt(task, isWorkspace ? 'Workspace changes are already in place. Read the files directly; no git diff is available.' : await fullDiff(repoPath, cwd), res.finalText, opts.feedback, wasApplied, opts.feedbackImages, repoCtx, repoDesc),
           images,
+          ...(taskHasUrl(task, opts.feedback, planInstructions) ? { webSearch: true } : {}),
           systemAppend: instructionsFor(agents.reviewer),
           systemAppendFor: instructionsFor,
           jsonSchema: REVIEW_SCHEMA as unknown as Record<string, unknown>,
@@ -594,6 +601,7 @@ async function runPlanPipeline(ctl: Control, task: Task, project: Project, opts:
       prompt: planPrompt(task, { repos, repoDescriptions: project.settings.repoDescriptions, existingPlan, feedback, feedbackImages }),
       images,
       readOnly: true,
+      ...(taskHasUrl(task, feedback) ? { webSearch: true } : {}),
       systemAppend: instructionsFor(planner),
       systemAppendFor: instructionsFor,
       note: feedback ? `You: ${feedback}` : undefined
@@ -649,6 +657,7 @@ async function dispatchTask(
       prompt: dispatchPrompt(task, await describeRepos(project.path, repos), agents.workers,
         [previousFailure, opts.feedback].filter(Boolean).join('\n\n'), opts.feedbackImages, project.settings.repoDescriptions),
       images,
+      ...(taskHasUrl(task, opts.feedback) ? { webSearch: true } : {}),
       systemAppend: instructionsFor(agents.orchestrator),
       systemAppendFor: instructionsFor,
       jsonSchema: dispatchSchema(),

@@ -35,7 +35,7 @@ export function runCodex(opts: AgentRunOptions, onEvent: (e: AgentEvent) => void
   // Enable it explicitly; the filesystem sandbox and approval policy stay unchanged.
   if (!opts.readOnly) args.push('-c', 'sandbox_workspace_write.network_access=true')
   // The global --search flag is not forwarded to exec; override its config explicitly.
-  if (opts.readOnly && opts.webSearch) args.push('-c', 'web_search="live"')
+  if (opts.webSearch) args.push('-c', 'web_search="live"')
   // Codex CLI 0.169.0 exposes image_generation via --enable (features.image_generation=true).
   if (opts.imageGeneration) args.push('--enable', 'image_generation')
   // `--image` takes multiple values: keep it before a `--` flag, never next to the stdin `-`.

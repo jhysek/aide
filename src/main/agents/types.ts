@@ -14,7 +14,7 @@ export interface AgentRunOptions {
   jsonSchema?: Record<string, unknown>
   /** Read-only roles (orchestrator, reviewer) cannot edit files. */
   readOnly?: boolean
-  /** Project chat only: enable read-only web research. */
+  /** Enable web research (search + URL fetch) for this run. Used by project chat and by pipeline roles when the task links to URLs. */
   webSearch?: boolean
   /** Enable the provider's built-in bitmap generation tool for the image generator role. */
   imageGeneration?: boolean

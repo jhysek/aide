@@ -38,7 +38,7 @@ export const openrouterAdapter: AgentAdapter = {
           proc?.cancel()
         })
         if (cancelled) return failed('Stopped by you.', true)
-        if (opts.webSearch) onEvent({ type: 'system', text: 'OpenRouter chat uses read-only project tools. Native paid web search is unavailable on this route.' })
+        if (opts.webSearch) onEvent({ type: 'system', text: 'OpenRouter runs have no native web search or URL fetching. Workers can still use curl; read-only roles cannot open URLs.' })
         proc = runCodex({ ...opts, resumeSessionId, webSearch: false, imageGeneration: false }, (event) => {
           // Codex has no bundled metadata for OpenRouter IDs; aide supplies the context window itself.
           if (event.type === 'stderr' && /^Model metadata for `[^`]+` not found/.test(event.text)) return
