@@ -23,7 +23,7 @@ pnpm typecheck
 
 ## OpenRouter and weekly spending
 
-Open **Settings → OpenRouter & spending** (menu button at the top right of the title bar, or the command palette). Save an OpenRouter inference key, then use
+Open **Settings → OpenRouter & spending** (menu button at the top right of the title bar, or the command palette). Save an OpenRouter inference key (use **Change key** later to replace it), then use **Add models from OpenRouter** to pick models. Use
 **Test connection** (a free `GET /api/v1/key` request). The key is encrypted with Electron
 safeStorage; saving is refused if the OS keychain is unavailable or offers plaintext storage.
 The key is app-wide and available to every project. Choose an exact OpenRouter catalog model
@@ -109,7 +109,7 @@ root git repository. Ask it to create tasks to add real Backlog cards, then open
 the reply. Chat does not edit project files or start task runs. Drafts survive tab switches;
 running replies continue in the background and can be stopped with **Stop**.
 
-**MCP connections.** Add servers from **Settings → MCP servers** (menu button at the top right of the title bar, or the command palette) using OAuth,
+**MCP connections.** (The MCP settings UI is temporarily hidden behind `SHOW_MCP_SETTINGS` in `src/renderer/src/lib/features.ts`.) Add servers from **Settings → MCP servers** (menu button at the top right of the title bar, or the command palette) using OAuth,
 a bearer token, a custom authentication header, or a local stdio command. Choose
 connections per project in Project settings. Credentials use system-encrypted
 storage and are supplied to Claude Code and Codex for new runs. See [MCP setup and

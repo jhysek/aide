@@ -1,4 +1,5 @@
 import { Command } from 'cmdk'
+import { SHOW_MCP_SETTINGS } from '@/lib/features'
 import { AnimatePresence, motion } from 'motion/react'
 import { FileText, FolderGit2, FolderPlus, ListTodo, Plus, Settings2, SquareTerminal } from 'lucide-react'
 import type { ReactNode } from 'react'
@@ -74,7 +75,7 @@ export function CommandPalette() {
                   )}
                   <Item icon={<Settings2 size={14} />} onSelect={run(() => set({ globalSettingsOpen: true, globalSettingsTab: 'openrouter' }))}>Settings: OpenRouter &amp; spending</Item>
                   <Item icon={<Settings2 size={14} />} onSelect={run(() => set({ globalSettingsOpen: true, globalSettingsTab: 'remote' }))}>Settings: Remote access</Item>
-                  <Item icon={<Settings2 size={14} />} onSelect={run(() => set({ globalSettingsOpen: true, globalSettingsTab: 'mcp' }))}>Settings: MCP servers</Item>
+                  {SHOW_MCP_SETTINGS && <Item icon={<Settings2 size={14} />} onSelect={run(() => set({ globalSettingsOpen: true, globalSettingsTab: 'mcp' }))}>Settings: MCP servers</Item>}
                   <Item icon={<FolderPlus size={14} />} onSelect={run(() => void createProject())}>
                     Add project folder
                   </Item>

@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react'
+import { SHOW_MCP_SETTINGS } from '@/lib/features'
 import { Coffee, Command, Menu, Plug, Settings2, Smartphone } from 'lucide-react'
 import { Button, Kbd } from '@/components/ui'
 import { cn } from '@/lib/cn'
@@ -31,7 +32,7 @@ export function AppMenu() {
           <div className="my-1.5 border-t border-line" role="separator" />
           <MenuItem icon={<Settings2 size={14} />} onClick={() => openSettings('openrouter')}>OpenRouter &amp; spending</MenuItem>
           <MenuItem icon={<Smartphone size={14} />} onClick={() => openSettings('remote')}>Remote access</MenuItem>
-          <MenuItem icon={<Plug size={14} />} onClick={() => openSettings('mcp')}>MCP servers</MenuItem>
+          {SHOW_MCP_SETTINGS && <MenuItem icon={<Plug size={14} />} onClick={() => openSettings('mcp')}>MCP servers</MenuItem>}
           {keepAwake.supported && <>
             <div className="my-1.5 border-t border-line" role="separator" />
             <div className="flex items-center gap-2 rounded-lg px-2 py-1.5" title="Prevents display and system sleep while on">

@@ -1,4 +1,5 @@
 import type { McpServerView } from '@shared/mcp'
+import { SHOW_MCP_SETTINGS } from '@/lib/features'
 import { useEffect, useState, type ReactNode } from 'react'
 import { AnimatePresence, motion } from 'motion/react'
 import { toast } from 'sonner'
@@ -66,12 +67,12 @@ function SettingsBody({ project, onClose }: { project: Project; onClose: () => v
   const loadCtx = () => window.aide.projects.context(project.id).then(setCtx)
   useEffect(() => {
     void loadCtx()
-    void window.aide.mcp.list().then(setMcpServers).catch(() => toast.error('Could not load MCP servers'))
+    if (SHOW_MCP_SETTINGS) void window.aide.mcp.list().then(setMcpServers).catch(() => toast.error('Could not load MCP servers'))
   }, [project.id])
   const globalSettingsOpen = useStore((s) => s.globalSettingsOpen)
   useEffect(() => {
     // Refresh the server list after the global Settings dialog (opened on top of this one) closes.
-    if (!globalSettingsOpen) void window.aide.mcp.list().then(setMcpServers).catch(() => {})
+    if (SHOW_MCP_SETTINGS && !globalSettingsOpen) void window.aide.mcp.list().then(setMcpServers).catch(() => {})
   }, [globalSettingsOpen])
 
   // Repository lists are managed separately; keep them in step with the settings draft.
@@ -230,7 +231,7 @@ function SettingsBody({ project, onClose }: { project: Project; onClose: () => v
           )}
         </Section>
 
-        <Section title="MCP servers" description="Choose the connections available to agents in this project. Manage servers in Settings.">
+        {SHOW_MCP_SETTINGS && <Section title="MCP servers" description="Choose the connections available to agents in this project. Manage servers in Settings.">
           <Button size="sm" variant="ghost" onClick={() => useStore.getState().set({ globalSettingsOpen: true, globalSettingsTab: 'mcp' })}>Open MCP server settings</Button>
           {mcpServers.length === 0 && <p className="text-[12px] text-muted">No MCP servers configured.</p>}
           <div className="space-y-2">
@@ -240,7 +241,7 @@ function SettingsBody({ project, onClose }: { project: Project; onClose: () => v
             </label>)}
           </div>
           {Object.keys(draft.settings.mcpOverrides ?? {}).length > 0 && <Button size="sm" variant="ghost" onClick={() => setSetting('mcpOverrides', undefined)}>Use global defaults</Button>}
-        </Section>
+        </Section>}
 
         <Section title="Agents" description="Who does what. Subscriptions are used through the Claude Code and Codex CLIs; OpenRouter models use your API key through Codex and the shared weekly limit.">
           <div className="space-y-2">
