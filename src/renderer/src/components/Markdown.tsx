@@ -10,7 +10,11 @@ const components: Components = {
       href={isHttp(href) ? href : undefined}
       target="_blank"
       rel="noopener noreferrer"
-      onClick={(e) => { if (!isHttp(href)) e.preventDefault() }}
+      onClick={(e) => {
+        // Links must not trigger click handlers of containers (e.g. click-to-edit).
+        e.stopPropagation()
+        if (!isHttp(href)) e.preventDefault()
+      }}
     >
       {children}
     </a>

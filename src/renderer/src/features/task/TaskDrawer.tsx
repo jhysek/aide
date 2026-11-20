@@ -227,6 +227,7 @@ function DrawerContent({ task, expanded }: { task: Task; expanded: boolean }) {
                 }
               }}
               autoFocus={editingDesc}
+              onFocus={() => setEditingDesc(true)}
               onPaste={descDrop.onPaste}
               onDragOver={descDrop.onDragOver}
               onDrop={descDrop.onDrop}
