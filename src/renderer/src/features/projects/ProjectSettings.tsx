@@ -152,6 +152,11 @@ function SettingsBody({ project, onClose }: { project: Project; onClose: () => v
   const save = async () => {
     if (docsDirError) return
     const commands = Object.fromEntries(Object.entries(draft.settings.deployCommands ?? {}).filter(([, command]) => typeof command === 'string' && command.trim()))
+    const verification = Object.fromEntries(
+      Object.entries(draft.settings.verifyCommands ?? {})
+        .filter(([, command]) => typeof command === 'string' && command.trim())
+        .map(([repoPath, command]) => [repoPath, command.trim()])
+    )
     const descriptions = Object.fromEntries(
       Object.entries(draft.settings.repoDescriptions ?? {})
         .filter(([, text]) => typeof text === 'string' && text.trim())
@@ -163,6 +168,7 @@ function SettingsBody({ project, onClose }: { project: Project; onClose: () => v
         ...draft.settings,
         docsDir: rawDocsDir ? normalizedDocsDir : undefined,
         deployCommands: Object.keys(commands).length ? commands : undefined,
+        verifyCommands: Object.keys(verification).length ? verification : undefined,
         repoDescriptions: Object.keys(descriptions).length ? descriptions : undefined
       }
     }
@@ -327,6 +333,18 @@ function SettingsBody({ project, onClose }: { project: Project; onClose: () => v
             <span>
               Escalate worker tier after failed fix rounds
               <span className="block text-[11.5px] text-faint">If the reviewer still requests changes after a fix round, the next fix goes to a worker one tier up with a handoff packet.</span>
+            </span>
+          </label>
+          <label className="mt-3 flex items-start gap-2 text-[12.5px] text-muted">
+            <input
+              type="checkbox"
+              className="mt-0.5 accent-[#8b7bff]"
+              checked={draft.settings.verifyGates !== false}
+              onChange={(e) => setSetting('verifyGates', e.target.checked)}
+            />
+            <span>
+              Run verification checks before AI review
+              <span className="block text-[11.5px] text-faint">aIDE runs checks in the worktree and asks the worker to fix failures before review.</span>
             </span>
           </label>
           <p className="mt-2.5 text-[11.5px] text-faint">
@@ -500,6 +518,20 @@ function SettingsBody({ project, onClose }: { project: Project; onClose: () => v
                             }}
                             placeholder="e.g. npm run deploy"
                           />
+                        </label>
+                        <label className="mt-2 block text-[12px] text-muted">
+                          Verify commands
+                          <textarea
+                            className="mt-1 block w-full resize-y rounded-lg border border-line bg-black/30 px-3 py-2 font-mono text-[13px] text-fg placeholder:text-faint transition-colors outline-none focus:border-accent/60 focus:bg-black/40"
+                            rows={3}
+                            value={getDeployCommand(draft.settings.verifyCommands, r)}
+                            onChange={(e) => {
+                              const command = e.target.value
+                              setDraft((d) => ({ ...d, settings: { ...d.settings, verifyCommands: { ...d.settings.verifyCommands, [r]: command } } }))
+                            }}
+                            placeholder={'Empty = auto-detect; one command per line\ne.g. npm run typecheck'}
+                          />
+                          <span className="mt-1 block text-[11.5px] text-faint">Replaces automatic checks for this repo. Blank lines and # comments are ignored.</span>
                         </label>
                       </div>
                     )

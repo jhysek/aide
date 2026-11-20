@@ -1,6 +1,8 @@
 import { resolveMcpForRun, mcpRunMessage } from '../mcp/inject'
-import { existsSync, statSync } from 'node:fs'
+import { existsSync, lstatSync, statSync, unlinkSync } from 'node:fs'
 import { dirname, join, relative } from 'node:path'
+import { getVerifyCommands } from '@shared/deployCommands'
+import { detectDefaultVerifyCommands, prepareVerifyDependencies, runVerifyCommands, type VerifyCommandResult } from './verification'
 import { getRepoDescription } from '@shared/repoDescriptions'
 import { TIERS, WORKSPACE_TARGET, repoScanDepth, type AgentConfig, type AgentEvent, type AgentRole, type AttemptMetrics, type FileAnchor, type ImageRequest, type Project, type Provider, type Task, type Tier } from '@shared/types'
 import { classifyFallbackFailure, exhaustionKey, fallbackChain, isExhausted, modelExhaustionKey } from '../agents/fallback'
@@ -71,6 +73,8 @@ import {
   steeringPrompt,
   escalationFixPrompt,
   parseAcceptanceCriteria,
+  parseVerificationCommands,
+  verificationFailurePrompt,
   parseFileAnchors,
   parseReferenceFiles,
   repoTaskDescription,
@@ -85,9 +89,12 @@ import {
 
 class CancelledError extends Error {}
 
+const MAX_VERIFY_RETRIES = 2
+
 interface Control {
   cancelled: boolean
   current: AgentProcess | null
+  verification?: AbortController
   /** Providers (`claude`, `codex`, `gemini`) or OpenRouter models (`openrouter:model`) that hit limits or were unavailable during this pipeline run. */
   exhausted: Set<string>
   /** Steering messages from the user, waiting to be delivered to the worker. */
@@ -114,6 +121,7 @@ export function cancelTask(taskId: string): void {
   if (!ctl) return
   ctl.cancelled = true
   ctl.current?.cancel()
+  ctl.verification?.abort()
 }
 
 /**
@@ -725,6 +733,7 @@ async function runPipeline(ctl: Control, taskId: string, opts: StartOptions): Pr
     let imageRequests: ImageRequest[] = []
     let planInstructions: string | undefined
     let planCriteria: string[] = []
+    let planVerification: string[] = []
     let planTargets: FileAnchor[] = []
     let planRefs: string[] = []
     let reviewEnabled = !task.skipReview
@@ -765,6 +774,7 @@ async function runPipeline(ctl: Control, taskId: string, opts: StartOptions): Pr
       imageRequests = dispatched.images
       planInstructions = dispatched.instructions
       planCriteria = dispatched.acceptanceCriteria ?? []
+      planVerification = parseVerificationCommands(dispatched.verificationCommands)
       planTargets = dispatched.targetFiles ?? []
       planRefs = dispatched.referenceFiles ?? []
     } else if (opts.workerIndex !== undefined && !isFollowUp && workers[opts.workerIndex]) {
@@ -827,6 +837,7 @@ async function runPipeline(ctl: Control, taskId: string, opts: StartOptions): Pr
       imageRequests = plan.images
       planInstructions = plan.instructions
       planCriteria = plan.acceptanceCriteria ?? []
+      planVerification = plan.verificationCommands
       planTargets = plan.targetFiles ?? []
       planRefs = plan.referenceFiles ?? []
     }
@@ -856,7 +867,7 @@ async function runPipeline(ctl: Control, taskId: string, opts: StartOptions): Pr
     const bootstrapFor = (m: PromptMode) =>
       `${workerPrompt(
         task,
-        planInstructions ? { tier: 'standard', workerIndex: 0, review: true, executor: 'worker', summary: '', instructions: planInstructions, acceptanceCriteria: planCriteria, targetFiles: planTargets, referenceFiles: planRefs, images: [], question: '' } : null,
+        planInstructions ? { tier: 'standard', workerIndex: 0, review: true, executor: 'worker', summary: '', instructions: planInstructions, acceptanceCriteria: planCriteria, verificationCommands: planVerification, targetFiles: planTargets, referenceFiles: planRefs, images: [], question: '' } : null,
         opts.feedback,
         opts.feedbackImages,
         repoCtx,
@@ -868,9 +879,15 @@ async function runPipeline(ctl: Control, taskId: string, opts: StartOptions): Pr
     let lastReviewer: { agent: AgentConfig; sessionId: string; reusedCount: number } | null = null
     let findings: string[] = []
     let fixes = 0
+    let verifyRetries = 0
+    let workerIsVerificationRetry = false
+    let workerReport = ''
+    let noChecksReported = false
     const findingsHistory: string[][] = []
     for (;;) {
       if (!isWorkspace) await assertWorktree(repoPath, cwd, task.branch)
+      const isVerificationRetry = workerIsVerificationRetry
+      workerIsVerificationRetry = false
       const currentTurnFor = workerTurnPromptFor
       const isBootstrapTurn = workerIsBootstrap
       const ran = await runAgent(ctl, task, 'worker', worker, {
@@ -899,7 +916,7 @@ async function runPipeline(ctl: Control, taskId: string, opts: StartOptions): Pr
       sessionId = res.sessionId ?? sessionId
       if (!isWorkspace) {
         await assertWorktree(repoPath, cwd, task.branch)
-        await commitAll(cwd, `aide: ${task.title}${fixes ? ` (fix ${fixes})` : ''}`)
+        await commitAll(cwd, `aide: ${task.title}${verifyRetries ? ` (verify fix ${verifyRetries})` : fixes ? ` (fix ${fixes})` : ''}`)
       }
 
       if (ran.interrupted || ctl.steering.length) {
@@ -915,17 +932,75 @@ async function runPipeline(ctl: Control, taskId: string, opts: StartOptions): Pr
         return
       }
 
+      workerReport = isVerificationRetry
+        ? [workerReport, `Verification retry ${verifyRetries}:\n${res.finalText}`].filter(Boolean).join('\n\n')
+        : res.finalText
+
       const captured = isWorkspace ? undefined : await captureReviewContext(repoPath, cwd, previousReview, findings)
       if (captured && !captured.files.length) {
         finishWaiting(taskId, 'Worker finished without changing any files.')
         return
       }
+      let verificationResults: VerifyCommandResult[] = []
+      if (!isWorkspace && project.settings.verifyGates !== false) {
+        if (ctl.cancelled) throw new CancelledError()
+        const configured = getVerifyCommands(project.settings.verifyCommands, task.repo!)
+        let linkedDependencies = false
+        try {
+          linkedDependencies = existsSync(join(cwd, 'package.json')) && await prepareVerifyDependencies(cwd, repoPath)
+          const base = configured.length
+            ? configured.map((command) => ({ command, source: 'settings' as const }))
+            : detectDefaultVerifyCommands(cwd, captured!.files.map((f) => f.path)).map((spec) => ({ ...spec, source: 'default' as const }))
+          const commands = [...base, ...planVerification.map((command) => ({ command, source: 'plan' as const }))]
+            .filter((spec, i, all) => all.findIndex((other) => other.command === spec.command) === i).slice(0, 6)
+          if (commands.length) {
+            const controller = new AbortController()
+            ctl.verification = controller
+            if (ctl.cancelled) controller.abort()
+            try {
+              verificationResults = await runVerifyCommands({
+                cwd, commands, signal: controller.signal,
+                onProgress: (command) => setStatus(taskId, `Verifying · ${command}…`)
+              })
+            } finally { ctl.verification = undefined }
+            repo.addRunEvent(repo.listRuns(taskId).at(-1)!.id, taskId, {
+              type: 'system',
+              text: `Verification: ${verificationResults.map((r) => `${r.status === 'passed' ? '✓' : r.status === 'skipped' ? '–' : '✗'} ${r.command} (${r.status === 'passed' ? `${Math.round(r.durationMs / 1000)}s` : r.status === 'skipped' ? `skipped: ${r.summary}` : r.status === 'timeout' ? 'timeout' : `exit ${r.exitCode}`})`).join(' · ')}`
+            })
+          } else if (!noChecksReported) {
+            noChecksReported = true
+            repo.addRunEvent(repo.listRuns(taskId).at(-1)!.id, taskId, { type: 'system', text: 'Verification: no checks configured or detected' })
+          }
+        } finally {
+          const dependencies = join(cwd, 'node_modules')
+          if (linkedDependencies && lstatSync(dependencies, { throwIfNoEntry: false })?.isSymbolicLink()) unlinkSync(dependencies)
+        }
+        if (ctl.cancelled) throw new CancelledError()
+        // Guidance that arrived during checks belongs to the worker before review.
+        if (ctl.steering.length) {
+          const msgs = takeSteering()
+          workerIsBootstrap = false
+          workerTurnPromptFor = (m) => steeringPrompt(msgs, m.continuation ? m.images : undefined)
+          continue
+        }
+        const failed = verificationResults.filter((r) => r.status === 'failed' || r.status === 'timeout')
+        if (failed.length && verifyRetries < MAX_VERIFY_RETRIES) {
+          verifyRetries++
+          workerIsVerificationRetry = true
+          workerIsBootstrap = false
+          workerTurnPromptFor = (m) => verificationFailurePrompt(failed, m.continuation ? m.images : undefined)
+          continue
+        }
+      }
       if (!reviewEnabled) {
         if (isWorkspace) {
           repo.updateTask(taskId, { column: 'done', runState: 'idle', statusText: 'Workspace changes are in place (no AI review).' })
         } else {
-          const summary = res.finalText.trim().split('\n')[0]
-          finishWaiting(taskId, (summary ? `Finished without AI review: ${summary}` : 'Finished without AI review.').slice(0, 200))
+          const summary = workerReport.trim().split('\n')[0]
+          const failed = verificationResults.filter((r) => r.status === 'failed' || r.status === 'timeout')
+          const verification = failed.length ? `verification failed: ${failed.map((r) => r.command).join(', ')}`
+            : verificationResults.length ? verificationResults.every((r) => r.status === 'passed') ? 'verification passed' : 'verification checks skipped' : ''
+          finishWaiting(taskId, (`Finished without AI review${verification ? ` · ${verification}` : ''}${summary ? `: ${summary}` : '.'}`).slice(0, 200))
         }
         return
       }
@@ -966,7 +1041,7 @@ async function runPipeline(ctl: Control, taskId: string, opts: StartOptions): Pr
         return reviewerPrompt(
           task,
           isWorkspace ? workspaceDiffNote : (cumulativeInline?.inline ? cumulativeInline.patch : ''),
-          res.finalText,
+          workerReport,
           opts.feedback,
           wasApplied,
           opts.feedbackImages,
@@ -976,6 +1051,7 @@ async function runPipeline(ctl: Control, taskId: string, opts: StartOptions): Pr
           {
             planInstructions,
             acceptanceCriteria: planCriteria,
+            verificationCommands: verificationResults,
             targetFiles: planTargets,
             referenceFiles: planRefs,
             changedFiles: isWorkspace
@@ -989,8 +1065,9 @@ async function runPipeline(ctl: Control, taskId: string, opts: StartOptions): Pr
           ? reviewerFixPrompt({
               fixRange: captured.fix,
               cumulativeRange: captured.cumulative,
-              workerSummary: res.finalText,
+              workerSummary: workerReport,
               acceptanceCriteria: planCriteria,
+              verificationCommands: verificationResults,
               outstandingFindings: findings,
               delivery: m.review ?? (fixInline?.inline ? fixInline.patch : '')
             })
@@ -1018,6 +1095,7 @@ async function runPipeline(ctl: Control, taskId: string, opts: StartOptions): Pr
         jsonSchema: REVIEW_SCHEMA as unknown as Record<string, unknown>,
         readOnly: true
       })
+      verifyRetries = 0
       const review = parseReview(reviewed.res)
       if (captured) await validateReviewContext(captured)
       previousReview = captured
@@ -1066,7 +1144,7 @@ async function runPipeline(ctl: Control, taskId: string, opts: StartOptions): Pr
           toTier: escalated.to,
           fixRounds: fixesCompleted,
           changedFiles: captured?.files ?? changedFiles?.map((path) => ({ path })) ?? [],
-          verification: res.finalText,
+          verification: workerReport,
           ledger,
           resolved: resolvedFindings(findingsHistory, review.comments)
         }
@@ -1159,7 +1237,7 @@ async function runPlanPipeline(ctl: Control, task: Task, project: Project, opts:
         const dispatchPlan: DispatchPlan | null = t.tier && target ? {
           summary: t.title,
           question: '',
-          assignments: [{ repo: target, newRepo: false, title: t.title, tier: t.tier, workerIndex: -1, review: t.review !== false, executor: 'worker', summary: t.title, instructions: '', acceptanceCriteria: [], targetFiles: [], referenceFiles: [], images: [] }]
+          assignments: [{ repo: target, newRepo: false, title: t.title, tier: t.tier, workerIndex: -1, review: t.review !== false, executor: 'worker', summary: t.title, instructions: '', acceptanceCriteria: [], verificationCommands: [], targetFiles: [], referenceFiles: [], images: [] }]
         } : null
         return { title: t.title, description: t.description, projectId: task.projectId, mode: 'implement' as const, parentId: task.id, dispatchPlan }
       }))
@@ -1258,7 +1336,7 @@ async function dispatchTask(
     return {
       split: false,
       task: repo.updateTask(task.id, { repo: a.repo, dispatchPlan: null }),
-      plan: { tier: a.tier, workerIndex: a.workerIndex, review: a.review !== false, executor: a.executor === 'orchestrator' ? 'orchestrator' : 'worker', summary: a.summary, instructions: a.instructions, acceptanceCriteria: parseAcceptanceCriteria(a.acceptanceCriteria), targetFiles: parseFileAnchors(a.targetFiles), referenceFiles: parseReferenceFiles(a.referenceFiles, undefined, parseFileAnchors(a.targetFiles)), images: parseImageRequests(a.images), question: '' },
+      plan: { tier: a.tier, workerIndex: a.workerIndex, review: a.review !== false, executor: a.executor === 'orchestrator' ? 'orchestrator' : 'worker', summary: a.summary, instructions: a.instructions, acceptanceCriteria: parseAcceptanceCriteria(a.acceptanceCriteria), verificationCommands: parseVerificationCommands(a.verificationCommands), targetFiles: parseFileAnchors(a.targetFiles), referenceFiles: parseReferenceFiles(a.referenceFiles, undefined, parseFileAnchors(a.targetFiles)), images: parseImageRequests(a.images), question: '' },
       created: a.newRepo
     }
   }
@@ -1404,14 +1482,14 @@ function finishNeedsInput(taskId: string, question: string): void {
 export function parsePlan(res: Pick<AgentResult, 'structured' | 'finalText'>): OrchestratorPlan {
   const s = (res.structured ?? tryJson(res.finalText)) as Partial<OrchestratorPlan> | null
   const question = typeof s?.question === 'string' ? s.question.trim() : ''
-  if (question) return { tier: 'standard', workerIndex: -1, review: true, executor: 'worker', summary: '', instructions: '', acceptanceCriteria: [], targetFiles: [], referenceFiles: [], images: [], question }
+  if (question) return { tier: 'standard', workerIndex: -1, review: true, executor: 'worker', summary: '', instructions: '', acceptanceCriteria: [], verificationCommands: [], targetFiles: [], referenceFiles: [], images: [], question }
   if (!s || typeof s.instructions !== 'string') {
     // Fall back to a standard worker with the raw orchestrator answer as the plan.
-    return { tier: 'standard', workerIndex: -1, review: true, executor: 'worker', summary: 'Orchestrator returned no structured plan', instructions: res.finalText, acceptanceCriteria: [], targetFiles: [], referenceFiles: [], images: [], question: '' }
+    return { tier: 'standard', workerIndex: -1, review: true, executor: 'worker', summary: 'Orchestrator returned no structured plan', instructions: res.finalText, acceptanceCriteria: [], verificationCommands: [], targetFiles: [], referenceFiles: [], images: [], question: '' }
   }
   const tier = TIERS.some((t) => t.id === s.tier) ? (s.tier as Tier) : 'standard'
   const targetFiles = parseFileAnchors(s.targetFiles)
-  return { tier, workerIndex: Number(s.workerIndex ?? -1), review: s.review !== false, executor: s.executor === 'orchestrator' ? 'orchestrator' : 'worker', summary: s.summary ?? '', instructions: s.instructions, acceptanceCriteria: parseAcceptanceCriteria(s.acceptanceCriteria), targetFiles, referenceFiles: parseReferenceFiles(s.referenceFiles, undefined, targetFiles), images: parseImageRequests(s.images), question: '' }
+  return { tier, workerIndex: Number(s.workerIndex ?? -1), review: s.review !== false, executor: s.executor === 'orchestrator' ? 'orchestrator' : 'worker', summary: s.summary ?? '', instructions: s.instructions, acceptanceCriteria: parseAcceptanceCriteria(s.acceptanceCriteria), verificationCommands: parseVerificationCommands(s.verificationCommands), targetFiles, referenceFiles: parseReferenceFiles(s.referenceFiles, undefined, targetFiles), images: parseImageRequests(s.images), question: '' }
 }
 
 export function parseReview(res: Pick<AgentResult, 'structured' | 'finalText'>): ReviewResult {

@@ -6,6 +6,7 @@ import type { RepoOverview } from '../git/repos'
 import { projectPath } from '../git/paths'
 import { PROJECT_CONTEXT_CONTRACT } from './context'
 import type { LedgerEntry } from './escalation'
+import type { VerifyCommandResult } from './verification'
 
 export type { DispatchPlan, RepoAssignment } from '@shared/types'
 
@@ -97,6 +98,20 @@ export function parseAcceptanceCriteria(v: unknown): string[] {
   return out
 }
 
+/** Fast, single-line planned commands only; old plans default to no commands. */
+export function parseVerificationCommands(v: unknown): string[] {
+  if (!Array.isArray(v)) return []
+  const commands: string[] = []
+  for (const item of v) {
+    if (typeof item !== 'string' || /[\x00-\x1f\x7f-\x9f\u2028\u2029]/.test(item)) continue
+    const command = item.trim()
+    if (!command || command.length > 300 || commands.includes(command)) continue
+    commands.push(command)
+    if (commands.length === 4) break
+  }
+  return commands
+}
+
 const TARGET_FILES_SCHEMA = {
   type: 'array',
   items: {
@@ -111,6 +126,8 @@ const REFERENCE_FILES_SCHEMA = { type: 'array', items: { type: 'string' } } as c
 const ANCHOR_PLANNING = 'targetFiles: real paths to edit/create + change; referenceFiles: pattern files to copy; [] if none.'
 
 const CRITERIA_PLANNING = 'acceptanceCriteria: 2-8 checkable items (behavior, edge cases, tests) the reviewer verifies; [] if trivial.'
+
+const VERIFICATION_PLANNING = 'verificationCommands: 0-4 fast shell commands run by aIDE in the repo root after the worker (typecheck/build/targeted tests; exit 0 = pass); [] to rely on project defaults.'
 
 const IMAGE_PLANNING =
   'Images: image generator runs first. List needed PNG/JPG/WebP bitmaps in "images" (worktree-relative path + subject, style, size/aspect, transparency prompt); [] if none, no SVG/code graphics. Workspace paths stay outside repos.'
@@ -128,12 +145,13 @@ export const ORCHESTRATOR_SCHEMA = {
     summary: { type: 'string' },
     instructions: { type: 'string' },
     acceptanceCriteria: { type: 'array', items: { type: 'string' } },
+    verificationCommands: { type: 'array', items: { type: 'string' } },
     targetFiles: TARGET_FILES_SCHEMA,
     referenceFiles: REFERENCE_FILES_SCHEMA,
     images: IMAGE_REQUESTS_SCHEMA,
     question: { type: 'string' }
   },
-  required: ['tier', 'workerIndex', 'review', 'executor', 'summary', 'instructions', 'acceptanceCriteria', 'targetFiles', 'referenceFiles', 'images', 'question'],
+  required: ['tier', 'workerIndex', 'review', 'executor', 'summary', 'instructions', 'acceptanceCriteria', 'verificationCommands', 'targetFiles', 'referenceFiles', 'images', 'question'],
   additionalProperties: false
 } as const
 
@@ -145,6 +163,7 @@ export interface OrchestratorPlan {
   summary: string
   instructions: string
   acceptanceCriteria: string[]
+  verificationCommands: string[]
   /** Files to create/edit with the intended change. */
   targetFiles: FileAnchor[]
   /** Existing files whose patterns to copy. */
@@ -365,6 +384,7 @@ ${formatRoster(workers)}
 ${COST_PLANNING}${task.skipReview ? '\nAI review is disabled by the user; review is ignored.' : ''}
 Instructions: decisions, shared contracts, edge cases, risks, verification commands; don't restate the request.
 ${CRITERIA_PLANNING}
+${VERIFICATION_PLANNING}
 ${ANCHOR_PLANNING}
 ${IMAGE_PLANNING}
 ${ORCHESTRATOR_ASK}`
@@ -555,11 +575,34 @@ ${files.map((f) => `- ${f}`).join('\n')}
 Resolve all conflicts keeping both sides where appropriate, remove conflict markers (<<<<<<<, =======, >>>>>>>), do not run git commands (aIDE commits automatically), and reply briefly.`
 }
 
+type ReviewerVerification = Pick<VerifyCommandResult, 'command' | 'status' | 'exitCode' | 'durationMs' | 'summary'>
+
+function harnessVerification(commands: ReviewerVerification[] = []): string {
+  if (!commands.length) return ''
+  const failing = commands.some((r) => r.status === 'failed' || r.status === 'timeout')
+  return `Commands executed by aIDE (harness-verified, trusted):\n${commands.map((r) =>
+    `- ${r.command} → ${r.exitCode === null ? 'exit unavailable' : `exit ${r.exitCode}`} (${r.status}, ${Math.round(r.durationMs / 1000)}s)${r.status !== 'passed' ? ` · ${r.summary}` : ''}`
+  ).join('\n')}\n${failing
+    ? 'Harness checks still fail after worker retries; verdict must be "changes" unless the failure is clearly unrelated to this change (explain).'
+    : commands.every((r) => r.status === 'passed') ? 'Harness results are ground truth; do not spend effort re-running these commands.' : 'Skipped checks were not verified.'}`
+}
+
+export function verificationFailurePrompt(results: VerifyCommandResult[], images?: string[]): string {
+  return `aIDE ran these checks in the worktree and they failed. Fix the root cause in the code (do not weaken, skip or delete tests/checks unless the task requires it), rerun the failing command yourself, then reply briefly. aIDE commits automatically.
+
+<verification_failures>
+${results.map((r) => `Command: ${r.command} (${r.status === 'timeout' ? 'timeout' : `exit ${r.exitCode}`})\n${r.summary}\n${r.output}`).join('\n\n')}
+</verification_failures>
+${imagesBlock(images ?? [])}
+${WORKER_ASK}`
+}
+
 export interface ReviewerPlanInfo {
   planInstructions?: string
   acceptanceCriteria?: string[]
   targetFiles?: FileAnchor[]
   referenceFiles?: string[]
+  verificationCommands?: ReviewerVerification[]
   /** Deterministic facts: changed files with optional line stats. */
   changedFiles?: { path: string; insertions?: number; deletions?: number; binary?: boolean }[]
 }
@@ -590,8 +633,9 @@ export function reviewerPrompt(
   const anchors = fileAnchorsBlock(info.targetFiles, info.referenceFiles)
   const ac = criteriaBlock(info.acceptanceCriteria, true)
   const files = info.changedFiles ?? []
-  const verification = files.length
-    ? `\n<verification_results>\n${workspace ? 'Changed files reported by worker (validated paths; not proof of complete change discovery):' : 'Changed files (from git):'}\n${files
+  const harness = harnessVerification(info.verificationCommands)
+  const verification = files.length || harness
+    ? `\n<verification_results>\n${harness}${harness && files.length ? '\n\n' : ''}${files.length ? (workspace ? 'Changed files reported by worker (validated paths; not proof of complete change discovery):' : 'Changed files (from git):') : ''}\n${files
         .map((f) => `- ${f.path}${f.binary ? ' (binary)' : f.insertions !== undefined || f.deletions !== undefined ? ` (+${f.insertions ?? 0}/-${f.deletions ?? 0})` : ''}`)
         .join('\n')}\n</verification_results>\n`
     : ''
@@ -616,9 +660,11 @@ export function reviewerFixPrompt(opts: {
   cumulativeRange: { baseCommit: string; headCommit: string }
   workerSummary: string
   acceptanceCriteria?: string[]
+  verificationCommands?: ReviewerVerification[]
   outstandingFindings: string[]
   delivery: string
 }): string {
+  const harness = harnessVerification(opts.verificationCommands)
   const findings = opts.outstandingFindings.length
     ? opts.outstandingFindings.map((f, i) => `${i + 1}. ${f}`).join('\n')
     : '(none)'
@@ -631,6 +677,7 @@ ${findings}
 ${criteriaBlock(opts.acceptanceCriteria, true) ? `${criteriaBlock(opts.acceptanceCriteria, true)}\n\n` : ''}<changes>
 ${opts.delivery}
 </changes>
+${harness ? `\n<verification_results>\n${harness}\n</verification_results>\n` : ''}
 
 <worker_report trust="unverified">
 ${opts.workerSummary.trim() || '(none)'}
@@ -662,11 +709,12 @@ export function dispatchSchema() {
             summary: { type: 'string' },
             instructions: { type: 'string' },
             acceptanceCriteria: { type: 'array', items: { type: 'string' } },
+            verificationCommands: { type: 'array', items: { type: 'string' } },
             targetFiles: TARGET_FILES_SCHEMA,
             referenceFiles: REFERENCE_FILES_SCHEMA,
             images: IMAGE_REQUESTS_SCHEMA
           },
-          required: ['repo', 'newRepo', 'title', 'tier', 'workerIndex', 'review', 'executor', 'summary', 'instructions', 'acceptanceCriteria', 'targetFiles', 'referenceFiles', 'images'],
+          required: ['repo', 'newRepo', 'title', 'tier', 'workerIndex', 'review', 'executor', 'summary', 'instructions', 'acceptanceCriteria', 'verificationCommands', 'targetFiles', 'referenceFiles', 'images'],
           additionalProperties: false
         }
       },
@@ -704,6 +752,7 @@ ${formatRoster(workers)}
 
 Instructions per assignment must be independently executable: files, decisions, edge cases, verification commands. Repeat identical shared contracts (endpoints, schemas, types, events, env vars) in every dependent assignment.
 ${CRITERIA_PLANNING} Per assignment.
+${VERIFICATION_PLANNING} Per assignment.
 ${ANCHOR_PLANNING} Paths relative to that repo.
 ${IMAGE_PLANNING} List images per assignment using that worktree's paths.
 New repo: only if clearly requested (newRepo:true, short kebab-case folder directly under project; aIDE creates initial commit on main, no remote; include scaffolding). Ask via "question" if unclear.
@@ -723,11 +772,13 @@ function overviewLine(r: RepoOverview, descriptions?: Record<string, string>): s
 export function repoTaskDescription(parent: Task, a: RepoAssignment, others: string[]): string {
   const images = parseImageRequests(a.images)
   const criteria = a.acceptanceCriteria?.length ? `\n\nAcceptance criteria:\n${a.acceptanceCriteria.map((c) => `- ${c}`).join('\n')}` : ''
+  const commands = parseVerificationCommands(a.verificationCommands)
+  const verification = commands.length ? `\n\nVerification commands:\n${commands.map((c) => `- ${c}`).join('\n')}` : ''
   const targets = parseFileAnchors(a.targetFiles)
   const refs = parseReferenceFiles(a.referenceFiles, undefined, targets)
   const targetText = targets.length ? `\n\nTarget files:\n${targets.map((t) => `- ${t.path}${t.change ? `: ${t.change}` : ''}`).join('\n')}` : ''
   const refText = refs.length ? `\n\nReference files:\n${refs.map((f) => `- ${f}`).join('\n')}` : ''
-  return `${a.instructions.trim()}${criteria}${targetText}${refText}${images.length ? `\n\nImages to generate:\n${images.map((r) => `- ${r.path}: ${r.prompt}`).join('\n')}` : ''}
+  return `${a.instructions.trim()}${criteria}${verification}${targetText}${refText}${images.length ? `\n\nImages to generate:\n${images.map((r) => `- ${r.path}: ${r.prompt}`).join('\n')}` : ''}
 
 ---
 Part of "${parent.title}" (${a.repo === WORKSPACE_TARGET ? 'workspace files, no git' : `repository: ${a.repo}${a.newRepo ? ', new' : ''}`}).${others.length ? ` Other targets (${others.join(', ')}) are changed in separate tasks.` : ''}
@@ -792,6 +843,7 @@ export function parseDispatch(
       summary: typeof a.summary === 'string' ? a.summary : '',
       instructions: a.instructions,
       acceptanceCriteria: parseAcceptanceCriteria(a.acceptanceCriteria),
+      verificationCommands: parseVerificationCommands(a.verificationCommands),
       targetFiles,
       referenceFiles: parseReferenceFiles(a.referenceFiles, repoPath, targetFiles),
       images: parseImageRequests(a.images)

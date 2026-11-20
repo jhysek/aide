@@ -74,7 +74,7 @@ describe('plan mode pipeline', () => {
       expect(child).toMatchObject({ repo: null, mode: 'implement', column: 'backlog' })
       const request = requests.find((r) => r.title === child.title)!
       if (['App', 'Workspace'].includes(child.title)) {
-        expect(child.dispatchPlan).toEqual({ summary: child.title, question: '', assignments: [{ repo: request.repo, newRepo: false, title: child.title, tier: request.tier, workerIndex: -1, review: request.review !== false, executor: 'worker', summary: child.title, instructions: '', acceptanceCriteria: [], targetFiles: [], referenceFiles: [], images: [] }] })
+        expect(child.dispatchPlan).toEqual({ summary: child.title, question: '', assignments: [{ repo: request.repo, newRepo: false, title: child.title, tier: request.tier, workerIndex: -1, review: request.review !== false, executor: 'worker', summary: child.title, instructions: '', acceptanceCriteria: [], verificationCommands: [], targetFiles: [], referenceFiles: [], images: [] }] })
       } else expect(child.dispatchPlan).toBeNull()
     }
     const events = repo.listRuns(task.id).flatMap((r) => repo.listRunEvents(r.id))

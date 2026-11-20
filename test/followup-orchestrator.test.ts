@@ -101,7 +101,7 @@ const roles = () => calls.map((c) => c.role)
 const workerCall = () => calls.find((c) => c.role === 'worker')!
 const preplannedTask = (tier: Tier = 'light') => repo.createTask({
   projectId: project.id, title: 'Preplanned edit', description: 'Edit README.md and verify the copy.',
-  dispatchPlan: { summary: 'Edit', question: '', assignments: [{ repo: '.', newRepo: false, title: 'Edit', tier, workerIndex: -1, review: false, executor: 'worker', summary: 'Edit', instructions: '', acceptanceCriteria: [], targetFiles: [], referenceFiles: [], images: [] }] }
+  dispatchPlan: { summary: 'Edit', question: '', assignments: [{ repo: '.', newRepo: false, title: 'Edit', tier, workerIndex: -1, review: false, executor: 'worker', summary: 'Edit', instructions: '', acceptanceCriteria: [], verificationCommands: [], targetFiles: [], referenceFiles: [], images: [] }] }
 })
 
 describe('orchestrator bypass', () => {

@@ -246,12 +246,15 @@ describe('workspace instructions', () => {
 
 describe('workspace tasks', () => {
   it.each([true, false])('finishes workspace edits without a reviewer (user skip: %s)', async (skipReview) => {
-    dispatchAnswer = { summary: 'Docs', assignments: [assignment(WORKSPACE_TARGET, { review: skipReview })] }
+    repo.updateProject(project.id, { settings: { ...project.settings, verifyCommands: { [WORKSPACE_TARGET]: 'touch configured-gate; exit 3' } } })
+    dispatchAnswer = { summary: 'Docs', assignments: [assignment(WORKSPACE_TARGET, { review: skipReview, verificationCommands: ['touch planned-gate; exit 3'] })] }
     const task = repo.createTask({ projectId: project.id, title: 'Docs', description: '', skipReview })
     startTask(task.id)
     await settle()
     expect(repo.getTask(task.id)).toMatchObject({ column: 'done', runState: 'idle', statusText: 'Workspace changes are in place (no AI review).' })
     expect(repo.listRuns(task.id).map((r) => r.role)).toEqual(['orchestrator', 'worker'])
+    expect(existsSync(join(root, 'configured-gate'))).toBe(false)
+    expect(existsSync(join(root, 'planned-gate'))).toBe(false)
     expect(existsSync(join(root, '.git'))).toBe(false)
   })
   it('does not expose project-root git initialization', () => {

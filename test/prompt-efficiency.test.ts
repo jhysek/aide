@@ -28,9 +28,11 @@ export function representativePrompts() {
 }
 
 function boilerplateChars(kind: 'orchestrator' | 'worker' | 'reviewer' | 'dispatcher' | 'planner', text: string): number {
+  // Compare the original boilerplate budget independently of the new required verification contract.
+  const comparable = text.replace(/\nverificationCommands: [^\n]*/g, '')
   const normalized = kind === 'planner'
-    ? text.replace(/\nCreating tasks:[\s\S]*?(?=\nIf blocked on a user decision)/, '')
-    : text
+    ? comparable.replace(/\nCreating tasks:[\s\S]*?(?=\nIf blocked on a user decision)/, '')
+    : comparable
   const variable = [
     task.title,
     task.description,
@@ -38,6 +40,12 @@ function boilerplateChars(kind: 'orchestrator' | 'worker' | 'reviewer' | 'dispat
     kind === 'reviewer' ? diff + workerSummary : ''
   ].reduce((sum, s) => sum + s.length, 0)
   return normalized.length - variable
+}
+
+// The historical fixture has no verification field; compare the shared schema contract.
+function schemaChars(schema: unknown): number {
+  return JSON.stringify(schema, (key, value) => key === 'verificationCommands' ? undefined
+    : key === 'required' && Array.isArray(value) ? value.filter((field) => field !== 'verificationCommands') : value).length
 }
 
 const baselinePath = `${__dirname}/fixtures/prompt-baseline.json`
@@ -69,8 +77,8 @@ it('reduces aIDE-controlled role boilerplate by at least 25% while retaining com
   // Schema & systemAppend boilerplate reductions.
   expect(toolsInstructions(false, { includeContract: false }).length).toBeLessThan(baseline.systemAppend.length * 0.75)
   expect(toolsInstructions(true, { includeContract: false })).toBe('')
-  expect(JSON.stringify(ORCHESTRATOR_SCHEMA).length).toBeLessThan(JSON.stringify(baseline.schemas.orchestrator).length)
-  expect(JSON.stringify(dispatchSchema()).length).toBeLessThan(JSON.stringify(baseline.schemas.dispatcher).length)
+  expect(schemaChars(ORCHESTRATOR_SCHEMA)).toBeLessThan(schemaChars(baseline.schemas.orchestrator))
+  expect(schemaChars(dispatchSchema())).toBeLessThan(schemaChars(baseline.schemas.dispatcher))
 
   // Semantic contract checks across roles.
   expect(prompts.worker).toContain('<needs_input>')
@@ -82,12 +90,14 @@ it('reduces aIDE-controlled role boilerplate by at least 25% while retaining com
 
   expect(prompts.orchestrator).toContain('"question"')
   expect(prompts.orchestrator).toContain('read-only')
+  expect(prompts.orchestrator).toContain('verificationCommands: 0-4 fast shell commands')
   expect(prompts.orchestrator).toContain('0: codex/gpt-5.5 [standard]')
   expect(prompts.orchestrator).toContain('1: claude/claude-sonnet-4-6 [standard]')
   expect(prompts.orchestrator).toContain('image generator')
 
   expect(prompts.dispatcher).toContain('"question"')
   expect(prompts.dispatcher).toContain('read-only')
+  expect(prompts.dispatcher).toContain('verificationCommands: 0-4 fast shell commands')
   expect(prompts.dispatcher).toContain('shared contracts')
   expect(prompts.dispatcher).toContain('0: codex/gpt-5.5 [standard]')
   expect(prompts.dispatcher).toContain('1: claude/claude-sonnet-4-6 [standard]')

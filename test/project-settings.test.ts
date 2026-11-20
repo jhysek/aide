@@ -10,6 +10,14 @@ import * as repo from '../src/main/repo'
 import { validateProjectSettings } from '../src/main/services/projectSettings'
 
 describe('validateProjectSettings', () => {
+  it('validates optional verification settings and keeps legacy gates enabled by default', () => {
+    expect(validateProjectSettings(DEFAULT_SETTINGS).verifyGates).toBeUndefined()
+    expect(validateProjectSettings({ ...DEFAULT_SETTINGS, verifyCommands: { app: 'npm test\n# comment' }, verifyGates: false }).verifyCommands)
+      .toEqual({ app: 'npm test\n# comment' })
+    expect(() => validateProjectSettings({ ...DEFAULT_SETTINGS, verifyGates: 'false' })).toThrow(/Invalid project settings/)
+    expect(() => validateProjectSettings({ ...DEFAULT_SETTINGS, verifyCommands: { app: ['npm test'] } })).toThrow(/Invalid project settings/)
+  })
+
   it('accepts gemini as a valid provider for roles and chatAgent', () => {
     const validated = validateProjectSettings({
       ...DEFAULT_SETTINGS,

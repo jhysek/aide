@@ -70,6 +70,10 @@ export interface ProjectSettings {
   hiddenRepos?: string[]
   /** Deploy commands keyed by repository path relative to the project. */
   deployCommands?: Record<string, string>
+  /** Newline-separated verification commands keyed by repository path; non-empty overrides stack defaults. */
+  verifyCommands?: Record<string, string>
+  /** Run deterministic checks before AI review. Undefined = enabled. */
+  verifyGates?: boolean
   /** Free-text descriptions keyed by repository path relative to the project ('.' = root). Shown to agents. */
   repoDescriptions?: Record<string, string>
   /** How many folder levels below the project folder are searched for git repos (1 = direct subfolders). Undefined = DEFAULT_REPO_SCAN_DEPTH. */
@@ -230,6 +234,7 @@ export interface RepoAssignment {
   summary: string
   instructions: string
   acceptanceCriteria: string[]
+  verificationCommands: string[]
   /** Files to create/edit with the intended change. */
   targetFiles: FileAnchor[]
   /** Existing files whose patterns to copy. */

@@ -1,0 +1,229 @@
+import { spawn } from 'node:child_process'
+import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { isAbsolute, join, relative, resolve } from 'node:path'
+import { terminalEnv } from '../env'
+import { git } from '../git/worktrees'
+
+export interface VerifyCommandResult {
+  command: string
+  source: 'settings' | 'plan' | 'default'
+  status: 'passed' | 'failed' | 'skipped' | 'timeout'
+  exitCode: number | null
+  durationMs: number
+  summary: string
+  /** Trimmed failure excerpt; empty on success. */
+  output: string
+}
+
+interface VerifyCommand {
+  command: string
+  source: VerifyCommandResult['source']
+  reason?: string
+}
+
+const quote = (s: string): string => `'${s.replace(/'/g, "'\\''")}'`
+
+/** Returns true only when this gate created a temporary, Git-ignored dependency link. */
+export async function prepareVerifyDependencies(worktree: string, repoPath: string): Promise<boolean> {
+  const target = join(worktree, 'node_modules')
+  if (existsSync(target) || !existsSync(join(repoPath, 'node_modules'))) return false
+  try {
+    await git(worktree, ['check-ignore', '-q', 'node_modules'])
+    symlinkSync(join(repoPath, 'node_modules'), target, 'dir')
+  } catch {
+    // Without an ignored link, Node defaults will report missing dependencies.
+    return false
+  }
+  try { await git(worktree, ['check-ignore', '-q', 'node_modules']) } catch {
+    // A directory-only ignore pattern may stop matching once the path is a symlink.
+    rmSync(target)
+    return false
+  }
+  return true
+}
+
+export function detectDefaultVerifyCommands(worktree: string, changedFiles: string[]): { command: string; reason?: string }[] {
+  const has = (file: string) => existsSync(join(worktree, file))
+  const commands: { command: string; reason?: string }[] = []
+  if (has('package.json')) {
+    try {
+      const pkg = JSON.parse(readFileSync(join(worktree, 'package.json'), 'utf8'))
+      const pm = has('pnpm-lock.yaml') ? 'pnpm' : has('yarn.lock') ? 'yarn' : has('bun.lock') || has('bun.lockb') ? 'bun' : 'npm'
+      const run = pm === 'npm' ? 'npm run -s' : pm === 'pnpm' ? 'pnpm -s run' : `${pm} run`
+      const reason = has('node_modules') ? undefined : 'dependencies not installed'
+      const add = (command: string) => commands.push({ command, ...(reason ? { reason } : {}) })
+      if (typeof pkg.scripts?.typecheck === 'string' && pkg.scripts.typecheck.trim()) add(`${run} typecheck`)
+      else if (has('tsconfig.json') && (pkg.dependencies?.typescript || pkg.devDependencies?.typescript)) {
+        // Refuse npm's automatic registry install when the local compiler is missing.
+        add(pm === 'npm' ? 'npm exec --no -- tsc --noEmit' : `${pm} exec tsc --noEmit`)
+      }
+      const test = pkg.scripts?.test
+      if (typeof test === 'string' && test.trim() && !/^\s*echo\s+(["'])Error: no test specified\1\s*&&\s*exit\s+1\s*;?\s*$/.test(test)) add(`${run} test`)
+    } catch {
+      // A malformed manifest must not prevent other stacks from being detected.
+    }
+  }
+  if (has('Cargo.toml')) commands.push({ command: 'cargo check --all-targets --quiet' })
+  if (has('go.mod')) commands.push({ command: 'go build ./... && go vet ./...' })
+  // Restrict file arguments to existing files inside the worktree and quote shell metacharacters.
+  const changed = changedFiles.filter((file) => {
+    const rel = relative(worktree, resolve(worktree, file))
+    return !isAbsolute(file) && rel !== '..' && !rel.startsWith('../') && !/[\x00-\x1f\x7f]/.test(file) && has(file)
+  })
+  if (has('pyproject.toml') || has('setup.py') || has('requirements.txt')) {
+    const files = changed.filter((file) => file.endsWith('.py'))
+    if (files.length) commands.push({ command: `python3 -m py_compile ${files.map((f) => quote(`./${f}`)).join(' ')}` })
+  }
+  if (has('Gemfile')) {
+    for (const file of changed.filter((file) => file.endsWith('.rb'))) commands.push({ command: `ruby -c ${quote(`./${file}`)}` })
+  }
+  if (has('Package.swift')) commands.push({ command: 'swift build' })
+  if (has('gradlew')) commands.push({ command: './gradlew -q assemble' })
+  if (has('pom.xml')) commands.push({ command: 'mvn -q -DskipTests compile' })
+  if (readdirSync(worktree).some((name) => /\.(sln|csproj)$/.test(name))) commands.push({ command: 'dotnet build --nologo -v q' })
+  if (has('mix.exs')) commands.push({ command: 'mix compile' })
+  if (has('pubspec.yaml')) {
+    const pubspec = readFileSync(join(worktree, 'pubspec.yaml'), 'utf8')
+    commands.push({ command: /^\s+flutter\s*:/m.test(pubspec) ? 'flutter analyze' : 'dart analyze' })
+  }
+  return commands
+}
+
+function clipExcerpt(text: string, limit: number): string {
+  if (text.length <= limit) return text
+  const marker = '\n…[truncated]…\n'
+  const head = Math.floor((limit - marker.length) / 2)
+  return `${text.slice(0, head)}${marker}${text.slice(-(limit - marker.length - head))}`
+}
+
+/** Relevant error lines with context, followed by the tail, retaining chronological order. */
+export function summarizeFailure(output: string): string {
+  const lines = output.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '').split(/\r?\n/)
+  const selected = new Set<number>()
+  for (let i = 0; i < lines.length; i++) {
+    if (/error|fail|panic|exception|✗|×|TS\d{4}|^\s*at /i.test(lines[i])) {
+      for (let j = Math.max(0, i - 1); j <= Math.min(lines.length - 1, i + 1); j++) selected.add(j)
+    }
+  }
+  for (let i = Math.max(0, lines.length - 40); i < lines.length; i++) selected.add(i)
+  const seen = new Set<string>()
+  const excerpt = [...selected].sort((a, b) => a - b).map((i) => lines[i]).filter((line) => {
+    if (seen.has(line)) return false
+    seen.add(line)
+    return true
+  }).join('\n').trim()
+  return clipExcerpt(excerpt, 3000)
+}
+
+/** Porcelain -z avoids quoting ambiguities (including spaces, renames and newlines). */
+function statusPaths(status: string): { path: string; untracked: boolean }[] {
+  const parts = status.split('\0')
+  const paths: { path: string; untracked: boolean }[] = []
+  for (let i = 0; i < parts.length; i++) {
+    if (!parts[i]) continue
+    const code = parts[i].slice(0, 2)
+    paths.push({ path: parts[i].slice(3), untracked: code === '??' })
+    if (/[RC]/.test(code)) paths.push({ path: parts[++i], untracked: false })
+  }
+  return paths
+}
+
+async function hygieneSnapshot(cwd: string): Promise<(() => Promise<void>) | undefined> {
+  let before: string
+  try { before = await git(cwd, ['status', '--porcelain=v1', '-z', '--untracked-files=all']) } catch { return undefined }
+  const original = statusPaths(before)
+  const untracked = new Set(original.filter((p) => p.untracked).map((p) => p.path))
+  const tracked = new Set((await git(cwd, ['ls-tree', '-r', '--name-only', '-z', 'HEAD'])).split('\0').filter(Boolean))
+  // Preserve any pre-existing dirty work and staging; the pipeline normally enters clean.
+  const staged = await git(cwd, ['diff', '--cached', '--binary', '--no-ext-diff', '--no-textconv'])
+  const unstaged = await git(cwd, ['diff', '--binary', '--no-ext-diff', '--no-textconv'])
+  return async () => {
+    const after = statusPaths(await git(cwd, ['status', '--porcelain=v1', '-z', '--untracked-files=all']))
+    const paths = [...new Set([...original, ...after].filter((p) => !p.untracked).map((p) => p.path))]
+    if (paths.length) {
+      await git(cwd, ['reset', '-q', 'HEAD', '--', ...paths])
+      const restore = paths.filter((path) => tracked.has(path))
+      if (restore.length) await git(cwd, ['checkout', '--', ...restore])
+    }
+    // Include gate-created files that were staged, and directories reported as untracked.
+    for (const { path } of [...after, ...statusPaths(await git(cwd, ['status', '--porcelain=v1', '-z', '--untracked-files=all']))]) {
+      if (!tracked.has(path) && !untracked.has(path)) {
+        rmSync(join(cwd, path), { recursive: true, force: true })
+      }
+    }
+    if (staged || unstaged) {
+      const dir = mkdtempSync(join(tmpdir(), 'aide-verify-'))
+      try {
+        const patch = join(dir, 'original.patch')
+        if (staged) {
+          writeFileSync(patch, staged)
+          await git(cwd, ['apply', '--index', patch])
+        }
+        if (unstaged) {
+          writeFileSync(patch, unstaged)
+          await git(cwd, ['apply', patch])
+        }
+      } finally { rmSync(dir, { recursive: true, force: true }) }
+    }
+  }
+}
+
+export async function runVerifyCommands(opts: {
+  cwd: string
+  commands: VerifyCommand[]
+  signal?: AbortSignal
+  onProgress?: (command: string) => void
+  /** Override only for runner tests. */
+  timeoutMs?: number
+}): Promise<VerifyCommandResult[]> {
+  const cleanup = await hygieneSnapshot(opts.cwd)
+  const results: VerifyCommandResult[] = []
+  const excerptLimit = Math.min(3000, Math.floor(8000 / Math.max(1, opts.commands.length)))
+  try {
+    for (const spec of opts.commands) {
+      opts.signal?.throwIfAborted()
+      opts.onProgress?.(spec.command)
+      if (spec.reason) {
+        results.push({ command: spec.command, source: spec.source, status: 'skipped', exitCode: null, durationMs: 0, summary: spec.reason, output: '' })
+        continue
+      }
+      const started = Date.now()
+      const result = await new Promise<VerifyCommandResult>((resolve) => {
+        const child = spawn(process.env.SHELL || '/bin/zsh', ['-c', spec.command], {
+          cwd: opts.cwd, env: { ...terminalEnv(), CI: '1' }, detached: true, stdio: ['ignore', 'pipe', 'pipe']
+        })
+        let output = Buffer.alloc(0)
+        let timedOut = false
+        let spawnError: Error | undefined
+        const retain = (chunk: Buffer) => { output = Buffer.concat([output, chunk]).subarray(-1024 * 1024) }
+        child.stdout.on('data', retain)
+        child.stderr.on('data', retain)
+        const kill = () => {
+          if (child.pid) {
+            try { process.kill(-child.pid, 'SIGKILL') } catch { child.kill('SIGKILL') }
+          }
+        }
+        const timeout = setTimeout(() => { timedOut = true; kill() }, opts.timeoutMs ?? 10 * 60 * 1000)
+        opts.signal?.addEventListener('abort', kill, { once: true })
+        if (opts.signal?.aborted) kill()
+        child.on('error', (error) => { spawnError = error })
+        child.on('close', (exitCode, signal) => {
+          clearTimeout(timeout)
+          opts.signal?.removeEventListener('abort', kill)
+          const status = timedOut ? 'timeout' : exitCode === 127 || (spawnError as NodeJS.ErrnoException)?.code === 'ENOENT'
+            ? 'skipped' : exitCode === 0 && !spawnError && !signal ? 'passed' : 'failed'
+          const excerpt = summarizeFailure(output.toString('utf8') || spawnError?.message || '')
+          const summary = status === 'passed' ? 'Passed' : status === 'skipped' ? 'not found' : timedOut
+            ? 'Timed out' : (excerpt.split('\n').find((line) => /error|fail|panic|exception|TS\d{4}/i.test(line)) || excerpt.split('\n').at(-1) || `Exited ${exitCode}${signal ? ` (${signal})` : ''}`).slice(0, 200)
+          resolve({ command: spec.command, source: spec.source, status, exitCode, durationMs: Date.now() - started, summary, output: status === 'passed' ? '' : clipExcerpt(excerpt, excerptLimit) })
+        })
+      })
+      opts.signal?.throwIfAborted()
+      results.push(result)
+    }
+    return results
+  } finally {
+    await cleanup?.()
+  }
+}
