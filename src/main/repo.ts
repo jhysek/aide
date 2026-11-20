@@ -11,6 +11,7 @@ import {
   type ChatMessage,
   type ChatStatus,
   type Column,
+  type DispatchPlan,
   type Project,
   type ProjectSettings,
   type Run,
@@ -106,7 +107,7 @@ export function removeProject(id: string): void {
 
 /** The JSON column may be null or garbage in old/damaged rows; always expose an array. */
 function normalizeTask(t: Task): Task {
-  return Array.isArray(t.attachments) ? t : { ...t, attachments: [] }
+  return { ...t, skipReview: !!t.skipReview, attachments: Array.isArray(t.attachments) ? t.attachments : [] }
 }
 
 export function listTasks(projectId: string): Task[] {
@@ -133,6 +134,8 @@ export interface NewTask {
   column?: Column
   repo?: string | null
   parentId?: string | null
+  skipReview?: boolean
+  dispatchPlan?: DispatchPlan | null
 }
 
 type DbOrTx = Pick<ReturnType<typeof getDb>, 'select' | 'update' | 'insert'>
@@ -162,8 +165,9 @@ function insertTask(input: NewTask, db: DbOrTx = getDb()): Task {
     statusText: null,
     order: topOrder(db, input.projectId, column), // new tasks go to the top
     repo: input.repo ?? null,
-    dispatchPlan: null,
+    dispatchPlan: input.dispatchPlan ?? null,
     parentId: input.parentId ?? null,
+    skipReview: input.skipReview ?? false,
     branch: null,
     worktreePath: null,
     appliedCommit: null,

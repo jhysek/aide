@@ -16,6 +16,7 @@ export function NewTaskDialog() {
   const [description, setDescription] = useState('')
   const [startNow, setStartNow] = useState(false)
   const [makePlan, setMakePlan] = useState(false)
+  const [noReview, setNoReview] = useState(false)
   const descRef = useRef<HTMLTextAreaElement>(null)
   const pending = usePendingImages()
   const drop = useImageDropHandlers(pending.add)
@@ -26,6 +27,7 @@ export function NewTaskDialog() {
       setTitle(prefill?.title ?? '')
       setDescription(prefill?.description ?? '')
       setMakePlan(prefill?.mode === 'plan')
+      setNoReview(false)
       set({ newTaskPrefill: null })
       pending.clear()
       setTimeout(() => descRef.current?.focus(), 30)
@@ -37,7 +39,7 @@ export function NewTaskDialog() {
     if (!project || (!title.trim() && !description.trim())) return
     try {
       const images = await pending.toUploads()
-      const task = await window.aide.tasks.create({ projectId: project.id, title: title.trim(), description: description.trim(), images, mode: makePlan ? 'plan' : 'implement' })
+      const task = await window.aide.tasks.create({ projectId: project.id, title: title.trim(), description: description.trim(), images, mode: makePlan ? 'plan' : 'implement', skipReview: !makePlan && noReview })
       close()
       if (startNow) void window.aide.tasks.start(task.id)
     } catch (e) {
@@ -84,6 +86,12 @@ export function NewTaskDialog() {
               <input type="checkbox" role="switch" checked={makePlan} onChange={(e) => setMakePlan(e.target.checked)} className="accent-[#8b7bff]" />
               Make plan
             </label>
+            {!makePlan && (
+              <label className="flex items-center gap-2 text-[12px] text-muted" title="Skip the AI reviewer — the worker's result goes straight to Review. Good for simple tasks.">
+                <input type="checkbox" checked={noReview} onChange={(e) => setNoReview(e.target.checked)} className="accent-[#8b7bff]" />
+                No AI review
+              </label>
+            )}
             <label className="flex items-center gap-2 text-[12px] text-muted">
               <input type="checkbox" checked={startNow} onChange={(e) => setStartNow(e.target.checked)} className="accent-[#8b7bff]" />
               Start agents right away

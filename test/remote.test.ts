@@ -97,6 +97,7 @@ describe('remote allowlist and authorization', () => {
   it.each([
     ['tasks.list', { projectId: 3 }],
     ['tasks.list', { projectId: 'p', extra: true }],
+    ['tasks.create', { projectId: 'p', title: 'Simple', description: '', skipReview: 'true' }],
     ['projects.list', { anything: 1 }],
     ['tasks.update', { projectId: 'p', taskId: 't', patch: { column: 'done' } }],
     ['tasks.start', { projectId: 'p', taskId: 't', opts: { workerIndex: -1 } }],
@@ -350,11 +351,12 @@ describe('persistent commands and shared services', () => {
     expect(repo.getProject(project.id).settings).toMatchObject({ repoScanDepth: 2, repos: [], hiddenRepos: ['apps/web'] })
   })
   it('creates once, stores its result across restart and rejects command id reuse', async () => {
-    const request = { ...input(), images: [image] }
+    const request = { ...input(), images: [image], skipReview: true }
     const first = await call('tasks.create', request, 'create')
-    expect(first).toMatchObject({ ok: true, result: { projectId: project.id, attachments: [{ mimeType: 'image/png' }] } })
+    expect(first).toMatchObject({ ok: true, result: { projectId: project.id, skipReview: true, attachments: [{ mimeType: 'image/png' }] } })
     expect(await call('tasks.create', request, 'create')).toEqual(first)
     expect(repo.listTasks(project.id)).toHaveLength(1)
+    expect(repo.listTasks(project.id)[0].skipReview).toBe(true)
     expect(await call('tasks.create', { ...request, title: 'Different' }, 'create')).toMatchObject({ error: { code: 'conflict' } })
     expect(await call('tasks.create', { ...request, images: [{ ...image, data: new Uint8Array([3]) }] }, 'create')).toMatchObject({ error: { code: 'conflict' } })
     getDb().update(schema.remoteCommands).set({ completedAt: Date.now() - 30 * 24 * 60 * 60 * 1000 }).run()

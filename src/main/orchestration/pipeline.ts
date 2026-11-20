@@ -713,6 +713,7 @@ async function runPipeline(ctl: Control, taskId: string, opts: StartOptions): Pr
     let sessionId: string | null = null
     let imageRequests: ImageRequest[] = []
     let planInstructions: string | undefined
+    let reviewEnabled = !task.skipReview
 
     const previous = lastWorker(taskId, workers)
     // A follow-up prompt is planned by the orchestrator first; only conflict resolution goes straight to a worker.
@@ -741,7 +742,8 @@ async function runPipeline(ctl: Control, taskId: string, opts: StartOptions): Pr
       sessionId = previous.sessionId
       workerTurnPromptFor = (m) => humanFeedbackPrompt(task, opts.feedback ?? '', { applied: wasApplied, resumed: !!previous.sessionId && !m.fresh }, opts.feedbackImages, repoCtx, repoDesc, null, m)
     } else if (dispatched) {
-      worker = pickWorker(workers, dispatched.tier, dispatched.workerIndex).worker
+      worker = dispatched.executor === 'orchestrator' ? agents.orchestrator : pickWorker(workers, dispatched.tier, dispatched.workerIndex).worker
+      reviewEnabled = !task.skipReview && dispatched.review !== false
       workerTurnPromptFor = (m) => workerPrompt(task, dispatched, opts.feedback, opts.feedbackImages, repoCtx, repoDesc, m)
       imageRequests = dispatched.images
       planInstructions = dispatched.instructions
@@ -776,14 +778,16 @@ async function runPipeline(ctl: Control, taskId: string, opts: StartOptions): Pr
         finishNeedsInput(taskId, `${plan.question}${pending}`)
         return
       }
-      const pick = pickWorker(workers, plan.tier, plan.workerIndex)
-      worker = pick.worker
+      // Start direct execution fresh: provider resumes are not verified to drop read-only planning restrictions.
+      worker = plan.executor === 'orchestrator' ? agents.orchestrator : pickWorker(workers, plan.tier, plan.workerIndex).worker
+      reviewEnabled = !task.skipReview && plan.review !== false
       repo.addRunEvent(repo.listRuns(taskId).at(-1)!.id, taskId, {
         type: 'system',
-        text: `Plan: ${plan.summary}\nTier: ${plan.tier} → ${label(worker)}`
+        text: `Plan: ${plan.summary}${reviewEnabled ? '' : ' · no AI review'}\n${plan.executor === 'orchestrator' ? `Executor: orchestrator (${label(agents.orchestrator)})` : `Tier: ${plan.tier} → ${label(worker)}`}`
       })
       if (isFollowUp) noteShown = true
       if (isFollowUp && previous) {
+        // Reuse only a writable worker session; planning sessions retain read-only context.
         if (previous.sessionId && agentKey(previous.worker) === agentKey(worker)) sessionId = previous.sessionId
         const resumed = !!sessionId
         workerTurnPromptFor = (m) => humanFeedbackPrompt(task, opts.feedback ?? '', { applied: wasApplied, resumed: resumed && !m.fresh }, opts.feedbackImages, repoCtx, repoDesc, plan, m)
@@ -819,7 +823,7 @@ async function runPipeline(ctl: Control, taskId: string, opts: StartOptions): Pr
     const bootstrapFor = (m: PromptMode) =>
       `${workerPrompt(
         task,
-        planInstructions ? { tier: 'standard', workerIndex: 0, summary: '', instructions: planInstructions, images: [], question: '' } : null,
+        planInstructions ? { tier: 'standard', workerIndex: 0, review: true, executor: 'worker', summary: '', instructions: planInstructions, images: [], question: '' } : null,
         opts.feedback,
         opts.feedbackImages,
         repoCtx,
@@ -878,6 +882,15 @@ async function runPipeline(ctl: Control, taskId: string, opts: StartOptions): Pr
       const captured = isWorkspace ? undefined : await captureReviewContext(repoPath, cwd, previousReview, findings)
       if (captured && !captured.files.length) {
         finishWaiting(taskId, 'Worker finished without changing any files.')
+        return
+      }
+      if (!reviewEnabled) {
+        if (isWorkspace) {
+          repo.updateTask(taskId, { column: 'done', runState: 'idle', statusText: 'Workspace changes are in place (no AI review).' })
+        } else {
+          const summary = res.finalText.trim().split('\n')[0]
+          finishWaiting(taskId, (summary ? `Finished without AI review: ${summary}` : 'Finished without AI review.').slice(0, 200))
+        }
         return
       }
       const changedFiles = isWorkspace ? workspaceChangedFiles(res.finalText, project.path, repoCtx?.others ?? []) : undefined
@@ -1132,7 +1145,7 @@ async function dispatchTask(
     note(`Prepared new repository ${path} (local only, no remote)`)
   }
   const describe = (a: DispatchPlan['assignments'][number], worker: AgentConfig) =>
-    `${a.repo}${a.newRepo ? ' (new)' : ''}: ${a.summary || a.title} (tier: ${a.tier} → ${label(worker)})`
+    `${a.repo}${a.newRepo ? ' (new)' : ''}: ${a.summary || a.title} (${a.executor === 'orchestrator' ? `Executor: orchestrator (${label(agents.orchestrator)})` : `tier: ${a.tier} → ${label(worker)}`}${task.skipReview || a.review === false ? ' · no AI review' : ''})`
 
   if (plan.assignments.length === 1) {
     const a = plan.assignments[0]
@@ -1141,7 +1154,7 @@ async function dispatchTask(
     return {
       split: false,
       task: repo.updateTask(task.id, { repo: a.repo, dispatchPlan: null }),
-      plan: { tier: a.tier, workerIndex: a.workerIndex, summary: a.summary, instructions: a.instructions, images: parseImageRequests(a.images), question: '' },
+      plan: { tier: a.tier, workerIndex: a.workerIndex, review: a.review !== false, executor: a.executor === 'orchestrator' ? 'orchestrator' : 'worker', summary: a.summary, instructions: a.instructions, images: parseImageRequests(a.images), question: '' },
       created: a.newRepo
     }
   }
@@ -1157,16 +1170,18 @@ async function dispatchTask(
       description: repoTaskDescription(task, a, others),
       column: 'in_progress' as const,
       repo: a.repo,
-      parentId: task.id
+      parentId: task.id,
+      skipReview: task.skipReview,
+      // Instructions already live in the child description, including on fresh-session fallbacks.
+      dispatchPlan: { summary: a.summary, assignments: [{ ...a, newRepo: false, instructions: '' }], question: '' }
     }
   })
   const children = repo.splitTask(task.id, inputs, `Split into ${inputs.length} repository tasks: ${plan.assignments.map((a) => `${a.repo}${a.newRepo ? ' (new)' : ''}`).join(', ')}`.slice(0, 300))
   note(`Plan: ${plan.summary}\nSplit into ${children.length} tasks, one per repository:\n${lines.join('\n')}`)
   // The workers run side by side, each in its own repo worktree.
-  for (const [i, c] of children.entries()) {
+  for (const c of children) {
     if (task.attachments.length) repo.updateTask(c.id, { attachments: copyAttachments(c.id, task.attachments) })
-    const a = plan.assignments[i]
-    startTask(c.id, { workerIndex: pickWorker(workers, a.tier, a.workerIndex).index, imageRequests: parseImageRequests(a.images) })
+    startTask(c.id)
   }
   return { split: true }
 }
@@ -1284,13 +1299,13 @@ function finishNeedsInput(taskId: string, question: string): void {
 export function parsePlan(res: Pick<AgentResult, 'structured' | 'finalText'>): OrchestratorPlan {
   const s = (res.structured ?? tryJson(res.finalText)) as Partial<OrchestratorPlan> | null
   const question = typeof s?.question === 'string' ? s.question.trim() : ''
-  if (question) return { tier: 'standard', workerIndex: -1, summary: '', instructions: '', images: [], question }
+  if (question) return { tier: 'standard', workerIndex: -1, review: true, executor: 'worker', summary: '', instructions: '', images: [], question }
   if (!s || typeof s.instructions !== 'string') {
     // Fall back to a standard worker with the raw orchestrator answer as the plan.
-    return { tier: 'standard', workerIndex: -1, summary: 'Orchestrator returned no structured plan', instructions: res.finalText, images: [], question: '' }
+    return { tier: 'standard', workerIndex: -1, review: true, executor: 'worker', summary: 'Orchestrator returned no structured plan', instructions: res.finalText, images: [], question: '' }
   }
   const tier = TIERS.some((t) => t.id === s.tier) ? (s.tier as Tier) : 'standard'
-  return { tier, workerIndex: Number(s.workerIndex ?? -1), summary: s.summary ?? '', instructions: s.instructions, images: parseImageRequests(s.images), question: '' }
+  return { tier, workerIndex: Number(s.workerIndex ?? -1), review: s.review !== false, executor: s.executor === 'orchestrator' ? 'orchestrator' : 'worker', summary: s.summary ?? '', instructions: s.instructions, images: parseImageRequests(s.images), question: '' }
 }
 
 export function parseReview(res: Pick<AgentResult, 'structured' | 'finalText'>): ReviewResult {

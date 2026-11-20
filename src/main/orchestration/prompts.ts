@@ -44,23 +44,30 @@ export function parseImageRequests(value: unknown): ImageRequest[] {
 const IMAGE_PLANNING =
   'Images: an image generator runs before the worker. List needed PNG/JPG/WebP bitmaps in "images" (worktree-relative path + subject, style, size/aspect, transparency prompt); [] if none, no SVG/code-drawn graphics. Workspace paths must stay outside repos.'
 
+const COST_PLANNING =
+  'Cost: executor "orchestrator" only for tiny, fully understood edits already located, when doing them costs less than delegation; you then run with write access. Otherwise executor "worker", cheapest capable tier (e.g. trivial/Haiku), first matching worker. Set review false for trivial, low-risk changes (typos, copy, mechanical edits) where AI review adds no value; true otherwise.'
+
 export const ORCHESTRATOR_SCHEMA = {
   type: 'object',
   properties: {
     tier: { type: 'string', enum: TIERS.map((t) => t.id) },
     workerIndex: { type: 'integer', minimum: 0 },
+    review: { type: 'boolean' },
+    executor: { type: 'string', enum: ['worker', 'orchestrator'] },
     summary: { type: 'string' },
     instructions: { type: 'string' },
     images: IMAGE_REQUESTS_SCHEMA,
     question: { type: 'string' }
   },
-  required: ['tier', 'workerIndex', 'summary', 'instructions', 'images', 'question'],
+  required: ['tier', 'workerIndex', 'review', 'executor', 'summary', 'instructions', 'images', 'question'],
   additionalProperties: false
 } as const
 
 export interface OrchestratorPlan {
   tier: Tier
   workerIndex: number
+  review: boolean
+  executor: 'worker' | 'orchestrator'
   summary: string
   instructions: string
   images: ImageRequest[]
@@ -272,7 +279,7 @@ Tiers:
 ${formatTiers()}
 Workers (original indexes, priority order):
 ${formatRoster(workers)}
-Pick the cheapest matching tier and its first worker unless another clearly fits better.
+${COST_PLANNING}${task.skipReview ? '\nAI review is disabled by the user; review is ignored.' : ''}
 Instructions: state decisions, paths, shared contracts, edge cases, risks and verification commands without restating the request.
 ${IMAGE_PLANNING}
 ${ORCHESTRATOR_ASK}`
@@ -320,7 +327,7 @@ export function workerPrompt(
   return `${intro}
 ${repoBlock(repoCtx)}
 ${taskBlock(task, feedback)}${descriptionFor(repoDescription, mode)}${followup(feedback, feedbackImages)}
-${plan ? `\n<plan from="orchestrator">\n${plan.instructions}\n</plan>\n` : ''}${contextGuidance(mode)}
+${plan?.instructions.trim() ? `\n<plan from="orchestrator">\n${plan.instructions}\n</plan>\n` : ''}${contextGuidance(mode)}
 ${WORKER_ASK}
 Reply with concise evidence of changes and verification.`
 }
@@ -473,11 +480,13 @@ export function dispatchSchema() {
             title: { type: 'string' },
             tier: { type: 'string', enum: TIERS.map((t) => t.id) },
             workerIndex: { type: 'integer', minimum: 0 },
+            review: { type: 'boolean' },
+            executor: { type: 'string', enum: ['worker', 'orchestrator'] },
             summary: { type: 'string' },
             instructions: { type: 'string' },
             images: IMAGE_REQUESTS_SCHEMA
           },
-          required: ['repo', 'newRepo', 'title', 'tier', 'workerIndex', 'summary', 'instructions', 'images'],
+          required: ['repo', 'newRepo', 'title', 'tier', 'workerIndex', 'review', 'executor', 'summary', 'instructions', 'images'],
           additionalProperties: false
         }
       },
@@ -506,7 +515,8 @@ Use "repo": "${WORKSPACE_TARGET}" (newRepo:false) for loose workspace files outs
 Inspect candidates read-only via ${mode?.tools ? 'project_overview, project_instructions and selective repository_info' : 'repository descriptions, project instructions, README, manifests and code'}.
 ${taskBlock(task, feedback)}${followup(feedback, feedbackImages)}${contextGuidance(mode)}
 
-Each assignment becomes an independent task/worktree (workers never share conversations). Pick cheapest matching tier, then first worker by original index/priority unless another clearly fits better.
+Each assignment becomes an independent task/worktree (workers never share conversations).
+${COST_PLANNING}${task.skipReview ? '\nAI review is disabled by the user; review is ignored.' : ''}
 Tiers:
 ${formatTiers()}
 Workers:
@@ -589,6 +599,8 @@ export function parseDispatch(
       title: typeof a.title === 'string' ? a.title : '',
       tier: TIERS.some((t) => t.id === a.tier) ? (a.tier as Tier) : 'standard',
       workerIndex: Number(a.workerIndex ?? -1),
+      review: a.review !== false,
+      executor: a.executor === 'orchestrator' ? 'orchestrator' : 'worker',
       summary: typeof a.summary === 'string' ? a.summary : '',
       instructions: a.instructions,
       images: parseImageRequests(a.images)

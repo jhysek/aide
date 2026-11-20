@@ -106,7 +106,7 @@ async function settle(): Promise<Task[]> {
 
 const assignment = (repoPath: string, extra: Partial<RepoAssignment> = {}): RepoAssignment => ({
   repo: repoPath, newRepo: false, title: `Change ${repoPath}`, tier: 'standard', workerIndex: 1, summary: `edit ${repoPath}`,
-  instructions: `Edit ${repoPath}; the endpoint is GET /hello`, images: [], ...extra
+  instructions: `Edit ${repoPath}; the endpoint is GET /hello`, images: [], review: true, executor: 'worker', ...extra
 })
 
 describe('task targets', () => {
@@ -141,6 +141,14 @@ describe('task targets', () => {
 })
 
 describe('parseDispatch', () => {
+  it('defaults old assignments to reviewed workers and parses cost choices strictly', () => {
+    const parse = (extra: Record<string, unknown>) => parseDispatch({
+      structured: { assignments: [{ repo: 'api', instructions: 'Edit copy', ...extra }] }, finalText: ''
+    }, ['api']).assignments[0]
+    expect(parse({})).toMatchObject({ review: true, executor: 'worker' })
+    expect(parse({ review: false, executor: 'orchestrator' })).toMatchObject({ review: false, executor: 'orchestrator' })
+    expect(parse({ review: 0, executor: 'invalid' })).toMatchObject({ review: true, executor: 'worker' })
+  })
   it('accepts workspace files only for a plain project folder and never as a new repo', () => {
     const parse = (path: string | undefined, newRepo = false, repos = ['api', 'web']) => parseDispatch({
       structured: { assignments: [assignment(WORKSPACE_TARGET, { newRepo })] }, finalText: ''
@@ -235,6 +243,15 @@ describe('workspace instructions', () => {
 })
 
 describe('workspace tasks', () => {
+  it.each([true, false])('finishes workspace edits without a reviewer (user skip: %s)', async (skipReview) => {
+    dispatchAnswer = { summary: 'Docs', assignments: [assignment(WORKSPACE_TARGET, { review: skipReview })] }
+    const task = repo.createTask({ projectId: project.id, title: 'Docs', description: '', skipReview })
+    startTask(task.id)
+    await settle()
+    expect(repo.getTask(task.id)).toMatchObject({ column: 'done', runState: 'idle', statusText: 'Workspace changes are in place (no AI review).' })
+    expect(repo.listRuns(task.id).map((r) => r.role)).toEqual(['orchestrator', 'worker'])
+    expect(existsSync(join(root, '.git'))).toBe(false)
+  })
   it('does not expose project-root git initialization', () => {
     expect(projectService).not.toHaveProperty('initGit')
     expect(IPC).not.toHaveProperty('projectsInitGit')
@@ -321,6 +338,41 @@ describe('workspace tasks', () => {
 })
 
 describe('multi-repo pipeline', () => {
+  it('persists the parent review opt-out on split children and their follow-ups', async () => {
+    dispatchAnswer = { summary: 'Both', assignments: [assignment('api'), assignment('web')] }
+    const parent = repo.createTask({ projectId: project.id, title: 'Simple edits', description: '', skipReview: true })
+    startTask(parent.id)
+    const children = (await settle()).filter((t) => t.parentId === parent.id)
+    expect(children).toHaveLength(2)
+    for (const child of children) {
+      expect(child).toMatchObject({ skipReview: true, column: 'review', runState: 'waiting' })
+      expect(repo.listRuns(child.id).map((r) => r.role)).toEqual(['worker'])
+    }
+    startTask(children[0].id, { feedback: 'Another simple edit' })
+    await settle()
+    expect(repo.getTask(children[0].id)).toMatchObject({ skipReview: true, column: 'review', runState: 'waiting' })
+    expect(repo.listRuns(children[0].id).some((r) => r.role === 'reviewer')).toBe(false)
+  })
+
+  it.each([undefined, 'Implement a larger API change'])('honors split assignment choices for one run and replans review on retry/follow-up (%s)', async (feedback) => {
+    dispatchAnswer = { summary: 'Both', assignments: [assignment('api', { review: false, executor: 'orchestrator' }), assignment('web')] }
+    const parent = repo.createTask({ projectId: project.id, title: 'Simple API, larger web change', description: '' })
+    startTask(parent.id)
+    const children = (await settle()).filter((t) => t.parentId === parent.id)
+    const api = children.find((t) => t.repo === 'api')!
+    const web = children.find((t) => t.repo === 'web')!
+    expect(api).toMatchObject({ skipReview: false, column: 'review', runState: 'waiting' })
+    expect(repo.listRuns(api.id).map((r) => [r.role, r.model])).toEqual([['worker', project.settings.agents.orchestrator.model]])
+    expect(web.skipReview).toBe(false)
+    expect(repo.listRuns(web.id).map((r) => r.role)).toEqual(['worker', 'reviewer'])
+    // The next plan can request review; only the user's opt-out survives across runs.
+    startTask(api.id, { feedback })
+    await settle()
+    expect(repo.listRuns(api.id).map((r) => r.role)).toEqual(['worker', 'orchestrator', 'worker', 'reviewer'])
+    const replanning = calls.find((c) => (c.jsonSchema as any)?.properties?.tier)!
+    expect(replanning.prompt).not.toContain('AI review is disabled by the user')
+    expect(repo.getTask(api.id)).toMatchObject({ skipReview: false, column: 'review', runState: 'waiting' })
+  })
   it('creates, reviews, applies and follows up a new app using only its own history', async () => {
     const heads = ['api', 'web'].map((name) => sh(join(root, name), 'rev-parse', 'HEAD'))
     dispatchAnswer = { summary: 'New app', assignments: [assignment('mobile', { newRepo: true })] }
@@ -538,9 +590,40 @@ describe('multi-repo pipeline', () => {
     // Workers went straight to the chosen worker (no second orchestrator) and saw the project folder's AGENTS.md.
     const workerCalls = calls.filter((c) => !c.readOnly)
     expect(workerCalls).toHaveLength(2)
+    for (const child of children) {
+      const prompt = workerCalls.find((c) => c.cwd === child.worktreePath)!.prompt
+      expect(prompt.split(assignment(child.repo!).instructions)).toHaveLength(2)
+      expect(prompt).not.toContain('<plan from="orchestrator">')
+    }
     const models = repo.listRuns(children[1].id).map((r) => [r.role, r.model])
     expect(models).toEqual([['worker', project.settings.agents.workers[3].model], ['reviewer', project.settings.agents.reviewer.model]])
     expect(workerCalls.every((c) => c.systemAppend?.includes('api = server, web = frontend'))).toBe(true)
+  })
+
+  it('includes split instructions once when a fix round starts a fresh worker session', async () => {
+    const apiAssignment = assignment('api')
+    dispatchAnswer = { summary: 'Both repos', assignments: [apiAssignment, assignment('web', { review: false })] }
+    reviewAnswer = { verdict: 'changes', summary: 'Adjust the result', comments: ['Add the missing check'] }
+    let apiAttempts = 0
+    workerAction = (opts) => {
+      writeFileSync(join(opts.cwd, 'change.txt'), `worker run ${calls.length}\n`)
+      if (opts.cwd.startsWith(join(root, 'api')) && ++apiAttempts === 2) {
+        reviewAnswer = { verdict: 'approve', summary: 'fine', comments: [] }
+      }
+      return { ...ok(null, 'done'), sessionId: null }
+    }
+    const parent = repo.createTask({ projectId: project.id, title: 'Update both repos', description: '' })
+    startTask(parent.id)
+    const api = (await settle()).find((t) => t.parentId === parent.id && t.repo === 'api')!
+    expect(api).toMatchObject({ column: 'review', runState: 'waiting' })
+    const workers = calls.filter((c) => c.cwd === api.worktreePath && !c.readOnly)
+    expect(workers).toHaveLength(2)
+    for (const worker of workers) {
+      expect(worker.resumeSessionId).toBeFalsy()
+      expect(worker.prompt.split(apiAssignment.instructions)).toHaveLength(2)
+      expect(worker.prompt).not.toContain('<plan from="orchestrator">')
+    }
+    expect(workers[1].prompt).toContain('Add the missing check')
   })
 
   it('generates requested images in each split child before starting its worker', async () => {

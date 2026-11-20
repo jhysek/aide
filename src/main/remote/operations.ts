@@ -236,7 +236,7 @@ export const operations: Readonly<Record<string, Operation>> = Object.freeze({
     if (!row) throw new ServiceError('not_found', 'Command not found.')
     if (row.projectId) requireProject(device, row.projectId)
   }),
-  'tasks.create': operation('mutation', v.object({ ...project, title: v.string(200), description: v.string(100_000), images: v.optional(v.images), mode: v.optional(v.enumeration(['implement', 'plan'] as const)) }), (p) => tasks.create(p)),
+  'tasks.create': operation('mutation', v.object({ ...project, title: v.string(200), description: v.string(100_000), images: v.optional(v.images), mode: v.optional(v.enumeration(['implement', 'plan'] as const)), skipReview: v.optional(v.boolean) }), (p) => tasks.create(p)),
   'tasks.update': operation('mutation', v.object({ ...task, patch: v.object({ title: v.optional(v.string(200)), description: v.optional(v.string(100_000)) }) }), (p) => tasks.update(p.taskId, p.patch)),
   'tasks.move': operation('mutation', v.object({ ...task, column: columns, orderedIds: v.array(v.id, 10_000) }), (p) => tasks.move(p.taskId, p.column, p.orderedIds)),
   'tasks.start': operation('mutation', v.object({ ...task, opts: v.optional(v.object({ workerIndex: v.optional(v.integer) })) }), (p) => tasks.start(p.taskId, p.opts)),

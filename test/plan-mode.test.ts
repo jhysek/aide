@@ -50,7 +50,7 @@ const create = () => repo.createTask({ projectId: project.id, title: 'Dark mode'
 
 describe('plan mode pipeline', () => {
   it('runs one read-only orchestrator, saves Markdown, and never creates worktrees or implementation runs', async () => {
-    const task = create()
+    const task = repo.updateTask(create().id, { skipReview: true })
     startTask(task.id)
     const saved = await wait(task)
     expect(calls).toHaveLength(1)

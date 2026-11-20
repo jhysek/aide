@@ -82,7 +82,7 @@ describe('image plan contract', () => {
     expect(prompt).toContain('copy the generated file')
     expect(prompt).toContain('Do not edit any other files')
     expect(prompt).toContain('do not fake bitmaps')
-    const desc = repoTaskDescription(task, { repo: 'web', newRepo: false, title: 'Page', tier: 'light', workerIndex: 0, summary: '', instructions: 'Build it', images: requests }, [])
+    const desc = repoTaskDescription(task, { repo: 'web', newRepo: false, title: 'Page', tier: 'light', workerIndex: 0, review: true, executor: 'worker', summary: '', instructions: 'Build it', images: requests }, [])
     for (const image of requests) expect(desc).toContain(`${image.path}: ${image.prompt}`)
     expect(generatedImagesBlock(requests, [requests[0].path])).toContain('Missing requested images')
   })

@@ -8,7 +8,7 @@ import { DEFAULT_SETTINGS, type Task, type AgentConfig, type Project } from '../
 
 const task = { id: 'fixture-task', projectId: 'p', title: 'Implement audit records', description: 'Persist an audit record for every completed export. Preserve the complete request and shared API contract: {id:string, timestamp:number, result:"ok"|"failed"}. Verify failure handling and ordering.', attachments: [], mode: 'implement' } as unknown as Task
 const workers: AgentConfig[] = [{ provider: 'codex', model: 'gpt-5.5', tier: 'standard' }, { provider: 'claude', model: 'claude-sonnet-4-6', tier: 'standard' }]
-const plan = { tier: 'standard' as const, workerIndex: 0, summary: 'Audit exports', instructions: 'Update src/export.ts and test/export.test.ts. Persist {id:string, timestamp:number, result:"ok"|"failed"} in order; test both success and failure.', images: [], question: '' }
+const plan = { tier: 'standard' as const, workerIndex: 0, review: true, executor: 'worker' as const, summary: 'Audit exports', instructions: 'Update src/export.ts and test/export.test.ts. Persist {id:string, timestamp:number, result:"ok"|"failed"} in order; test both success and failure.', images: [], question: '' }
 const ctx = { repo: 'application', branch: 'aide/fixture', others: ['mobile-react'] }
 const mode = { tools: true }
 const project = { id: 'p', path: '/fixture', name: 'Fixture', settings: DEFAULT_SETTINGS } as Project

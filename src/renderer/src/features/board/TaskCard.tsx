@@ -67,6 +67,7 @@ export const TaskCardView = forwardRef<
 
       <div className="mt-2.5 flex items-center gap-2 text-[11px] text-faint">
         {task.mode === 'plan' && <span className="flex items-center gap-1 rounded bg-accent/15 px-1.5 py-0.5 text-accent"><FileText size={11} /> Plan</span>}
+        {task.mode !== 'plan' && task.skipReview && <span className="shrink-0 rounded bg-muted/10 px-1.5 py-0.5 text-muted">No AI review</span>}
         {task.runState !== 'idle' && <RunStateBadge state={task.runState} />}
         {task.repo && task.repo !== '.' && (
           <span className="flex shrink-0 items-center gap-1 font-mono" title={task.repo === WORKSPACE_TARGET ? 'Workspace files outside repositories' : `Repository: ${task.repo}`}>

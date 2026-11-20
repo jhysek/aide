@@ -26,6 +26,7 @@ export function initDb(userDataDir: string): DB {
   if (!cols.some((c) => c.name === 'repo')) sqlite.exec('ALTER TABLE tasks ADD COLUMN repo TEXT')
   if (!cols.some((c) => c.name === 'dispatch_plan')) sqlite.exec('ALTER TABLE tasks ADD COLUMN dispatch_plan TEXT')
   if (!cols.some((c) => c.name === 'parent_id')) sqlite.exec('ALTER TABLE tasks ADD COLUMN parent_id TEXT')
+  if (!cols.some((c) => c.name === 'skip_review')) sqlite.exec('ALTER TABLE tasks ADD COLUMN skip_review INTEGER NOT NULL DEFAULT 0')
   if (!cols.some((c) => c.name === 'mode')) sqlite.exec("ALTER TABLE tasks ADD COLUMN mode TEXT NOT NULL DEFAULT 'implement'")
   if (!cols.some((c) => c.name === 'document_path')) sqlite.exec('ALTER TABLE tasks ADD COLUMN document_path TEXT')
   // One-off: Done is sorted newest first by `order`; renumber existing Done tasks that way.

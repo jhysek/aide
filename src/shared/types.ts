@@ -215,6 +215,8 @@ export interface RepoAssignment {
   title: string
   tier: Tier
   workerIndex: number
+  review: boolean
+  executor: 'worker' | 'orchestrator'
   summary: string
   instructions: string
   images: ImageRequest[]
@@ -248,6 +250,8 @@ export interface Task {
   dispatchPlan: DispatchPlan | null
   /** Set on tasks the orchestrator split off from a multi-repo task. */
   parentId: string | null
+  /** Skip the AI reviewer; repository changes still wait for human review. */
+  skipReview: boolean
   branch: string | null
   worktreePath: string | null
   /** Set once the worktree changes were applied to the main branch. */

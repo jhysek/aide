@@ -13,8 +13,8 @@ import { initDb, getDb } from '../src/main/db'
 import * as repo from '../src/main/repo'
 import { getAdapter } from '../src/main/agents/registry'
 import { initAttachments } from '../src/main/attachments'
-import { isRunning, startTask } from '../src/main/orchestration/pipeline'
-import { orchestratorPrompt } from '../src/main/orchestration/prompts'
+import { isRunning, parsePlan, startTask } from '../src/main/orchestration/pipeline'
+import { dispatchSchema, ORCHESTRATOR_SCHEMA, orchestratorPrompt } from '../src/main/orchestration/prompts'
 
 const sh = (cwd: string, ...args: string[]) => execFileSync('git', args, { cwd, encoding: 'utf8' }).trim()
 const ok = (structured: unknown, finalText = ''): AgentResult => ({ exitCode: 0, sessionId: 's', finalText, structured, isError: false, cancelled: false })
@@ -25,6 +25,7 @@ let calls: { role: string; prompt: string; resume: string | null | undefined }[]
 let plan: Record<string, unknown>
 let n: number
 let workerText = 'done'
+let workerOptions: AgentRunOptions[]
 
 beforeEach(() => {
   vi.clearAllMocks()
@@ -41,6 +42,7 @@ beforeEach(() => {
   sh(root, 'commit', '-q', '-m', 'init')
   project = repo.createProject('p', root)
   calls = []
+  workerOptions = []
   n = 0
   workerText = 'done'
   plan = { tier: 'light', workerIndex: 0, summary: 'plan', instructions: 'do it', question: '' }
@@ -59,6 +61,7 @@ beforeEach(() => {
         calls.push({ role: 'imageGenerator', prompt: opts.prompt, resume: opts.resumeSessionId })
         result = ok(null, 'saved')
       } else {
+        workerOptions.push(opts)
         calls.push({ role: 'worker', prompt: opts.prompt, resume: opts.resumeSessionId })
         writeFileSync(join(opts.cwd, `change${n}.txt`), 'x\n')
         result = { ...ok(null, workerText), sessionId: `sess-${++n}` }
@@ -90,6 +93,101 @@ async function finishedTask() {
 
 const roles = () => calls.map((c) => c.role)
 const workerCall = () => calls.find((c) => c.role === 'worker')!
+
+describe('execution plan contract', () => {
+  it.each([
+    { structured: { instructions: 'Edit copy' }, finalText: '' },
+    { structured: { question: 'Which file?', review: false, executor: 'orchestrator' }, finalText: '' },
+    { structured: null, finalText: 'Unstructured plan' },
+    { structured: { instructions: 'Edit copy', review: 0, executor: 'invalid' }, finalText: '' }
+  ])('defaults old, question and fallback plans to reviewed workers: %j', (res) => {
+    expect(parsePlan(res)).toMatchObject({ review: true, executor: 'worker' })
+  })
+
+  it('parses explicit choices from structured output and JSON text', () => {
+    const data = { instructions: 'Edit copy', tier: 'trivial', review: false, executor: 'orchestrator' }
+    for (const res of [{ structured: data, finalText: '' }, { structured: null, finalText: JSON.stringify(data) }]) {
+      expect(parsePlan(res)).toMatchObject(data)
+    }
+  })
+
+  it('requires all properties in strict orchestrator and dispatch schemas', () => {
+    for (const schema of [ORCHESTRATOR_SCHEMA, dispatchSchema().properties.assignments.items]) {
+      expect(schema.required.slice().sort()).toEqual(Object.keys(schema.properties).sort())
+      expect(schema.additionalProperties).toBe(false)
+      expect(schema.properties.review).toEqual({ type: 'boolean' })
+      expect(schema.properties.executor.enum).toEqual(['worker', 'orchestrator'])
+    }
+  })
+})
+
+describe('task review choices', () => {
+  it('persists false by default and opt-outs through bulk creation and database reopen', () => {
+    const tasks = repo.createTasks([
+      { projectId: project.id, title: 'Reviewed', description: '' },
+      { projectId: project.id, title: 'Simple', description: '', skipReview: true }
+    ])
+    expect(tasks.map((t) => t.skipReview)).toEqual([false, true])
+    getDb().$client.close()
+    initDb(join(dir, 'data'))
+    expect(tasks.map((t) => repo.getTask(t.id).skipReview)).toEqual([false, true])
+  })
+
+  it('migrates older rows with review enabled', () => {
+    const task = repo.createTask({ projectId: project.id, title: 'Existing', description: '' })
+    getDb().$client.exec('ALTER TABLE tasks DROP COLUMN skip_review')
+    getDb().$client.close()
+    initDb(join(dir, 'data'))
+    expect(repo.getTask(task.id).skipReview).toBe(false)
+  })
+
+  it.each([undefined, 0])('skips review when requested, including direct worker starts (%s)', async (workerIndex) => {
+    const task = repo.createTask({ projectId: project.id, title: 'Simple', description: '', skipReview: true })
+    startTask(task.id, { workerIndex })
+    const saved = await wait(task.id)
+    expect(saved).toMatchObject({ column: 'review', runState: 'waiting', skipReview: true, statusText: 'Finished without AI review: done' })
+    expect(roles()).toEqual(workerIndex === undefined ? ['orchestrator', 'worker'] : ['worker'])
+    if (workerIndex === undefined) expect(calls[0].prompt).toContain('AI review is disabled by the user')
+    calls.length = 0
+    startTask(task.id, { feedback: 'One more simple edit' })
+    expect(await wait(task.id)).toMatchObject({ column: 'review', runState: 'waiting' })
+    expect(roles()).toEqual(['orchestrator', 'worker'])
+  })
+
+  it('skips review when the orchestrator judges it unnecessary', async () => {
+    plan = { ...plan, review: false }
+    const task = repo.createTask({ projectId: project.id, title: 'Copy edit', description: '' })
+    startTask(task.id)
+    expect(await wait(task.id)).toMatchObject({ column: 'review', runState: 'waiting', skipReview: false })
+    expect(roles()).toEqual(['orchestrator', 'worker'])
+    const events = repo.listRuns(task.id).flatMap((r) => repo.listRunEvents(r.id))
+    expect(events.some((e) => e.event.type === 'system' && e.event.text.includes('· no AI review'))).toBe(true)
+  })
+
+  it.each([true, false])('executes tiny tasks with the orchestrator model in a fresh writable run (review: %s)', async (review) => {
+    plan = { ...plan, executor: 'orchestrator', review }
+    const task = repo.createTask({ projectId: project.id, title: 'Tiny edit', description: '' })
+    startTask(task.id)
+    expect(await wait(task.id)).toMatchObject({ column: 'review', runState: 'waiting' })
+    expect(workerOptions).toHaveLength(1)
+    expect(workerOptions[0]).toMatchObject({ model: project.settings.agents.orchestrator.model })
+    expect(workerOptions[0].readOnly).toBeFalsy()
+    expect(workerOptions[0].resumeSessionId).toBeFalsy()
+    expect(workerOptions[0].prompt).toContain('do it')
+    expect(roles()).toEqual(review ? ['orchestrator', 'worker', 'reviewer'] : ['orchestrator', 'worker'])
+    const events = repo.listRuns(task.id).flatMap((r) => repo.listRunEvents(r.id))
+    expect(events.some((e) => e.event.type === 'system' && e.event.text.includes('Executor: orchestrator'))).toBe(true)
+  })
+
+  it('still uses the selected trivial worker when delegation is cheaper', async () => {
+    const workerIndex = project.settings.agents.workers.findIndex((w) => w.tier === 'trivial')
+    plan = { ...plan, tier: 'trivial', workerIndex, executor: 'worker', review: false }
+    const task = repo.createTask({ projectId: project.id, title: 'Trivial', description: '' })
+    startTask(task.id)
+    expect(await wait(task.id)).toMatchObject({ column: 'review', runState: 'waiting' })
+    expect(workerOptions[0].model).toBe(project.settings.agents.workers[workerIndex].model)
+  })
+})
 
 describe('follow-up prompts go to the orchestrator', () => {
   it('plans the follow-up before the worker runs', async () => {
