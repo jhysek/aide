@@ -45,6 +45,7 @@ export async function prepareVerifyDependencies(worktree: string, repoPath: stri
 
 export function detectDefaultVerifyCommands(worktree: string, changedFiles: string[]): { command: string; reason?: string }[] {
   const has = (file: string) => existsSync(join(worktree, file))
+  const read = (file: string) => has(file) ? readFileSync(join(worktree, file), 'utf8') : ''
   const commands: { command: string; reason?: string }[] = []
   if (has('package.json')) {
     try {
@@ -64,28 +65,98 @@ export function detectDefaultVerifyCommands(worktree: string, changedFiles: stri
       // A malformed manifest must not prevent other stacks from being detected.
     }
   }
-  if (has('Cargo.toml')) commands.push({ command: 'cargo check --all-targets --quiet' })
-  if (has('go.mod')) commands.push({ command: 'go build ./... && go vet ./...' })
+  if (has('Cargo.toml')) commands.push({ command: 'cargo check --all-targets --quiet' }, { command: 'cargo test --quiet' })
+  if (has('go.mod')) commands.push({ command: 'go build ./... && go vet ./...' }, { command: 'go test ./...' })
   // Restrict file arguments to existing files inside the worktree and quote shell metacharacters.
   const changed = changedFiles.filter((file) => {
     const rel = relative(worktree, resolve(worktree, file))
     return !isAbsolute(file) && rel !== '..' && !rel.startsWith('../') && !/[\x00-\x1f\x7f]/.test(file) && has(file)
   })
-  if (has('pyproject.toml') || has('setup.py') || has('requirements.txt')) {
+  if (has('pyproject.toml') || has('setup.py') || has('requirements.txt') || has('pytest.ini') || has('tox.ini') || has('setup.cfg')) {
+    const pythonConfig = ['pyproject.toml', 'setup.py', 'setup.cfg', 'tox.ini', 'requirements.txt'].map(read).join('\n')
+      .split('\n').filter((line) => !/^\s*#/.test(line)).join('\n')
+    if (has('pytest.ini') || /^\s*\[(?:tool\.pytest(?:\.ini_options)?|tool:pytest|pytest)\]\s*$/m.test(pythonConfig) ||
+      /(?:^|[\s"'\[,])pytest(?:[\s"'\],;=<>!~\[]|$)/m.test(pythonConfig)) {
+      commands.push({ command: 'python3 -m pytest -q' })
+    }
     const files = changed.filter((file) => file.endsWith('.py'))
     if (files.length) commands.push({ command: `python3 -m py_compile ${files.map((f) => quote(`./${f}`)).join(' ')}` })
   }
   if (has('Gemfile')) {
-    for (const file of changed.filter((file) => file.endsWith('.rb'))) commands.push({ command: `ruby -c ${quote(`./${file}`)}` })
+    const gems = new Set<string>()
+    for (const match of read('Gemfile').matchAll(/^\s*gem\s*\(?\s*['"]([^'"]+)['"]/gm)) gems.add(match[1])
+    for (const match of read('Gemfile.lock').matchAll(/^ {4}([\w-]+) \([^)]+\)/gm)) gems.add(match[1])
+    const rails = has('config/application.rb')
+    const rakefile = read('Rakefile')
+    // Without evaluating Ruby, a namespace can make even an unindented test task non-root.
+    const hasRakeNamespace = rakefile.split('\n').some((line) => !/^\s*#/.test(line) && /\b(?:namespace|in_namespace)\b/.test(line))
+    if ([...gems].some((gem) => gem === 'rubocop' || gem.startsWith('rubocop-')) || has('bin/rubocop')) {
+      commands.push({ command: 'bundle exec rubocop --format simple' })
+    }
+    if (rails && (gems.has('brakeman') || has('bin/brakeman'))) commands.push({ command: 'bundle exec brakeman --quiet --no-pager' })
+    if (has('spec') && ([...gems].some((gem) => gem === 'rspec' || gem.startsWith('rspec-')) || has('bin/rspec'))) {
+      commands.push({ command: 'bundle exec rspec' })
+    } else if (rails && has('test')) {
+      commands.push({ command: 'bundle exec rails test' })
+    } else if (has('test') && !hasRakeNamespace && /^\s*(?:task\s*(?:\(?\s*:test\b|['"]test['"])|Rake::TestTask\.new(?:[ \t]*\([ \t]*(?:(?::test|['"]test['"])[ \t]*)?\)|[ \t]+(?::test|['"]test['"])(?=[ \t,{]|$)|(?=[ \t]*(?:do\b|\{|#|$)))|(?:require|load)\s*\(?\s*['"](?:\.\/)?(?:lib\/)?tasks\/test(?:\.rake|\.rb)?['"])/m.test(rakefile)) {
+      commands.push({ command: 'bundle exec rake test' })
+    }
+    const files = changed.filter((file) => file.endsWith('.rb'))
+    if (files.length) commands.push({ command: files.map((file) => `ruby -c ${quote(`./${file}`)}`).join(' && ') })
   }
-  if (has('Package.swift')) commands.push({ command: 'swift build' })
-  if (has('gradlew')) commands.push({ command: './gradlew -q assemble' })
-  if (has('pom.xml')) commands.push({ command: 'mvn -q -DskipTests compile' })
-  if (readdirSync(worktree).some((name) => /\.(sln|csproj)$/.test(name))) commands.push({ command: 'dotnet build --nologo -v q' })
-  if (has('mix.exs')) commands.push({ command: 'mix compile' })
+  if (has('Package.swift')) {
+    commands.push({ command: 'swift build' })
+    if (has('Tests')) commands.push({ command: 'swift test' })
+  }
+  const entries = readdirSync(worktree, { withFileTypes: true })
+  let jvmTests = false
+  if (has('gradlew') || has('pom.xml')) {
+    const moduleDirs = entries.filter((entry) => entry.isDirectory() && !entry.name.startsWith('.') && !['node_modules', 'vendor', 'build', 'target'].includes(entry.name)).map((entry) => entry.name)
+    // Check conventional modules up to two levels deep without traversing dependency or build trees.
+    const nestedModules = moduleDirs.flatMap((dir) => readdirSync(join(worktree, dir), { withFileTypes: true })
+      .filter((entry) => entry.isDirectory() && !entry.name.startsWith('.') && !['node_modules', 'vendor', 'build', 'target'].includes(entry.name))
+      .map((entry) => join(dir, entry.name)))
+    const jvmRoots = ['', ...moduleDirs, ...nestedModules].filter((dir) => !dir || ['pom.xml', 'build.gradle', 'build.gradle.kts'].some((manifest) => has(join(dir, manifest))))
+    jvmTests = jvmRoots.some((dir) => ['java', 'kotlin', 'groovy', 'scala'].some((language) => has(join(dir, 'src/test', language))))
+  }
+  if (has('gradlew')) {
+    commands.push({ command: './gradlew -q assemble' })
+    if (jvmTests) commands.push({ command: './gradlew -q test' })
+  }
+  if (has('pom.xml')) {
+    commands.push({ command: 'mvn -q -DskipTests compile' })
+    if (jvmTests) commands.push({ command: 'mvn -q test' })
+  }
+  if (entries.some((entry) => /\.(sln|csproj)$/.test(entry.name))) {
+    commands.push({ command: 'dotnet build --nologo -v q' })
+    const projects = entries.filter((entry) => entry.isFile() && entry.name.endsWith('.csproj')).map((entry) => entry.name)
+    let directories = entries.filter((item) => item.isDirectory() && !item.name.startsWith('.') && !['node_modules', 'vendor', 'bin', 'obj'].includes(item.name)).map((item) => item.name)
+    for (let depth = 0; depth < 2; depth++) {
+      const next: string[] = []
+      for (const directory of directories) {
+        for (const item of readdirSync(join(worktree, directory), { withFileTypes: true })) {
+          if (item.isFile() && item.name.endsWith('.csproj')) projects.push(join(directory, item.name))
+          else if (item.isDirectory() && !item.name.startsWith('.') && !['node_modules', 'vendor', 'bin', 'obj'].includes(item.name)) next.push(join(directory, item.name))
+        }
+      }
+      directories = next
+    }
+    if (projects.some((project) => /(?:^|[./_-])tests?\.csproj$/i.test(project) || /Tests?\.csproj$/.test(project) || /<IsTestProject>\s*true\s*<\/IsTestProject>|(?:Include|Update)\s*=\s*['"]Microsoft\.NET\.Test\.Sdk['"]/i.test(read(project)))) {
+      commands.push({ command: 'dotnet test' })
+    }
+  }
+  if (has('mix.exs')) {
+    commands.push({ command: 'mix compile' })
+    if (has('test/test_helper.exs')) commands.push({ command: 'mix test' })
+  }
   if (has('pubspec.yaml')) {
     const pubspec = readFileSync(join(worktree, 'pubspec.yaml'), 'utf8')
-    commands.push({ command: /^\s+flutter\s*:/m.test(pubspec) ? 'flutter analyze' : 'dart analyze' })
+    const flutter = /^\s+flutter\s*:/m.test(pubspec)
+    commands.push({ command: flutter ? 'flutter analyze' : 'dart analyze' })
+    const dependencies = [...pubspec.matchAll(/^(?:dev_)?dependencies[ \t]*:[ \t]*(?:#.*)?\n((?:^[ \t]+.*(?:\n|$)|^[ \t]*\n)*)/gm)].map((match) => match[1]).join('\n')
+    if (has('test') && (flutter ? /^\s+flutter_test\s*:/m : /^\s+test\s*:/m).test(dependencies)) {
+      commands.push({ command: flutter ? 'flutter test' : 'dart test' })
+    }
   }
   return commands
 }

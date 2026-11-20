@@ -1,5 +1,5 @@
-import { execFileSync } from 'node:child_process'
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { execFileSync, spawnSync } from 'node:child_process'
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
@@ -70,12 +70,160 @@ describe('stack detection', () => {
     expect(detect()).toEqual([{ command: 'npm exec --no -- tsc --noEmit' }])
   })
   it.each([
-    ['Cargo.toml', 'cargo check --all-targets --quiet'], ['go.mod', 'go build ./... && go vet ./...'],
     ['Package.swift', 'swift build'], ['gradlew', './gradlew -q assemble'], ['pom.xml', 'mvn -q -DskipTests compile'],
     ['project.csproj', 'dotnet build --nologo -v q'], ['mix.exs', 'mix compile'], ['pubspec.yaml', 'dart analyze']
   ])('detects %s', (manifest, command) => {
     file(manifest)
     expect(detect()).toEqual([{ command }])
+  })
+  it.each([
+    ['Cargo.toml', ['cargo check --all-targets --quiet', 'cargo test --quiet']],
+    ['go.mod', ['go build ./... && go vet ./...', 'go test ./...']]
+  ])('adds native tests for %s', (manifest, commands) => {
+    file(manifest)
+    expect(detect().map((c) => c.command)).toEqual(commands)
+  })
+  it('detects Ruby tools from declarations, lockfiles, and binstubs without matching comments or partial names', () => {
+    file('Gemfile', "# gem 'rubocop'\ngem 'not-rubocop'\ngem 'brakeman-extra'\ngem 'rspecish'\n")
+    mkdirSync(join(dir, 'config'))
+    file('config/application.rb')
+    mkdirSync(join(dir, 'spec'))
+    expect(detect()).toEqual([])
+    file('Gemfile.lock', 'GEM\n  specs:\n    rubocop-rails (2.0)\n    brakeman (6.0)\n    rspec-core (3.0)\n')
+    expect(detect().map((c) => c.command)).toEqual(['bundle exec rubocop --format simple', 'bundle exec brakeman --quiet --no-pager', 'bundle exec rspec'])
+    file('Gemfile.lock')
+    mkdirSync(join(dir, 'bin'))
+    for (const name of ['rubocop', 'brakeman', 'rspec']) file(`bin/${name}`)
+    expect(detect().map((c) => c.command)).toEqual(['bundle exec rubocop --format simple', 'bundle exec brakeman --quiet --no-pager', 'bundle exec rspec'])
+    rmSync(join(dir, 'config/application.rb'))
+    expect(detect().map((c) => c.command)).not.toContain('bundle exec brakeman --quiet --no-pager')
+  })
+  it('chooses one Ruby test runner using conventional evidence', () => {
+    file('Gemfile', "gem 'rspec-rails'\ngem 'rubocop-performance'\ngem 'brakeman'\n")
+    mkdirSync(join(dir, 'spec'))
+    mkdirSync(join(dir, 'test'))
+    mkdirSync(join(dir, 'config'))
+    file('config/application.rb')
+    file('Rakefile', 'require "rake/testtask"\nRake::TestTask.new\n')
+    expect(detect().map((c) => c.command)).toEqual(['bundle exec rubocop --format simple', 'bundle exec brakeman --quiet --no-pager', 'bundle exec rspec'])
+    rmSync(join(dir, 'spec'), { recursive: true })
+    expect(detect().at(-1)?.command).toBe('bundle exec rails test')
+    rmSync(join(dir, 'config/application.rb'))
+    expect(detect().at(-1)?.command).toBe('bundle exec rake test')
+    file('Rakefile', '# task :test\ntask :testing\n')
+    expect(detect().map((c) => c.command)).toEqual(['bundle exec rubocop --format simple'])
+    file('Rakefile', 'require "rake/testtask"\n')
+    expect(detect().map((c) => c.command)).toEqual(['bundle exec rubocop --format simple'])
+    for (const declaration of ['Rake::TestTask.new(:unit)', "Rake::TestTask.new('unit')", 'Rake::TestTask.new :unit do']) {
+      file('Rakefile', declaration)
+      expect(detect().map((c) => c.command)).toEqual(['bundle exec rubocop --format simple'])
+    }
+    for (const declaration of ['Rake::TestTask.new()', 'Rake::TestTask.new(:test)', 'Rake::TestTask.new "test" do']) {
+      file('Rakefile', declaration)
+      expect(detect().at(-1)?.command).toBe('bundle exec rake test')
+    }
+    for (const declaration of ['Rake::TestTask.new(:test)', 'task :test', 'load "tasks/test.rake"']) {
+      file('Rakefile', `namespace :unit do\n${declaration}\nend\n`)
+      expect(detect().map((c) => c.command)).toEqual(['bundle exec rubocop --format simple'])
+    }
+    file('Rakefile', 'namespace group do\nRake::TestTask.new(:test)\nend\n')
+    expect(detect().map((c) => c.command)).toEqual(['bundle exec rubocop --format simple'])
+    file('Rakefile', '# namespace :unit do\nRake::TestTask.new(:test)\n')
+    expect(detect().at(-1)?.command).toBe('bundle exec rake test')
+    file('Rakefile', 'load "tasks/test.rake"\n')
+    expect(detect().at(-1)?.command).toBe('bundle exec rake test')
+    file('Rakefile', 'task :test do\nend\n')
+    expect(detect().at(-1)?.command).toBe('bundle exec rake test')
+  })
+  it('quotes and groups Ruby syntax checks and propagates a failure', () => {
+    file('Gemfile')
+    file("first's.rb")
+    file('second file.rb')
+    file('third.rb')
+    mkdirSync(join(dir, 'bin'))
+    file('bin/ruby', '#!/bin/sh\nprintf "%s\\n" "$2" >> calls\ncase "$2" in *second*) exit 7;; esac\n')
+    chmodSync(join(dir, 'bin/ruby'), 0o755)
+    const commands = detect(["first's.rb", 'second file.rb', 'third.rb', '../outside.rb', 'deleted.rb'])
+    expect(commands).toEqual([{ command: "ruby -c './first'\\''s.rb' && ruby -c './second file.rb' && ruby -c './third.rb'" }])
+    const result = spawnSync('/bin/sh', ['-c', commands[0].command], { cwd: dir, env: { ...process.env, PATH: `${join(dir, 'bin')}:${process.env.PATH}` } })
+    expect(result.status).toBe(7)
+    expect(readFileSync(join(dir, 'calls'), 'utf8')).toBe("./first's.rb\n./second file.rb\n")
+  })
+  it('keeps Node and Rails checks within the pipeline command limit', () => {
+    file('package.json', JSON.stringify({ scripts: { typecheck: 'tsc', test: 'test' } }))
+    file('Gemfile', "gem 'rubocop'\ngem 'brakeman'\ngem 'rspec'\n")
+    mkdirSync(join(dir, 'config'))
+    file('config/application.rb')
+    mkdirSync(join(dir, 'spec'))
+    for (const name of ['a.rb', 'b.rb', 'c.rb']) file(name)
+    expect(detect(['a.rb', 'b.rb', 'c.rb']).slice(0, 6).map((c) => c.command)).toEqual([
+      'npm run -s typecheck', 'npm run -s test', 'bundle exec rubocop --format simple',
+      'bundle exec brakeman --quiet --no-pager', 'bundle exec rspec', "ruby -c './a.rb' && ruby -c './b.rb' && ruby -c './c.rb'"
+    ])
+  })
+  it.each([
+    ['Package.swift', 'Tests', 'swift test'],
+    ['gradlew', 'src/test/kotlin', './gradlew -q test'],
+    ['pom.xml', 'src/test/java', 'mvn -q test'],
+    ['mix.exs', 'test/test_helper.exs', 'mix test']
+  ])('detects conventional test suite for %s', (manifest, marker, command) => {
+    file(manifest)
+    expect(detect().map((c) => c.command)).not.toContain(command)
+    if (marker.endsWith('.exs')) { mkdirSync(join(dir, 'test')); file(marker) } else mkdirSync(join(dir, marker), { recursive: true })
+    expect(detect().map((c) => c.command)).toContain(command)
+  })
+  it.each([
+    ['gradlew', 'app', 'build.gradle.kts', './gradlew -q test'],
+    ['pom.xml', 'modules/library', 'pom.xml', 'mvn -q test']
+  ])('detects conventional tests in %s modules', (manifest, module, moduleManifest, command) => {
+    file(manifest)
+    mkdirSync(join(dir, module, 'src/test/java'), { recursive: true })
+    expect(detect().map((c) => c.command)).not.toContain(command)
+    file(join(module, moduleManifest))
+    expect(detect().map((c) => c.command)).toContain(command)
+  })
+  it('requires pytest configuration or dependency evidence', () => {
+    file('pyproject.toml', '# pytest\ndependencies = ["pytest-cov"]\n')
+    expect(detect()).toEqual([])
+    file('pyproject.toml', '[tool.pytest.ini_options]\n')
+    expect(detect()).toEqual([{ command: 'python3 -m pytest -q' }])
+    file('pyproject.toml', 'dependencies = ["pytest>=7"]\n')
+    expect(detect()).toEqual([{ command: 'python3 -m pytest -q' }])
+    file('pyproject.toml', '')
+    file('pytest.ini')
+    expect(detect()).toEqual([{ command: 'python3 -m pytest -q' }])
+  })
+  it('requires a .NET test project', () => {
+    file('app.sln')
+    mkdirSync(join(dir, 'app'))
+    file('app/app.csproj', '<Project/>')
+    expect(detect().map((c) => c.command)).toEqual(['dotnet build --nologo -v q'])
+    mkdirSync(join(dir, 'tests'))
+    file('tests/checks.csproj', '<Project><PackageReference Include="Microsoft.NET.Test.Sdk" /></Project>')
+    expect(detect().map((c) => c.command)).toEqual(['dotnet build --nologo -v q', 'dotnet test'])
+  })
+  it('detects a nested .NET test project without traversing generated directories', () => {
+    file('app.sln')
+    mkdirSync(join(dir, 'tests/App.Tests'), { recursive: true })
+    file('tests/App.Tests/App.csproj', '<Project/>')
+    mkdirSync(join(dir, 'tests/obj'), { recursive: true })
+    file('tests/obj/Generated.Tests.csproj')
+    expect(detect().map((c) => c.command)).toEqual(['dotnet build --nologo -v q'])
+    file('tests/App.Tests/App.Tests.csproj', '<Project/>')
+    expect(detect().map((c) => c.command)).toEqual(['dotnet build --nologo -v q', 'dotnet test'])
+  })
+  it.each([
+    ['dart', 'dev_dependencies:\n  test: any\n', 'dart test'],
+    ['flutter', 'dependencies:\n  flutter:\n    sdk: flutter\ndev_dependencies:\n  flutter_test:\n    sdk: flutter\n', 'flutter test']
+  ])('requires suite and dependency for %s tests', (_stack, pubspec, command) => {
+    file('pubspec.yaml', pubspec)
+    expect(detect().map((c) => c.command)).not.toContain(command)
+    mkdirSync(join(dir, 'test'))
+    expect(detect().map((c) => c.command)).toContain(command)
+    file('pubspec.yaml', '')
+    expect(detect().map((c) => c.command)).not.toContain(command)
+    file('pubspec.yaml', 'other:\n  test: any\n')
+    expect(detect().map((c) => c.command)).not.toContain(command)
   })
   it('uses dependency-free syntax checks only for changed existing Python/Ruby files', () => {
     file('pyproject.toml')
