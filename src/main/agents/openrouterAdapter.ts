@@ -2,6 +2,7 @@ import { getDb } from '../db'
 import { modelMetadata, validateCapabilities } from '../openrouter/catalog'
 import { openRouterGateway, type GatewayLease } from '../openrouter/gateway'
 import { credential } from '../openrouter/settings'
+import { withBrowserImagePolicy } from '../mcp/inject'
 import type { AgentAdapter, AgentProcess, AgentResult } from './types'
 import { runCodex } from './codexAdapter'
 
@@ -41,8 +42,10 @@ export const openrouterAdapter: AgentAdapter = {
         // Every pipeline role asks for web search; the notice matters only when the task links a URL.
         if (opts.webSearch && /https?:\/\/\S/i.test(opts.prompt)) onEvent({ type: 'system', text: 'OpenRouter runs have no native web search or URL fetching. Workers can still use curl; read-only roles cannot open URLs.' })
         // Mandatory OpenRouter restrictions always override project settings: no bundled apps,
-        // no paid native web search, and no native image generation. Configured MCP servers remain available.
-        proc = runCodex({ ...opts, resumeSessionId, webSearch: false, imageGeneration: false, codexApps: false }, (event) => {
+        // no paid native web search, and no native image generation. Configured MCP servers remain available,
+        // with browser image responses omitted for text-only models.
+        const mcpServers = withBrowserImagePolicy(opts.mcpServers, meta.inputModalities.includes('image'))
+        proc = runCodex({ ...opts, mcpServers, resumeSessionId, webSearch: false, imageGeneration: false, codexApps: false }, (event) => {
           // Codex has no bundled metadata for OpenRouter IDs; aide supplies the context window itself.
           if (event.type === 'stderr' && /^Model metadata for `[^`]+` not found/.test(event.text)) return
           onEvent(event.type === 'session' ? { ...event, sessionId: saveSession(event.sessionId) } : event)

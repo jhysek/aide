@@ -56,6 +56,21 @@ name is reserved: a configured server named `aide_project` is skipped while the 
 tools are on. Gemini (`agy`) runs receive inline project instructions and repository
 descriptions instead.
 
+For `worker` runs only (including resumed sessions and provider fallbacks), aIDE also
+attaches a built-in headless Playwright browser server named `aide_browser` to Claude Code,
+Codex, and OpenRouter runs via the bundled `@playwright/mcp` runtime (`out/main/browserTools.js`,
+run with `ELECTRON_RUN_AS_NODE=1`). Each worker run gets an isolated headless browser context
+and a private temporary artifact directory outside the repository, deleted when the run ends;
+`aide_browser` is reserved and any same-named user MCP server is skipped during worker runs.
+Text-only OpenRouter workers run `aide_browser` with `--image-responses omit` so screenshots
+save to disk without attaching image payloads that the model does not accept.
+Availability is independent of `projectTools` and the MCP settings UI. Read-only roles
+(orchestrator, reviewer, planner), chat, title generation, and image generation do not receive
+`aide_browser`. Because Antigravity CLI (`agy`) does not support per-run MCP injection, `agy`
+workers instead receive a CLI screenshot fallback command backed by the same `out/main/browserTools.js`
+runtime. On first browser use, aIDE uses an installed Chromium-family executable or performs
+a controlled installation of Playwright's matching headless Chromium binary.
+
 Native CLI configuration references: [Claude Code MCP](https://code.claude.com/docs/en/mcp),
 [Codex MCP](https://developers.openai.com/codex/mcp). OAuth discovery and PKCE follow
 the [MCP authorization specification](https://modelcontextprotocol.io/specification/2025-11-25/basic/authorization).

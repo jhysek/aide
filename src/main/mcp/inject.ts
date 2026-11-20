@@ -4,6 +4,7 @@ import { getProject } from '../repo'
 import { listServers, getSecret } from './registry'
 import { getMcpOAuth } from './oauth'
 import { PROJECT_TOOLS_CONTEXT_ENV, PROJECT_TOOLS_SERVER } from '@shared/projectTools'
+import { BROWSER_TOOLS_EXECUTABLE_ENV, BROWSER_TOOLS_OUTPUT_DIR_ENV, BROWSER_TOOLS_SERVER } from '@shared/browserTools'
 
 /** Main-process only. Never expose these headers over IPC or in argv. */
 export interface ResolvedMcp {
@@ -39,12 +40,48 @@ export function builtinProjectTools(snapshotFile: string, script: string, execPa
   }
 }
 
-export async function resolveMcpForRun({ projectId, readOnly, provider, projectTools }: {
+/**
+ * The built-in Playwright MCP server (src/main/browserTools/server.ts), run by the Electron
+ * binary as plain Node. `outputDir` is the run's private artifact directory outside the repo.
+ */
+export function builtinBrowserTools(
+  outputDir: string,
+  script: string,
+  execPath: string = process.execPath,
+  opts: { imageResponses?: 'allow' | 'omit' } = {}
+): ResolvedMcp {
+  const env: Record<string, string> = {
+    ELECTRON_RUN_AS_NODE: '1',
+    [BROWSER_TOOLS_OUTPUT_DIR_ENV]: outputDir
+  }
+  if (process.env[BROWSER_TOOLS_EXECUTABLE_ENV]) env[BROWSER_TOOLS_EXECUTABLE_ENV] = process.env[BROWSER_TOOLS_EXECUTABLE_ENV]
+  if (process.env.PLAYWRIGHT_BROWSERS_PATH) env.PLAYWRIGHT_BROWSERS_PATH = process.env.PLAYWRIGHT_BROWSERS_PATH
+  const args = opts.imageResponses === 'omit' ? [script, '--image-responses', 'omit'] : [script]
+  return { name: BROWSER_TOOLS_SERVER, transport: 'stdio', command: execPath, args, env, headers: {} }
+}
+
+/** Ensures `aide_browser` omits image payloads for models that do not support image inputs. */
+export function withBrowserImagePolicy(servers: ResolvedMcp[] | undefined, allowImages: boolean): ResolvedMcp[] | undefined {
+  if (!servers?.length || allowImages) return servers
+  return servers.map((s) => {
+    if (s.name !== BROWSER_TOOLS_SERVER) return s
+    const args = [...(s.args ?? [])]
+    const idx = args.indexOf('--image-responses')
+    if (idx >= 0) args[idx + 1] = 'omit'
+    else if (!args.some((a) => a.startsWith('--image-responses='))) args.push('--image-responses', 'omit')
+    else return { ...s, args: args.map((a) => (a.startsWith('--image-responses=') ? '--image-responses=omit' : a)) }
+    return { ...s, args }
+  })
+}
+
+export async function resolveMcpForRun({ projectId, readOnly, provider, projectTools, browserTools }: {
   projectId: string
   readOnly: boolean
   provider: Provider
   /** Adds the built-in `aide_project` server for every role, including read-only ones. */
   projectTools?: { file: string; script: string; execPath?: string }
+  /** Adds the built-in `aide_browser` server (worker profile only). */
+  browserTools?: { outputDir: string; script: string; execPath?: string; imageResponses?: 'allow' | 'omit' }
 }): Promise<{ servers: ResolvedMcp[]; skipped: string[] }> {
   const settings = getProject(projectId).settings
   const enabled = enabledServers(listServers(), settings, readOnly)
@@ -54,11 +91,20 @@ export async function resolveMcpForRun({ projectId, readOnly, provider, projectT
       skipped: enabled.map((s) => `MCP server "${s.name}" skipped: Antigravity CLI (agy) does not support per-run MCP injection; configure it in agy instead.`)
     }
   }
-  const servers: ResolvedMcp[] = projectTools ? [builtinProjectTools(projectTools.file, projectTools.script, projectTools.execPath)] : []
+  const servers: ResolvedMcp[] = [
+    ...(projectTools ? [builtinProjectTools(projectTools.file, projectTools.script, projectTools.execPath)] : []),
+    ...(browserTools
+      ? [builtinBrowserTools(browserTools.outputDir, browserTools.script, browserTools.execPath, { imageResponses: browserTools.imageResponses })]
+      : [])
+  ]
   const skipped: string[] = []
   for (const server of enabled) {
     if (projectTools && server.name === PROJECT_TOOLS_SERVER) {
       skipped.push(`MCP server "${server.name}" skipped: the name is reserved for aIDE's built-in project tools; rename the server.`)
+      continue
+    }
+    if (browserTools && server.name.toLowerCase() === BROWSER_TOOLS_SERVER) {
+      skipped.push(`MCP server "${server.name}" skipped: the name is reserved for aIDE's built-in browser tools; rename the server.`)
       continue
     }
     if (provider !== 'claude' && server.transport === 'sse') {

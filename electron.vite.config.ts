@@ -10,11 +10,12 @@ export default defineConfig({
     resolve: { alias: shared },
     build: {
       rolldownOptions: {
-        // projectTools.js is the built-in aide_project MCP server, run as `<electron> projectTools.js`
-        // with ELECTRON_RUN_AS_NODE=1. It must stay free of Electron and native imports.
+        // projectTools.js and browserTools.js are built-in stdio tools run as `<electron> <script>.js`
+        // with ELECTRON_RUN_AS_NODE=1. They must stay free of Electron and native imports.
         input: {
           index: resolve(__dirname, 'src/main/index.ts'),
-          projectTools: resolve(__dirname, 'src/main/projectTools/server.ts')
+          projectTools: resolve(__dirname, 'src/main/projectTools/server.ts'),
+          browserTools: resolve(__dirname, 'src/main/browserTools/server.ts')
         }
       }
     }

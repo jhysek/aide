@@ -10,6 +10,8 @@ import { claudeAdapter } from '../src/main/agents/claudeAdapter'
 import { openRouterGateway } from '../src/main/openrouter/gateway'
 import { budget, pendingRequests, setBudget } from '../src/main/openrouter/ledger'
 import { saveKey, writeSetting } from '../src/main/openrouter/settings'
+import { boundRequest } from '../src/main/openrouter/bounds'
+import { builtinBrowserTools } from '../src/main/mcp/inject'
 import { configureMcpStorage } from '../src/main/mcp/registry'
 import { initDb, getDb } from '../src/main/db'
 import { configureSubscriptions, createAccount, setActiveAccount } from '../src/main/subscriptions/store'
@@ -183,5 +185,41 @@ describe('Codex-backed OpenRouter adapter', () => {
     expect(args).toContain('web_search="disabled"')
     expect(args[args.indexOf('apps') - 1]).toBe('--disable')
     expect(args.at(-1)).toBe('-')
+  })
+
+  it('adds --image-responses omit to aide_browser for text-only OpenRouter models and keeps images for vision models', async () => {
+    const browserMcp = builtinBrowserTools('/tmp/aide-browser-or/output', '/app/out/main/browserTools.js', '/app/Electron')
+    await openrouterAdapter.run({ ...opts, readOnly: false, mcpServers: [browserMcp] }, () => {}).result
+    const textArgs = vi.mocked(spawnLines).mock.calls[0][1]
+    expect(textArgs.join(' ')).toContain('args=["/app/out/main/browserTools.js","--image-responses","omit"]')
+
+    // Confirm gateway accepts text-only tool output from --image-responses omit, while rejecting inline images.
+    const textOnlyMeta = {
+      contextLength: 1000, maxCompletionTokens: 100,
+      inputModalities: ['text'], outputModalities: ['text'],
+      supportedParameters: ['tools', 'structured_outputs', 'max_tokens'], pricing: { prompt: '0.000005', completion: '0.00001' }
+    }
+    expect(() => boundRequest({
+      model, stream: true, max_output_tokens: 100,
+      input: [{ type: 'function_call_output', call_id: 'c1', output: 'Screenshot saved to /tmp/out/page.png' }]
+    }, model, textOnlyMeta)).not.toThrow()
+    expect(() => boundRequest({
+      model, stream: true, max_output_tokens: 100,
+      input: [{ type: 'function_call_output', call_id: 'c1', output: [{ type: 'input_image', image_url: 'data:image/png;base64,AAAA' }] }]
+    }, model, textOnlyMeta)).toThrow(/cannot read images/)
+
+    const visionModel = 'openai/vision-model'
+    writeSetting('openrouter.catalog', {
+      fetchedAt: Date.now(),
+      models: [{
+        provider: 'openrouter', model: visionModel, label: 'Vision',
+        openrouter: { ...textOnlyMeta, inputModalities: ['text', 'image'] }
+      }]
+    })
+    vi.mocked(spawnLines).mockClear()
+    await openrouterAdapter.run({ ...opts, model: visionModel, readOnly: false, mcpServers: [browserMcp] }, () => {}).result
+    const visionArgs = vi.mocked(spawnLines).mock.calls[0][1]
+    expect(visionArgs.join(' ')).toContain('args=["/app/out/main/browserTools.js"]')
+    expect(visionArgs.join(' ')).not.toContain('--image-responses')
   })
 })

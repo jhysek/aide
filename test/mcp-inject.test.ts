@@ -6,7 +6,7 @@ vi.mock('../src/main/repo', () => ({ getProject: vi.fn(() => ({ settings: {} }))
 vi.mock('../src/main/mcp/registry', () => ({ listServers: vi.fn(() => []), getSecret: vi.fn(() => null) }))
 import { spawnLines } from '../src/main/agents/process'
 import { listServers } from '../src/main/mcp/registry'
-import { builtinProjectTools, resolveMcpForRun } from '../src/main/mcp/inject'
+import { builtinBrowserTools, builtinProjectTools, resolveMcpForRun } from '../src/main/mcp/inject'
 import { claudeAdapter } from '../src/main/agents/claudeAdapter'
 import { codexAdapter } from '../src/main/agents/codexAdapter'
 
@@ -107,6 +107,72 @@ describe('MCP agent injection', () => {
       expect(args).toContain('web_search="live"')
       expect(args).toContain('project_doc_max_bytes=0')
       expect(args.join(' ')).toContain('mcp_servers.aide_project={enabled=true,command="/app/Electron",args=["/app/out/main/projectTools.js"],env={"ELECTRON_RUN_AS_NODE"="1","AIDE_PROJECT_TOOLS_CONTEXT"="/tmp/aide-ptools-x/context.json"}}')
+    })
+  })
+
+  describe('built-in browser tools', () => {
+    const browserTools = { outputDir: '/tmp/aide-browser-x/output', script: '/app/out/main/browserTools.js', execPath: '/app/Electron' }
+    const user = (name: string, allowReadOnlyRoles = false) => ({
+      id: name, name, transport: 'stdio' as const, command: 'node', args: ['x.js'], auth: { kind: 'none' as const }, enabledByDefault: true, allowReadOnlyRoles
+    })
+
+    it('defaults to the Electron binary run as Node with isolated output dir', () => {
+      const server = builtinBrowserTools(browserTools.outputDir, browserTools.script)
+      expect(server).toMatchObject({
+        name: 'aide_browser',
+        transport: 'stdio',
+        command: process.execPath,
+        args: [browserTools.script],
+        env: { ELECTRON_RUN_AS_NODE: '1', AIDE_BROWSER_OUTPUT_DIR: browserTools.outputDir }
+      })
+    })
+
+    it('merges aide_browser with user MCP servers and skips a colliding user server named aide_browser', async () => {
+      vi.mocked(listServers).mockReturnValue([user('aide_browser'), user('AIDE_BROWSER'), user('custom')])
+      const resolved = await resolveMcpForRun({ projectId: 'p', readOnly: false, provider: 'codex', browserTools })
+      expect(resolved.servers.map((s) => s.name)).toEqual(['aide_browser', 'custom'])
+      expect(resolved.skipped).toEqual([
+        expect.stringContaining('"aide_browser" skipped'),
+        expect.stringContaining('"AIDE_BROWSER" skipped')
+      ])
+    })
+
+    it('is available even when projectTools is absent and skipped for gemini', async () => {
+      vi.mocked(listServers).mockReturnValue([user('custom')])
+      const codexRes = await resolveMcpForRun({ projectId: 'p', readOnly: false, provider: 'codex', browserTools })
+      expect(codexRes.servers.map((s) => s.name)).toEqual(['aide_browser', 'custom'])
+
+      const geminiRes = await resolveMcpForRun({ projectId: 'p', readOnly: false, provider: 'gemini', browserTools })
+      expect(geminiRes.servers).toEqual([])
+      expect(geminiRes.skipped).toEqual([expect.stringContaining('does not support per-run MCP injection')])
+    })
+
+    it('allows only built-in project and browser MCP tools for writable Claude runs alongside web search', async () => {
+      const projectServer = builtinProjectTools('/tmp/ctx.json', '/app/out/main/projectTools.js', '/app/Electron')
+      const browserServer = builtinBrowserTools(browserTools.outputDir, browserTools.script, browserTools.execPath)
+      const userServer: ResolvedMcp = { name: 'custom_user', transport: 'stdio', command: 'node', args: ['u.js'], headers: {} }
+      await claudeAdapter.run({
+        ...options,
+        readOnly: false,
+        webSearch: true,
+        mcpServers: [projectServer, browserServer, userServer]
+      }, () => {}).result
+      const args = vi.mocked(spawnLines).mock.calls[0][1]
+      expect(args[args.indexOf('--allowedTools') + 1]).toBe('WebSearch,WebFetch,mcp__aide_project,mcp__aide_browser')
+      expect(args[args.indexOf('--allowedTools') + 1]).not.toContain('custom_user')
+    })
+
+    it.each([undefined, 'existing-session'])('injects aide_browser for Codex worker exec and resume (%s) while keeping network access', async (resumeSessionId) => {
+      const browserServer = builtinBrowserTools(browserTools.outputDir, browserTools.script, browserTools.execPath)
+      await codexAdapter.run({
+        ...options,
+        readOnly: false,
+        resumeSessionId,
+        mcpServers: [browserServer]
+      }, () => {}).result
+      const args = vi.mocked(spawnLines).mock.calls[0][1]
+      expect(args).toContain('sandbox_workspace_write.network_access=true')
+      expect(args.join(' ')).toContain('mcp_servers.aide_browser={enabled=true,command="/app/Electron",args=["/app/out/main/browserTools.js"],env={"ELECTRON_RUN_AS_NODE"="1","AIDE_BROWSER_OUTPUT_DIR"="/tmp/aide-browser-x/output"},default_tools_approval_mode="approve"}')
     })
   })
 })

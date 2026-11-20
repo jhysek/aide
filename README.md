@@ -133,6 +133,13 @@ root git repository. Ask it to create tasks to add real Backlog cards, then open
 the reply. Chat does not edit project files or start task runs. Drafts survive tab switches;
 running replies continue in the background and can be stopped with **Stop**.
 
+**Browser verification for workers.** Worker runs (including resumed fix rounds and provider
+fallbacks) receive headless browser access via the built-in `aide_browser` Playwright MCP
+server (`out/main/browserTools.js`, isolated context and private temporary output directory
+per run, independent of `projectTools` and MCP UI visibility). `agy` workers receive a CLI
+screenshot fallback command over the same bundled Playwright runtime. Read-only roles, chat,
+title generation and image generation do not receive browser access.
+
 **MCP connections.** (The MCP settings UI is temporarily hidden behind `SHOW_MCP_SETTINGS` in `src/renderer/src/lib/features.ts`.) Add servers from **Settings → MCP servers** (menu button at the top right of the title bar, or the command palette) using OAuth,
 a bearer token, a custom authentication header, or a local stdio command. Choose
 connections per project in Project settings. Credentials use system-encrypted
@@ -194,6 +201,7 @@ src/main            Electron main: SQLite (Drizzle), IPC, agent adapters, pipeli
 src/main/agents     claude / codex CLI adapters and stream parsers
 src/main/orchestration  pipeline, prompts, worker routing, CLAUDE.md/AGENTS.md context
 src/main/projectTools   built-in aide_project MCP server (stdio, out/main/projectTools.js)
+src/main/browserTools   built-in aide_browser Playwright MCP & agy CLI (out/main/browserTools.js)
 src/preload         typed window.aide bridge
 src/renderer        React UI (board, task drawer, terminal, settings)
 src/shared          types shared by both sides

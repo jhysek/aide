@@ -14,6 +14,7 @@
     "icons": "node scripts/generate-icons.mjs"
   },
   "dependencies": {
+    "@playwright/mcp": "0.0.86",
     "better-sqlite3": "^13.2.0",
     "drizzle-orm": "^0.45.4",
     "libsodium-wrappers-sumo": "0.7.15",

@@ -4,11 +4,12 @@ import { dirname, join, relative } from 'node:path'
 import { getVerifyCommands } from '@shared/deployCommands'
 import { detectDefaultVerifyCommands, prepareVerifyDependencies, runVerifyCommands, type VerifyCommandResult } from './verification'
 import { getRepoDescription } from '@shared/repoDescriptions'
-import { TIERS, WORKSPACE_TARGET, repoScanDepth, type AgentConfig, type AgentEvent, type AgentRole, type AttemptMetrics, type FileAnchor, type ImageRequest, type Project, type Provider, type Task, type Tier } from '@shared/types'
+import { TIERS, WORKSPACE_TARGET, repoScanDepth, type AgentConfig, type AgentEvent, type AgentRole, type AttemptMetrics, type FileAnchor, type ImageRequest, type ModelOption, type Project, type Provider, type Task, type Tier } from '@shared/types'
 import { classifyFallbackFailure, exhaustionKey, fallbackChain, isExhausted, modelExhaustionKey } from '../agents/fallback'
 import { cachedQuotaExhausted } from '../agents/quota'
 import { resolveWorkers } from '../agents/workers'
 import { canUseOpenRouterModel, openRouterFallbacks } from '../openrouter/catalog'
+import { setting as openRouterSetting } from '../openrouter/settings'
 import { getAdapter } from '../agents/registry'
 import type { AgentProcess, AgentResult, AgentRunOptions, LaunchProfile } from '../agents/types'
 import { copyAttachments } from '../attachments'
@@ -24,6 +25,10 @@ import { loadProjectContext, projectInstructions, toolsInstructions } from './co
 import { buildProjectToolsContext, projectToolsEnabled, writeProjectToolsContext } from '../projectTools/snapshot'
 import { projectToolsScript } from '../projectTools/script'
 import { listTools } from '../projectTools/handlers'
+import { BROWSER_TOOLS_SERVER } from '@shared/browserTools'
+import { browserCliInstructions, browserMcpInstructions } from '../browserTools/instructions'
+import { createBrowserRunDir, type BrowserRunDir } from '../browserTools/runDir'
+import { browserToolsScript } from '../browserTools/script'
 import type { ReviewContext } from '@shared/projectTools'
 import {
   captureReviewContext,
@@ -35,6 +40,7 @@ import {
   workspaceChangedFiles
 } from './reviewContext'
 import {
+  adapterCapabilities,
   canReuseReviewer,
   compatibleDelivery,
   digest,
@@ -364,8 +370,21 @@ async function runOnce(
   const project = repo.getProject(task.projectId)
   const checkWorkspaceGit = opts.cwd === project.path ? watchWorkspaceGit(project.path) : () => null
   let cleanupTools: (() => void) | null = null
+  let browserRun: BrowserRunDir | null = null
   let reference: Awaited<ReturnType<typeof nativeReviewPacket>> | null = null
   try {
+    const browserScript = launchProfile === 'worker' ? browserToolsScript() : null
+    if (browserScript) browserRun = createBrowserRunDir()
+    const supportsPerRunMcp = adapterCapabilities(agent.provider).perRunMcp
+    const browserImageResponses: 'allow' | 'omit' = (() => {
+      if (agent.provider !== 'openrouter') return 'allow'
+      try {
+        const models = openRouterSetting<{ models?: ModelOption[] }>('openrouter.catalog', { models: [] }).models ?? []
+        return models.find((m) => m.model === agent.model)?.openrouter?.inputModalities.includes('image') === true ? 'allow' : 'omit'
+      } catch {
+        return 'omit'
+      }
+    })()
     // 1-5: capabilities -> project-tools snapshot -> injectable MCP -> effective context strategy.
     const prepared = await prepareEffectiveContext({
       provider: agent.provider,
@@ -377,7 +396,15 @@ async function runOnce(
         return { snapshot, file: written.file, cleanup: written.cleanup }
       },
       resolveMcp: (projectTools) =>
-        resolveMcpForRun({ projectId: task.projectId, readOnly: !!opts.readOnly, provider: agent.provider, ...(projectTools ? { projectTools } : {}) })
+        resolveMcpForRun({
+          projectId: task.projectId,
+          readOnly: !!opts.readOnly,
+          provider: agent.provider,
+          ...(projectTools ? { projectTools } : {}),
+          ...(browserRun && browserScript && supportsPerRunMcp
+            ? { browserTools: { outputDir: browserRun.outputDir, script: browserScript, imageResponses: browserImageResponses } }
+            : {})
+        })
     })
     cleanupTools = prepared.cleanup
     if (prepared.snapshotFailed && prepared.snapshotError) {
@@ -489,7 +516,17 @@ async function runOnce(
       agentOpts.prompt = promptFor(mode)
     }
 
-    agentOpts.systemAppend = systemAppendFor(agent, mode) || undefined
+    const baseSystemAppend = systemAppendFor(agent, mode)
+    let browserAppend = ''
+    if (browserRun && browserScript) {
+      agentOpts.readablePaths = [...(agentOpts.readablePaths ?? []), browserRun.readableAnchor]
+      if (prepared.capabilities.perRunMcp && prepared.mcpServers.some((s) => s.name === BROWSER_TOOLS_SERVER)) {
+        browserAppend = browserMcpInstructions(browserRun.outputDir, { omitImages: browserImageResponses === 'omit' })
+      } else if (!prepared.capabilities.perRunMcp) {
+        browserAppend = browserCliInstructions({ execPath: process.execPath, script: browserScript, outputDir: browserRun.outputDir })
+      }
+    }
+    agentOpts.systemAppend = [baseSystemAppend, browserAppend].filter((s) => s.trim()).join('\n\n') || undefined
     metrics.resumed = !!agentOpts.resumeSessionId
     metrics.stateDigest = digest({ prompt: agentOpts.prompt, fingerprints })
     metrics.promptChars = agentOpts.prompt.length
@@ -540,6 +577,7 @@ async function runOnce(
   } finally {
     repo.addRunEvent(run.id, task.id, metrics)
     cleanupTools?.()
+    browserRun?.cleanup()
     reference?.cleanup()
     ctl.current = null
     ctl.currentRole = null

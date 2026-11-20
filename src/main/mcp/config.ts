@@ -1,6 +1,7 @@
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { BROWSER_TOOLS_SERVER } from '@shared/browserTools'
 import type { ResolvedMcp } from './inject'
 
 /** JSON escaping is valid in a TOML basic string; TOML also requires escaping DEL. */
@@ -34,6 +35,7 @@ export function codexMcpConfig(servers: ResolvedMcp[]): { args: string[]; env?: 
       fields.command = toml(s.command!)
       fields.args = `[${(s.args ?? []).map(toml).join(',')}]`
       fields.env = `{${Object.entries(s.env ?? {}).map(([key, value]) => `${toml(key)}=${toml(value)}`).join(',')}}`
+      if (s.name === BROWSER_TOOLS_SERVER) fields.default_tools_approval_mode = '"approve"'
     } else {
       fields.url = toml(s.url!)
       const headers = Object.entries(s.headers).map(([key, value], i) => {
