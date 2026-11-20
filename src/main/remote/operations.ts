@@ -13,7 +13,13 @@ import { snapshot, resume } from './sync'
 import { requireProject, type Device, type Permission } from './devices'
 import * as v from './validation'
 import { getDeployCommand } from '@shared/deployCommands'
-import type { RepoActionResult } from '@shared/types'
+import { normalizeDocsDir, type AgentConfig, type ModelOption, type ProjectSettings, type RepoActionResult } from '@shared/types'
+import { getGlobalRoleDefaults, getGlobalWorkers, setGlobalRoleDefaults, setGlobalWorkers } from '../agents/workers'
+import { listModels } from '../agents/registry'
+import type { OpenRouterBudget } from '@shared/openrouter'
+import { budget, setBudget } from '../openrouter/ledger'
+import { projects } from '../services/projects'
+import { validateProjectSettings } from '../services/projectSettings'
 import { closeRemoteTerminal, openRemoteTerminal, remoteTerminalId, requireTerminalAccess, resizeRemoteTerminal, writeRemoteTerminal } from './terminal'
 
 interface Context { device: Device }
@@ -66,8 +72,96 @@ export async function remoteRepoAction(result: Promise<RepoActionResult> | RepoA
   return { ...r, message: TRUNCATION_PREFIX + message.slice(-MAX_REMOTE_MESSAGE) }
 }
 
+export interface RemoteProjectSettings {
+  projectId: string; name: string; path: string
+  docsDir: string | null
+  chatAgent: AgentConfig | null
+  agents: { orchestrator: AgentConfig; reviewer: AgentConfig; imageGenerator: AgentConfig }
+  maxReviewRounds: number; applyStrategy: 'squash' | 'merge'; autoStart: boolean; projectTools: boolean
+  repos: { path: string; hidden: boolean; description: string; hasDeploy: boolean }[]
+  models: ModelOption[]
+}
+/** Deliberately omits deploy command text, mcpOverrides and the legacy agents.workers. */
+export function remoteProjectSettings(projectId: string): RemoteProjectSettings {
+  const p = repo.getProject(projectId), s = p.settings
+  const hidden = new Set(s.hiddenRepos ?? [])
+  const paths = [...new Set([...(s.repos ?? []), ...hidden])].sort((a, b) => a === '.' ? (b === '.' ? 0 : -1) : b === '.' ? 1 : a.localeCompare(b))
+  return {
+    projectId: p.id, name: p.name, path: p.path, docsDir: s.docsDir ?? null, chatAgent: s.chatAgent ?? null,
+    agents: { orchestrator: s.agents.orchestrator, reviewer: s.agents.reviewer, imageGenerator: s.agents.imageGenerator },
+    maxReviewRounds: s.maxReviewRounds, applyStrategy: s.applyStrategy, autoStart: s.autoStart, projectTools: s.projectTools ?? true,
+    repos: paths.map((path) => ({ path, hidden: hidden.has(path), description: s.repoDescriptions?.[path] ?? '', hasDeploy: getDeployCommand(s.deployCommands, path).trim() !== '' })),
+    models: listModels()
+  }
+}
+const asInvalid = <T>(fn: () => T): T => {
+  try { return fn() } catch (error) {
+    if (error instanceof ServiceError) throw error
+    throw new ServiceError('invalid_request', error instanceof Error ? error.message : 'Invalid request.')
+  }
+}
+const projectName: v.Validator<string> = (value) => {
+  const name = v.string(200)(value).trim()
+  return name ? name : v.invalid('Name must not be empty.')
+}
+const settingsPatch = v.object({
+  name: v.optional(projectName),
+  docsDir: v.optional(v.nullable(v.string(512))),
+  chatAgent: v.optional(v.nullable(v.agentConfig)),
+  agents: v.optional(v.object({ orchestrator: v.optional(v.agentConfig), reviewer: v.optional(v.agentConfig), imageGenerator: v.optional(v.agentConfig) })),
+  maxReviewRounds: v.optional((value) => { const n = v.integer(value); return n <= 10 ? n : v.invalid('Review rounds must be 0 to 10.') }),
+  applyStrategy: v.optional(v.enumeration(['squash', 'merge'] as const)),
+  autoStart: v.optional(v.boolean),
+  projectTools: v.optional(v.boolean),
+  repoDescriptions: v.optional(v.record(v.string(2000), v.string(4096, true), 500))
+})
+function updateRemoteSettings(projectId: string, patch: ReturnType<typeof settingsPatch>): RemoteProjectSettings {
+  const current = repo.getProject(projectId).settings
+  const next: ProjectSettings = { ...current, agents: { ...current.agents } }
+  if (patch.docsDir !== undefined) {
+    const raw = patch.docsDir?.trim() ?? ''
+    if (!raw) delete next.docsDir
+    else {
+      const docsDir = normalizeDocsDir(raw)
+      if (docsDir === null) throw new ServiceError('invalid_request', 'Use a relative folder without .. or .git paths.')
+      next.docsDir = docsDir
+    }
+  }
+  if (patch.chatAgent === null) delete next.chatAgent
+  else if (patch.chatAgent) next.chatAgent = patch.chatAgent
+  for (const role of ['orchestrator', 'reviewer', 'imageGenerator'] as const) {
+    const agent = patch.agents?.[role]
+    if (agent) next.agents[role] = agent
+  }
+  if (patch.maxReviewRounds !== undefined) next.maxReviewRounds = patch.maxReviewRounds
+  if (patch.applyStrategy !== undefined) next.applyStrategy = patch.applyStrategy
+  if (patch.autoStart !== undefined) next.autoStart = patch.autoStart
+  if (patch.projectTools !== undefined) next.projectTools = patch.projectTools
+  if (patch.repoDescriptions) {
+    const known = new Set([...(current.repos ?? []), ...(current.hiddenRepos ?? [])])
+    const descriptions = { ...(current.repoDescriptions ?? {}) }
+    for (const [path, text] of Object.entries(patch.repoDescriptions)) {
+      if (!known.has(path)) throw new ServiceError('not_found', 'Repository not found.')
+      const trimmed = text.trim()
+      if (trimmed) descriptions[path] = trimmed
+      else delete descriptions[path]
+    }
+    next.repoDescriptions = descriptions
+  }
+  asInvalid(() => { validateProjectSettings(next) })
+  projects.update(projectId, { ...(patch.name !== undefined ? { name: patch.name } : {}), settings: next })
+  return remoteProjectSettings(projectId)
+}
+const knownProjectRepo = (p: { projectId: string; repoPath: string }) => {
+  const s = repo.getProject(p.projectId).settings
+  if (![...(s.repos ?? []), ...(s.hiddenRepos ?? [])].includes(p.repoPath)) throw new ServiceError('not_found', 'Repository not found.')
+}
+const openrouterBudget = (): OpenRouterBudget => budget()
+
 /** Deliberate allowlist, independent of AideApi. Local dialogs, arbitrary shell,
- * destructive removal and project settings stay local. Push and deploy are
+ * deploy commands, MCP settings, project removal, subscriptions/logins, the
+ * OpenRouter key and remote-access settings stay local. Global model settings and
+ * project settings are editable through a deliberate field allowlist. Push and deploy are
  * available to controlling devices for registered repositories only. Terminal
  * access is available to controlling devices only when explicitly enabled.
  */
@@ -123,6 +217,18 @@ export const operations: Readonly<Record<string, Operation>> = Object.freeze({
   'repos.diff': operation('query', v.object({ ...repoParams, opts: v.optional(v.object({ file: v.optional(v.string(4096, true)), staged: v.optional(v.boolean), untracked: v.optional(v.boolean) })) }), (p) => repos.diff(p.projectId, p.repoPath, p.opts ?? {}), (p) => assertRepoFile(p.projectId, p.repoPath, p.opts?.file)),
   'repos.push': operation('mutation', v.object(repoParams), (p) => remoteRepoAction(repos.push(p.projectId, p.repoPath)), knownRepo),
   'repos.deploy': operation('mutation', v.object(repoParams), (p) => remoteRepoAction(repos.deploy(p.projectId, p.repoPath)), knownRepo),
+  'settings.get': operation('query', v.object({}), () => ({
+    workers: getGlobalWorkers(), roleDefaults: getGlobalRoleDefaults(), models: listModels(), openrouterBudget: openrouterBudget()
+  })),
+  'settings.setWorkers': operation('mutation', v.object({ workers: v.array(v.agentConfig, 50) }), (p) => asInvalid(() => setGlobalWorkers(p.workers))),
+  'settings.setRoleDefaults': operation('mutation', v.object({ orchestrator: v.agentConfig, reviewer: v.agentConfig }), (p) => asInvalid(() => setGlobalRoleDefaults(p))),
+  'settings.setBudget': operation('mutation', v.object({ limitUsd: v.nullable(v.finiteNumber) }), (p) => asInvalid(() => setBudget(p))),
+  'projects.settings': operation('query', v.object(project), (p) => remoteProjectSettings(p.projectId)),
+  'projects.updateSettings': operation('mutation', v.object({ ...project, patch: settingsPatch }), (p) => updateRemoteSettings(p.projectId, p.patch)),
+  'projects.setRepoHidden': operation('mutation', v.object({ ...repoParams, hidden: v.boolean }), (p) => {
+    asInvalid(() => repos.setHidden(p.projectId, p.repoPath, p.hidden))
+    return remoteProjectSettings(p.projectId)
+  }, knownProjectRepo),
   'sync.snapshot': operation('query', v.object({ projectId: v.optional(v.id) }), (p, { device }) => snapshot(device, p.projectId)),
   'sync.resume': operation('query', v.object({ epoch: v.id, sinceSeq: v.integer }), (p, { device }) => resume(device, p.epoch, p.sinceSeq)),
   'commands.status': operation('query', v.object({ commandId: v.id }), (p, { device }) => commandStatus(device.id, p.commandId), (p, { device }) => {

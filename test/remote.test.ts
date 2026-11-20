@@ -11,7 +11,7 @@ vi.mock('../src/main/orchestration/pipeline', () => ({ startTask: vi.fn(), cance
 vi.mock('../src/main/terminal/ptyManager', () => ({ killTerminal: vi.fn() }))
 vi.mock('../src/main/orchestration/titles', () => ({ fallbackTitle: (s: string) => s.slice(0, 50), generateTitle: vi.fn() }))
 vi.mock('../src/main/git/worktrees', async (original) => ({ ...await original<typeof import('../src/main/git/worktrees')>(), assertWorktree: vi.fn(), applyToMain: vi.fn(), removeWorktree: vi.fn() }))
-vi.mock('../src/main/agents/registry', () => ({ getAdapter: vi.fn() }))
+vi.mock('../src/main/agents/registry', () => ({ getAdapter: vi.fn(), listModels: vi.fn(() => [{ provider: 'claude', model: 'm1', label: 'M1' }]) }))
 vi.mock('../src/main/orchestration/context', () => ({ loadProjectContext: vi.fn(() => new Promise(() => {})), projectInstructions: vi.fn() }))
 vi.mock('../src/main/usage', () => ({ getSubscriptionUsage: vi.fn() }))
 vi.mock('electron', () => ({ powerSaveBlocker: { start: vi.fn(() => 1), stop: vi.fn() } }))
@@ -227,6 +227,87 @@ describe('remote repo push and deploy', () => {
     expect(out.message.endsWith('aaaEND')).toBe(true)
     expect(out.message.length).toBe(64 * 1024 + 'Earlier output truncated.\n'.length)
     expect(await remoteRepoAction({ ok: false, message: 'short' })).toEqual({ ok: false, message: 'short' })
+  })
+})
+
+describe('remote global and project settings', () => {
+  const agent = { provider: 'codex', model: 'gpt-x' }
+  const claude = { provider: 'claude', model: 'opus' }
+  const patch = (p: unknown, id = 'u', device = 'phone') => call('projects.updateSettings', { projectId: project.id, patch: p }, id, device)
+  const settingsOf = async () => (await call('projects.settings', { projectId: project.id }) as { result: any }).result
+  it('settings.get returns workers, role defaults, models and budget', async () => {
+    const r = await call('settings.get', {}, undefined, 'reader') as { result: any }
+    expect(r.result.workers.length).toBeGreaterThan(0)
+    expect(r.result.roleDefaults).toHaveProperty('orchestrator')
+    expect(r.result.roleDefaults).toHaveProperty('reviewer')
+    expect(r.result.models).toEqual([{ provider: 'claude', model: 'm1', label: 'M1' }])
+    expect(r.result.openrouterBudget).toMatchObject({ limitUsd: null, remainingUsd: null })
+  })
+  it('sets workers, role defaults and budget', async () => {
+    expect(await call('settings.setWorkers', { workers: [{ ...agent, tier: 'hard' }] }, 'w1')).toMatchObject({ ok: true, result: [{ model: 'gpt-x', tier: 'hard' }] })
+    expect(await call('settings.setRoleDefaults', { orchestrator: claude, reviewer: agent }, 'r1')).toMatchObject({ ok: true, result: { orchestrator: claude, reviewer: agent } })
+    expect(await call('settings.setBudget', { limitUsd: 5 }, 'b1')).toMatchObject({ ok: true, result: { limitUsd: 5 } })
+    expect(await call('settings.setBudget', { limitUsd: null }, 'b2')).toMatchObject({ ok: true, result: { limitUsd: null } })
+  })
+  it('maps invalid input to invalid_request', async () => {
+    expect(await call('settings.setWorkers', { workers: [] }, 'w2')).toMatchObject({ ok: false, error: { code: 'invalid_request' } })
+    expect(await call('settings.setWorkers', { workers: [{ provider: 'x', model: 'm' }] }, 'w3')).toMatchObject({ ok: false, error: { code: 'invalid_request' } })
+    expect(await call('settings.setBudget', { limitUsd: -1 }, 'b3')).toMatchObject({ ok: false, error: { code: 'invalid_request' } })
+    expect(await call('settings.setBudget', { limitUsd: 'x' }, 'b4')).toMatchObject({ ok: false, error: { code: 'invalid_request' } })
+  })
+  it.each([
+    ['settings.setWorkers', { workers: [agent] }], ['settings.setRoleDefaults', { orchestrator: agent, reviewer: agent }], ['settings.setBudget', { limitUsd: 1 }],
+    ['projects.updateSettings', { projectId: 'x', patch: {} }], ['projects.setRepoHidden', { projectId: 'x', repoPath: '.', hidden: true }]
+  ])('%s is forbidden for read-only devices', async (op, params) => {
+    expect(await call(op, params, 'ro', 'reader')).toMatchObject({ ok: false, error: { code: 'forbidden' } })
+  })
+  it('projects.settings has the contract shape without deploy text', async () => {
+    mkdirSync(join(project.path, 'sub'))
+    repo.updateProject(project.id, { settings: { ...repo.getProject(project.id).settings, repos: ['.', 'b'], hiddenRepos: ['a'], deployCommands: { b: 'echo secret' }, repoDescriptions: { a: 'Alpha repo' } } })
+    const r = await settingsOf()
+    expect(r).toMatchObject({ projectId: project.id, name: 'Alpha', docsDir: null, chatAgent: null, projectTools: true, models: [{ model: 'm1' }] })
+    expect(Object.keys(r.agents).sort()).toEqual(['imageGenerator', 'orchestrator', 'reviewer'])
+    expect(r.repos).toEqual([
+      { path: '.', hidden: false, description: '', hasDeploy: false },
+      { path: 'a', hidden: true, description: 'Alpha repo', hasDeploy: false },
+      { path: 'b', hidden: false, description: '', hasDeploy: true }])
+    expect(JSON.stringify(r)).not.toContain('secret')
+    expect(JSON.stringify(r)).not.toContain('mcpOverrides')
+  })
+  it('merges patches and clears with null', async () => {
+    const before = repo.getProject(project.id).settings
+    expect(await patch({ name: '  Renamed ', docsDir: 'plans/x', chatAgent: agent, agents: { reviewer: claude }, maxReviewRounds: 3, applyStrategy: 'merge', autoStart: true, projectTools: false, repoDescriptions: { '.': ' root ' } }))
+      .toMatchObject({ ok: true, result: { name: 'Renamed', docsDir: 'plans/x', chatAgent: agent, maxReviewRounds: 3, applyStrategy: 'merge', autoStart: true, projectTools: false, agents: { reviewer: claude, orchestrator: before.agents.orchestrator }, repos: [{ path: '.', description: 'root' }] } })
+    const after = repo.getProject(project.id).settings
+    expect(after.agents.workers).toEqual(before.agents.workers)
+    expect(after.repos).toEqual(['.'])
+    expect(await patch({ repoDescriptions: { '.': '' } }, 'u2')).toMatchObject({ result: { repos: [{ description: '' }] } })
+    expect(await patch({ chatAgent: null, docsDir: null }, 'u3')).toMatchObject({ result: { chatAgent: null, docsDir: null } })
+    expect(await patch({ docsDir: 'x' }, 'u4')).toMatchObject({ result: { docsDir: 'x' } })
+    expect(await patch({ docsDir: '' }, 'u5')).toMatchObject({ result: { docsDir: null } })
+  })
+  it('rejects invalid patches', async () => {
+    expect(await patch({ docsDir: '../x' }, 'i1')).toMatchObject({ ok: false, error: { code: 'invalid_request', message: 'Use a relative folder without .. or .git paths.' } })
+    expect(await patch({ maxReviewRounds: 11 }, 'i2')).toMatchObject({ ok: false, error: { code: 'invalid_request' } })
+    expect(await patch({ maxReviewRounds: -1 }, 'i3')).toMatchObject({ ok: false, error: { code: 'invalid_request' } })
+    expect(await patch({ name: '  ' }, 'i4')).toMatchObject({ ok: false, error: { code: 'invalid_request' } })
+    for (const key of ['deployCommands', 'mcpOverrides', 'repos', 'hiddenRepos', 'repoScanDepth', 'path']) {
+      expect(await patch({ [key]: key === 'path' ? '/x' : {} }, `k-${key}`)).toMatchObject({ ok: false, error: { code: 'invalid_request' } })
+    }
+    expect(await patch({ repoDescriptions: { nope: 'x' } }, 'i5')).toMatchObject({ ok: false, error: { code: 'not_found' } })
+    expect(repo.getProject(project.id).settings.deployCommands).toBeUndefined()
+  })
+  it('hides and unhides repos', async () => {
+    const hide = (hidden: boolean, repoPath = '.', id = 'h') => call('projects.setRepoHidden', { projectId: project.id, repoPath, hidden }, id)
+    expect(await hide(true, '.', 'h1')).toMatchObject({ ok: true, result: { repos: [{ path: '.', hidden: true }] } })
+    expect(await hide(false, '.', 'h2')).toMatchObject({ ok: true, result: { repos: [{ path: '.', hidden: false }] } })
+    expect(await hide(true, 'missing', 'h3')).toMatchObject({ ok: false, error: { code: 'not_found' } })
+  })
+  it('authorizes the project id', async () => {
+    expect(await call('projects.settings', { projectId: other.id })).toMatchObject({ error: { code: 'forbidden' } })
+    expect(await patch({ autoStart: true }, 'a1', 'phone')).toMatchObject({ ok: true })
+    expect(await call('projects.updateSettings', { projectId: other.id, patch: {} }, 'a2')).toMatchObject({ error: { code: 'forbidden' } })
+    expect(await call('projects.setRepoHidden', { projectId: other.id, repoPath: '.', hidden: true }, 'a3')).toMatchObject({ error: { code: 'forbidden' } })
   })
 })
 

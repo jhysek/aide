@@ -1,6 +1,6 @@
 import { validateImages } from '../attachments'
 import { ServiceError } from '../services/errors'
-import { MAX_IMAGES_PER_PROMPT, MAX_IMAGE_BYTES, type ImageUpload } from '@shared/types'
+import { MAX_IMAGES_PER_PROMPT, MAX_IMAGE_BYTES, type AgentConfig, type ImageUpload } from '@shared/types'
 
 export type Validator<T> = (value: unknown) => T
 export function invalid(message = 'Invalid parameters.'): never { throw new ServiceError('invalid_request', message) }
@@ -39,4 +39,19 @@ export const images: Validator<ImageUpload[]> = (value) => {
   const result = array(upload, MAX_IMAGES_PER_PROMPT)(value)
   try { validateImages(result) } catch (error) { invalid(error instanceof Error ? error.message : 'Invalid image.') }
   return result
+}
+export const nullable = <T>(validator: Validator<T>): Validator<T | null> => (value) => value === null ? null : validator(value)
+export const record = <T>(validator: Validator<T>, key: Validator<string>, max: number): Validator<Record<string, T>> => (value) => {
+  if (!value || typeof value !== 'object' || Array.isArray(value) || ![null, Object.prototype].includes(Object.getPrototypeOf(value))) invalid('Expected an object.')
+  const entries = Object.entries(value as Record<string, unknown>)
+  if (entries.length > max || Reflect.ownKeys(value as object).some((k) => typeof k !== 'string')) invalid('Invalid object.')
+  return Object.fromEntries(entries.map(([k, item]) => [key(k), validator(item)]))
+}
+export const finiteNumber: Validator<number> = (value) => typeof value === 'number' && Number.isFinite(value) ? value : invalid('Expected a number.')
+const providers = ['claude', 'codex', 'gemini', 'openrouter'] as const
+const tiers = ['trivial', 'light', 'standard', 'hard'] as const
+const agentShape = object({ provider: enumeration(providers), model: string(256, true), tier: optional(enumeration(tiers)), label: optional(string(256)) })
+export const agentConfig: Validator<AgentConfig> = (value) => {
+  const parsed = agentShape(value)
+  return Object.fromEntries(Object.entries(parsed).filter(([, item]) => item !== undefined)) as unknown as AgentConfig
 }
