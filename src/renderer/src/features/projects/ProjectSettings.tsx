@@ -317,6 +317,18 @@ function SettingsBody({ project, onClose }: { project: Project; onClose: () => v
               <span className="block text-[11.5px] text-faint">When the worker and reviewer share a provider, review uses a hard/standard worker from another provider (Claude/Codex/Gemini).</span>
             </span>
           </label>
+          <label className="mt-3 flex items-start gap-2 text-[12.5px] text-muted">
+            <input
+              type="checkbox"
+              className="mt-0.5 accent-[#8b7bff]"
+              checked={draft.settings.tierEscalation !== false}
+              onChange={(e) => setSetting('tierEscalation', e.target.checked)}
+            />
+            <span>
+              Escalate worker tier after failed fix rounds
+              <span className="block text-[11.5px] text-faint">If the reviewer still requests changes after a fix round, the next fix goes to a worker one tier up with a handoff packet.</span>
+            </span>
+          </label>
           <p className="mt-2.5 text-[11.5px] text-faint">
             Default roles, workers and per-tier fallback priorities are configured globally in Settings → Models &amp; tiers.
           </p>

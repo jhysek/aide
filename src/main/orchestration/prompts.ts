@@ -5,6 +5,7 @@ import { getRepoDescription } from '@shared/repoDescriptions'
 import type { RepoOverview } from '../git/repos'
 import { projectPath } from '../git/paths'
 import { PROJECT_CONTEXT_CONTRACT } from './context'
+import type { LedgerEntry } from './escalation'
 
 export type { DispatchPlan, RepoAssignment } from '@shared/types'
 
@@ -446,6 +447,49 @@ export function fixPrompt(review: ReviewResult, updatedImages: string[] = []): s
 ${review.summary}
 
 ${comments}${imgs}
+
+Address every point and reply with concise evidence of changes and verification.
+${WORKER_ASK}`
+}
+
+export interface EscalationPacket {
+  fromLabel: string
+  fromTier: Tier
+  toTier: Tier
+  fixRounds: number
+  changedFiles: { path: string; insertions?: number; deletions?: number; binary?: boolean }[]
+  verification: string
+  ledger: LedgerEntry[]
+  resolved: string[]
+}
+
+export function escalationFixPrompt(review: ReviewResult, packet: EscalationPacket, updatedImages: string[] = []): string {
+  const maxFiles = 50
+  const files = packet.changedFiles.slice(0, maxFiles).map((f) =>
+    f.binary ? `- ${f.path} binary` : f.insertions !== undefined || f.deletions !== undefined ? `- ${f.path} +${f.insertions ?? 0} -${f.deletions ?? 0}` : `- ${f.path}`
+  )
+  if (packet.changedFiles.length > maxFiles) files.push(`…and ${packet.changedFiles.length - maxFiles} more`)
+  const maxVerification = 4000
+  const verification = packet.verification.trim()
+  const verificationText = verification.length > maxVerification ? `${verification.slice(0, maxVerification)}\n…[truncated]` : verification
+  const ledger = packet.ledger
+    .map((e, i) => `${i + 1}. [${e.status === 'repeated' ? `repeated since round ${e.firstSeenRound}` : 'new'}] ${e.text}`)
+    .join('\n')
+  const resolved = packet.resolved.length ? `\n\nResolved earlier:\n${packet.resolved.map((r) => `- ${r}`).join('\n')}` : ''
+  const imgs = imagesBlock(updatedImages, 'Updated or newly attached images (inspect):')
+  return `This task was escalated from ${packet.fromTier} (${packet.fromLabel}) to ${packet.toTier} after ${packet.fixRounds} fix round(s) still drew requested changes. The worktree already contains the earlier attempts; inspect \`git diff\` and the files before editing.
+
+Current diff summary:
+${files.join('\n') || '(none)'}
+
+Previous worker verification output:
+${verificationText || '(none)'}
+
+Findings ledger:
+${ledger}${resolved}
+
+Reviewer summary:
+${review.summary}${imgs}
 
 Address every point and reply with concise evidence of changes and verification.
 ${WORKER_ASK}`

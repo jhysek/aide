@@ -11,7 +11,7 @@ const settings = z.object({
   codexApps: z.boolean().optional(), docsDir: z.string().optional(), mcpOverrides: z.record(z.string(), z.boolean()).optional(), chatAgent: agent.optional(),
   agents: z.object({ orchestrator: agent, workers: z.array(agent), reviewer: agent, imageGenerator: agent }).strict(),
   maxReviewRounds: z.number().int().nonnegative(), applyStrategy: z.enum(['squash', 'merge']), autoStart: z.boolean(),
-  repos: paths.optional(), hiddenRepos: paths.optional(), deployCommands: strings.optional(), repoDescriptions: strings.optional(), repoScanDepth: z.number().int().optional(), projectTools: z.boolean().optional(), crossFamilyReview: z.boolean().optional()
+  repos: paths.optional(), hiddenRepos: paths.optional(), deployCommands: strings.optional(), repoDescriptions: strings.optional(), repoScanDepth: z.number().int().optional(), projectTools: z.boolean().optional(), crossFamilyReview: z.boolean().optional(), tierEscalation: z.boolean().optional()
 }).strict()
 /** Connections/credentials are desktop-local app settings, never project/remote data. */
 export function validateProjectSettings(input: unknown): ProjectSettings {

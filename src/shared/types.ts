@@ -62,6 +62,8 @@ export interface ProjectSettings {
   autoStart: boolean
   /** Prefer a reviewer from a different model family than the worker. Undefined = enabled. */
   crossFamilyReview?: boolean
+  /** Escalate the worker one tier after a failed fix round. Undefined = enabled. */
+  tierEscalation?: boolean
   /** Git repos inside the project folder (relative paths, '.' = root). Undefined = never scanned. */
   repos?: string[]
   /** Repos (relative paths) the user hid from the Repos tab. Still scanned, just not shown. */

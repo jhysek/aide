@@ -44,6 +44,7 @@ import {
   REVIEWER_REUSE_BY_PROVIDER
 } from './runContext'
 import { pickWorker, reviewerFor } from './routing'
+import { findingsLedger, pickEscalatedWorker, resolvedFindings, shouldEscalate } from './escalation'
 import { followUpRoute } from './triage'
 import { prepareRepository, RepositoryPreparationError } from './repositories'
 import { isBlankTitle } from './titleText'
@@ -68,6 +69,7 @@ import {
   reviewerFixPrompt,
   reviewerPrompt,
   steeringPrompt,
+  escalationFixPrompt,
   parseAcceptanceCriteria,
   parseFileAnchors,
   parseReferenceFiles,
@@ -717,6 +719,8 @@ async function runPipeline(ctl: Control, taskId: string, opts: StartOptions): Pr
     let worker: AgentConfig
     let workerTurnPromptFor: (m: PromptMode) => string
     let workerIsBootstrap = true
+    let manualWorker = false
+    let orchestratorExecutor = false
     let sessionId: string | null = null
     let imageRequests: ImageRequest[] = []
     let planInstructions: string | undefined
@@ -754,6 +758,7 @@ async function runPipeline(ctl: Control, taskId: string, opts: StartOptions): Pr
       sessionId = previous.sessionId
       workerTurnPromptFor = (m) => humanFeedbackPrompt(task, opts.feedback ?? '', { applied: wasApplied, resumed: !!previous.sessionId && !m.fresh }, opts.feedbackImages, repoCtx, repoDesc, null, m)
     } else if (dispatched) {
+      orchestratorExecutor = dispatched.executor === 'orchestrator'
       worker = dispatched.executor === 'orchestrator' ? agents.orchestrator : pickWorker(workers, dispatched.tier, dispatched.workerIndex).worker
       reviewEnabled = !task.skipReview && dispatched.review !== false
       workerTurnPromptFor = (m) => workerPrompt(task, dispatched, opts.feedback, opts.feedbackImages, repoCtx, repoDesc, m)
@@ -763,6 +768,7 @@ async function runPipeline(ctl: Control, taskId: string, opts: StartOptions): Pr
       planTargets = dispatched.targetFiles ?? []
       planRefs = dispatched.referenceFiles ?? []
     } else if (opts.workerIndex !== undefined && !isFollowUp && workers[opts.workerIndex]) {
+      manualWorker = true
       worker = workers[opts.workerIndex]
       workerTurnPromptFor = (m) => workerPrompt(task, null, opts.feedback, opts.feedbackImages, repoCtx, repoDesc, m)
       imageRequests = parseImageRequests(opts.imageRequests)
@@ -862,6 +868,7 @@ async function runPipeline(ctl: Control, taskId: string, opts: StartOptions): Pr
     let lastReviewer: { agent: AgentConfig; sessionId: string; reusedCount: number } | null = null
     let findings: string[] = []
     let fixes = 0
+    const findingsHistory: string[][] = []
     for (;;) {
       if (!isWorkspace) await assertWorktree(repoPath, cwd, task.branch)
       const currentTurnFor = workerTurnPromptFor
@@ -1045,7 +1052,35 @@ async function runPipeline(ctl: Control, taskId: string, opts: StartOptions): Pr
       }
       fixes++
       workerIsBootstrap = false
-      workerTurnPromptFor = (m) => fixPrompt(review, m.continuation ? (m.images ?? []) : [])
+      const fixesCompleted = fixes - 1
+      const escalated = shouldEscalate({ enabled: project.settings.tierEscalation !== false, fixesCompleted, manualWorker, orchestratorExecutor: orchestratorExecutor || agentKey(worker) === agentKey(agents.orchestrator) })
+        ? pickEscalatedWorker(workers, worker)
+        : null
+      if (escalated) {
+        const ledger = findingsLedger(findingsHistory, review.comments)
+        const repeated = ledger.filter((e) => e.status === 'repeated').length
+        const fromLabel = label(worker)
+        const packet = {
+          fromLabel,
+          fromTier: escalated.from,
+          toTier: escalated.to,
+          fixRounds: fixesCompleted,
+          changedFiles: captured?.files ?? changedFiles?.map((path) => ({ path })) ?? [],
+          verification: res.finalText,
+          ledger,
+          resolved: resolvedFindings(findingsHistory, review.comments)
+        }
+        worker = escalated.worker
+        sessionId = null
+        repo.addRunEvent(repo.listRuns(taskId).at(-1)!.id, taskId, {
+          type: 'system',
+          text: `Escalating worker: ${escalated.from} → ${escalated.to} · ${label(worker)} (after ${fixesCompleted} failed fix round(s)${repeated ? `, ${repeated} repeated finding(s)` : ''})`
+        })
+        workerTurnPromptFor = (m) => escalationFixPrompt(review, packet, m.continuation ? (m.images ?? []) : [])
+      } else {
+        workerTurnPromptFor = (m) => fixPrompt(review, m.continuation ? (m.images ?? []) : [])
+      }
+      findingsHistory.push(review.comments)
     }
   } catch (e) {
     if (e instanceof CancelledError || ctl.cancelled) {
