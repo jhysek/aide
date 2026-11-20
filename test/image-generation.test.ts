@@ -230,7 +230,7 @@ describe('image generation pipeline', () => {
     startTask(task.id)
     const done = await settle(task.id)
     rmSync(join(done.worktreePath!, requests[0].path))
-    startTask(task.id, { feedback: 'Adjust the page', imageRequests: requests, workerIndex: 0 })
+    startTask(task.id, { feedback: 'Redesign the page', imageRequests: requests, workerIndex: 0 })
     await settle(task.id)
     // The follow-up goes through the orchestrator, whose new plan asks for the images again.
     expect(imageCalls()).toHaveLength(2)

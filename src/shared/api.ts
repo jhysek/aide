@@ -84,7 +84,7 @@ export interface AideApi {
   tasks: {
     list(projectId: string): Promise<Task[]>
     /** `title` may be empty; an AI then generates it from the description. */
-    create(input: { projectId: string; title: string; description: string; images?: ImageUpload[]; mode?: TaskMode; skipReview?: boolean }): Promise<Task>
+    create(input: { projectId: string; title: string; description: string; images?: ImageUpload[]; mode?: TaskMode; skipReview?: boolean; direct?: boolean }): Promise<Task>
     update(id: string, patch: { title?: string; description?: string }): Promise<Task>
     remove(id: string): Promise<void>
     /** Moves a task to `column`; `orderedIds` is the full new order of that column. */

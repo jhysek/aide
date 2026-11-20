@@ -44,6 +44,7 @@ import {
   REVIEWER_REUSE_BY_PROVIDER
 } from './runContext'
 import { pickWorker, reviewerFor } from './routing'
+import { followUpRoute } from './triage'
 import { prepareRepository, RepositoryPreparationError } from './repositories'
 import { isBlankTitle } from './titleText'
 import { ensureTitle, isTitlePending } from './titles'
@@ -572,7 +573,7 @@ export interface StartOptions {
   workerIndex?: number
   /** Bitmap requests passed to split children that skip the orchestrator. */
   imageRequests?: ImageRequest[]
-  /** Human follow-up prompt: the orchestrator plans it first, then a worker runs it (resuming the last session if the same worker is picked). */
+  /** Targeted human follow-ups resume a warm worker; larger changes and architectural pivots go through the orchestrator. */
   feedback?: string
   /** Absolute paths of images attached to the human feedback. */
   feedbackImages?: string[]
@@ -669,7 +670,7 @@ async function runPipeline(ctl: Control, taskId: string, opts: StartOptions): Pr
       if (targets.kind === 'single' && !task.dispatchPlan) {
         task = repo.updateTask(taskId, { repo: targets.repo })
       } else {
-        visibleRepos = targets.kind === 'multi' ? targets.repos : []
+        visibleRepos = targets.kind === 'multi' ? targets.repos : [targets.repo]
         const result = await dispatchTask(ctl, task, project, visibleRepos, images, opts, previousFailure)
         if ('needsInput' in result) {
           finishNeedsInput(taskId, result.needsInput)
@@ -721,14 +722,16 @@ async function runPipeline(ctl: Control, taskId: string, opts: StartOptions): Pr
     let reviewEnabled = !task.skipReview
 
     const previous = lastWorker(taskId, workers)
-    // A follow-up prompt is planned by the orchestrator first; only conflict resolution goes straight to a worker.
+    // Targeted follow-ups can resume a warm worker; applied work and architectural pivots need planning.
     const isFollowUp = !!(opts.feedback || opts.feedbackImages?.length) && !opts.resolveConflicts
+    const questionRole = wasNeedsInput ? repo.listRuns(taskId).at(-1)?.role : undefined
     // Answering a worker's own question is not a new prompt: resume that worker directly.
-    const answersWorker = isFollowUp && !!previous && wasNeedsInput && repo.listRuns(taskId).at(-1)?.role === 'worker'
+    const answersWorker = isFollowUp && !!previous && questionRole === 'worker'
     // The orchestrator frames a follow-up only when earlier work exists; an answer to its first-planning question is the whole task.
     const hasEarlierWork = !!previous || wasApplied
     const feedbackNote = opts.feedback ? `You: ${opts.feedback}${opts.feedbackImages?.length ? `\n📎 ${opts.feedbackImages.length} image(s) attached` : ''}` : undefined
     let noteShown = false
+    let workerRouteNote: string | undefined
     if (opts.resolveConflicts && !isWorkspace) {
       setStatus(taskId, 'Merging main into the worktree…')
       const conflicts = await mergeMainIntoWorktree(repoPath, cwd)
@@ -757,6 +760,15 @@ async function runPipeline(ctl: Control, taskId: string, opts: StartOptions): Pr
       worker = workers[opts.workerIndex]
       workerTurnPromptFor = (m) => workerPrompt(task, null, opts.feedback, opts.feedbackImages, repoCtx, repoDesc, m)
       imageRequests = parseImageRequests(opts.imageRequests)
+    } else if (task.direct && !isFollowUp && !dispatched) {
+      worker = pickWorker(workers, 'light').worker
+      workerTurnPromptFor = (m) => workerPrompt(task, null, opts.feedback, opts.feedbackImages, repoCtx, repoDesc, m)
+      workerRouteNote = `Direct: orchestrator skipped · light → ${label(worker)}`
+    } else if (isFollowUp && previous?.sessionId && !wasApplied && questionRole !== 'orchestrator' && followUpRoute(opts.feedback ?? '', opts.feedbackImages?.length ?? 0) === 'resume') {
+      worker = previous.worker
+      sessionId = previous.sessionId
+      workerTurnPromptFor = (m) => humanFeedbackPrompt(task, opts.feedback ?? '', { applied: false, resumed: !m.fresh }, opts.feedbackImages, repoCtx, repoDesc, null, m)
+      workerRouteNote = `Follow-up sent to warm session · ${label(worker)} (orchestrator skipped)`
     } else {
       const orchPromptFor = (m: PromptMode) =>
         orchestratorPrompt(task, workers, opts.feedback, opts.feedbackImages, repoDesc, isFollowUp && hasEarlierWork ? { applied: wasApplied } : undefined, m)
@@ -862,8 +874,10 @@ async function runPipeline(ctl: Control, taskId: string, opts: StartOptions): Pr
         resumeSessionId: sessionId,
         repoCtx,
         repoDesc,
-        note: fixes === 0 && !noteShown ? feedbackNote : undefined
+        note: [fixes === 0 && !noteShown ? feedbackNote : undefined, workerRouteNote].filter(Boolean).join('\n') || undefined
       })
+      noteShown = true
+      workerRouteNote = undefined
       const res = ran.res
       if (agentKey(ran.agent) !== agentKey(worker)) sessionId = null
       worker = ran.agent
@@ -1089,14 +1103,30 @@ async function runPlanPipeline(ctl: Control, task: Task, project: Project, opts:
     const requests = extractTaskRequests(ran.res.finalText)
     const documentPath = savePlan(project, task, requests.markdown)
     if (ctl.cancelled) throw new CancelledError()
+    const targets = requests.tasks?.length
+      ? await taskTargets(project.path, { hidden: project.settings.hiddenRepos ?? [], depth: repoScanDepth(project.settings) })
+      : null
+    if (ctl.cancelled) throw new CancelledError()
     const created = requests.tasks?.length
-      ? repo.createTasks(requests.tasks.map((t) => ({ ...t, projectId: task.projectId, mode: 'implement' as const, parentId: task.id })))
+      ? repo.createTasks(requests.tasks.map((t) => {
+        const target = targets?.kind === 'single' ? targets.repo
+          : t.repo && (repos.includes(t.repo) || (t.repo === WORKSPACE_TARGET && !ctx.isGitRepo)) ? t.repo : null
+        const dispatchPlan: DispatchPlan | null = t.tier && target ? {
+          summary: t.title,
+          question: '',
+          assignments: [{ repo: target, newRepo: false, title: t.title, tier: t.tier, workerIndex: -1, review: t.review !== false, executor: 'worker', summary: t.title, instructions: '', acceptanceCriteria: [], images: [] }]
+        } : null
+        return { title: t.title, description: t.description, projectId: task.projectId, mode: 'implement' as const, parentId: task.id, dispatchPlan }
+      }))
       : []
     const text = `Plan saved to ${documentPath}${created.length ? ` · Created ${created.length} task${created.length === 1 ? '' : 's'}` : ''}`
     repo.updateTask(task.id, { documentPath, column: 'done', runState: 'idle', statusText: text })
     const runId = repo.listRuns(task.id).at(-1)!.id
     repo.addRunEvent(runId, task.id, { type: 'system', text })
-    if (created.length) repo.addRunEvent(runId, task.id, { type: 'system', text: `Created tasks:\n${created.map((t) => `- ${t.title}`).join('\n')}` })
+    if (created.length) repo.addRunEvent(runId, task.id, { type: 'system', text: `Created tasks:\n${created.map((t) => {
+      const a = t.dispatchPlan?.assignments[0]
+      return `- ${t.title}${a ? ` (${a.repo} · ${a.tier}, preplanned)` : ''}`
+    }).join('\n')}` })
     if (requests.error) repo.addRunEvent(runId, task.id, { type: 'system', text: `Task request ignored: ${requests.error}. No tasks were created.` })
     return
   }
@@ -1157,6 +1187,12 @@ async function dispatchTask(
   if (!plan.assignments.length) {
     throw new Error(`Dispatch repository failed in ${project.path}: orchestrator did not pick any repository for this task (and did not create a new one)${plan.summary ? `: ${plan.summary}` : ''}`)
   }
+  // Direct still needs repository selection before its first worker, including answers to dispatcher questions.
+  const direct = task.direct && !lastWorker(task.id, workers)
+  if (direct) {
+    plan = { ...plan, assignments: plan.assignments.map((a) => ({ ...a, tier: 'light', workerIndex: -1, executor: 'worker' })) }
+    note('Direct: repository selection still uses the dispatcher; execution uses light-tier workers')
+  }
   for (const path of new Set(plan.assignments.filter((x) => x.newRepo).map((a) => a.repo))) {
     try {
       await createRepository(project, path)
@@ -1195,6 +1231,7 @@ async function dispatchTask(
       repo: a.repo,
       parentId: task.id,
       skipReview: task.skipReview,
+      direct,
       // Instructions already live in the child description, including on fresh-session fallbacks.
       dispatchPlan: { summary: a.summary, assignments: [{ ...a, newRepo: false, instructions: '' }], question: '' }
     }

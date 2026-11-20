@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import type { AgentEvent, Project } from '../src/shared/types'
+import type { AgentEvent, Project, Tier } from '../src/shared/types'
 import type { AgentResult, AgentRunOptions } from '../src/main/agents/types'
 
 vi.mock('../src/main/events', () => ({ emit: { taskChanged: vi.fn(), taskRemoved: vi.fn(), runChanged: vi.fn(), runEvent: vi.fn(), chatChanged: vi.fn() } }))
@@ -15,6 +15,9 @@ import { getAdapter } from '../src/main/agents/registry'
 import { initAttachments } from '../src/main/attachments'
 import { isRunning, parsePlan, startTask } from '../src/main/orchestration/pipeline'
 import { dispatchSchema, ORCHESTRATOR_SCHEMA, orchestratorPrompt } from '../src/main/orchestration/prompts'
+import { pickWorker } from '../src/main/orchestration/routing'
+import { resolveWorkers } from '../src/main/agents/workers'
+import { followUpRoute } from '../src/main/orchestration/triage'
 
 const sh = (cwd: string, ...args: string[]) => execFileSync('git', args, { cwd, encoding: 'utf8' }).trim()
 const ok = (structured: unknown, finalText = ''): AgentResult => ({ exitCode: 0, sessionId: 's', finalText, structured, isError: false, cancelled: false })
@@ -54,6 +57,9 @@ beforeEach(() => {
       if (props.verdict) {
         calls.push({ role: 'reviewer', prompt: opts.prompt, resume: opts.resumeSessionId })
         result = ok({ verdict: 'approve', summary: 'fine', comments: [] })
+      } else if (props.assignments) {
+        calls.push({ role: 'orchestrator', prompt: opts.prompt, resume: opts.resumeSessionId })
+        result = ok({ summary: 'Revised plan', question: '', assignments: [{ ...plan, repo: '.', title: 't' }] })
       } else if (props.tier) {
         calls.push({ role: 'orchestrator', prompt: opts.prompt, resume: opts.resumeSessionId })
         result = ok(plan)
@@ -93,6 +99,67 @@ async function finishedTask() {
 
 const roles = () => calls.map((c) => c.role)
 const workerCall = () => calls.find((c) => c.role === 'worker')!
+const preplannedTask = (tier: Tier = 'light') => repo.createTask({
+  projectId: project.id, title: 'Preplanned edit', description: 'Edit README.md and verify the copy.',
+  dispatchPlan: { summary: 'Edit', question: '', assignments: [{ repo: '.', newRepo: false, title: 'Edit', tier, workerIndex: -1, review: false, executor: 'worker', summary: 'Edit', instructions: '', acceptanceCriteria: [], images: [] }] }
+})
+
+describe('orchestrator bypass', () => {
+  it.each<Tier>(['trivial', 'light', 'standard', 'hard'])('starts preplanned %s tasks directly on the chosen worker', async (tier) => {
+    const task = preplannedTask(tier)
+    startTask(task.id)
+    expect(await wait(task.id)).toMatchObject({ repo: '.', dispatchPlan: null, column: 'review', runState: 'waiting', skipReview: false })
+    expect(roles()).toEqual(['worker'])
+    expect(repo.listRuns(task.id).map((r) => r.role)).toEqual(['worker'])
+    expect(workerOptions[0].model).toBe(pickWorker(resolveWorkers(project.settings.agents.workers), tier, -1).worker.model)
+    expect(workerCall().prompt).toContain(task.description)
+  })
+
+  it('clears a preplanned assignment and replans when started with feedback', async () => {
+    const task = preplannedTask()
+    startTask(task.id, { feedback: 'Use a different approach' })
+    expect(await wait(task.id)).toMatchObject({ repo: '.', dispatchPlan: null, runState: 'waiting' })
+    expect(roles()).toEqual(['orchestrator', 'worker', 'reviewer'])
+    expect(calls[0].prompt).toContain('Use a different approach')
+    expect(workerCall().prompt).toContain('do it')
+  })
+
+  it('replans a retry after the preplanned worker failed', async () => {
+    const task = preplannedTask()
+    vi.mocked(getAdapter).mockImplementationOnce(() => ({ provider: 'claude', run: () => ({ result: Promise.resolve({ ...ok(null), isError: true, errorMessage: 'Invalid edit', exitCode: 1 }), cancel: vi.fn() }) }))
+    startTask(task.id)
+    expect(await wait(task.id)).toMatchObject({ dispatchPlan: null, runState: 'failed' })
+    startTask(task.id)
+    expect((await wait(task.id)).runState).toBe('waiting')
+    expect(repo.listRuns(task.id).map((r) => r.role)).toEqual(['worker', 'orchestrator', 'worker', 'reviewer'])
+  })
+
+  it('runs direct tasks on a light-tier worker with review enabled', async () => {
+    const task = repo.createTask({ projectId: project.id, title: 'Direct edit', description: 'Fix README copy', direct: true })
+    startTask(task.id)
+    expect(await wait(task.id)).toMatchObject({ direct: true, column: 'review', runState: 'waiting' })
+    expect(roles()).toEqual(['worker', 'reviewer'])
+    expect(workerOptions[0].model).toBe(pickWorker(resolveWorkers(project.settings.agents.workers), 'light').worker.model)
+    const events = repo.listRuns(task.id).flatMap((r) => repo.listRunEvents(r.id))
+    expect(events.some((e) => e.event.type === 'system' && e.event.text.includes('Direct: orchestrator skipped · light'))).toBe(true)
+    calls.length = 0
+    startTask(task.id, { feedback: 'Redesign the settings UI' })
+    await wait(task.id)
+    expect(roles()).toEqual(['orchestrator', 'worker', 'reviewer'])
+  })
+
+  it('persists direct choices and migrates existing tasks to false', () => {
+    const task = repo.createTask({ projectId: project.id, title: 'Direct', description: '', direct: true })
+    expect(repo.getTask(task.id).direct).toBe(true)
+    getDb().$client.close()
+    initDb(join(dir, 'data'))
+    expect(repo.getTask(task.id).direct).toBe(true)
+    getDb().$client.exec('ALTER TABLE tasks DROP COLUMN direct')
+    getDb().$client.close()
+    initDb(join(dir, 'data'))
+    expect(repo.getTask(task.id).direct).toBe(false)
+  })
+})
 
 describe('execution plan contract', () => {
   it.each([
@@ -151,7 +218,7 @@ describe('task review choices', () => {
     calls.length = 0
     startTask(task.id, { feedback: 'One more simple edit' })
     expect(await wait(task.id)).toMatchObject({ column: 'review', runState: 'waiting' })
-    expect(roles()).toEqual(['orchestrator', 'worker'])
+    expect(roles()).toEqual(['worker'])
   })
 
   it('skips review when the orchestrator judges it unnecessary', async () => {
@@ -189,16 +256,51 @@ describe('task review choices', () => {
   })
 })
 
-describe('follow-up prompts go to the orchestrator', () => {
-  it('plans the follow-up before the worker runs', async () => {
+describe('follow-up routing', () => {
+  it('resumes the warm worker for targeted follow-ups without an orchestrator', async () => {
     const task = await finishedTask()
+    const runCount = repo.listRuns(task.id).length
     startTask(task.id, { feedback: 'also add dark mode' })
     await wait(task.id)
-    expect(roles()).toEqual(['orchestrator', 'worker', 'reviewer'])
-    expect(calls[0].prompt).toContain('also add dark mode')
-    expect(calls[0].prompt).toMatch(/follow-up/i)
+    expect(roles()).toEqual(['worker', 'reviewer'])
+    expect(repo.listRuns(task.id).slice(runCount).map((r) => r.role)).toEqual(['worker', 'reviewer'])
+    expect(workerCall().resume).toBe('sess-1')
     expect(workerCall().prompt).toContain('also add dark mode')
+    expect(workerCall().prompt).not.toContain('<plan from="orchestrator">')
+    const notes = repo.listRuns(task.id).slice(runCount).flatMap((r) => repo.listRunEvents(r.id)).filter((e) => e.event.type === 'system').map((e) => (e.event as { text: string }).text).join('\n')
+    expect(notes).toContain('Follow-up sent to warm session')
+    expect(notes.match(/You: also add dark mode/g)).toHaveLength(1)
+  })
+
+  it.each([['long', 'x'.repeat(1201)], ['pivot', 'Redesign the UI'], ['explicit /plan', '/plan a new feature']])('plans %s follow-ups', async (_name, feedback) => {
+    const task = await finishedTask()
+    startTask(task.id, { feedback })
+    await wait(task.id)
+    expect(roles()).toEqual(['orchestrator', 'worker', 'reviewer'])
     expect(workerCall().prompt).toContain('<plan from="orchestrator">')
+  })
+
+  it('plans follow-ups without a saved worker session', async () => {
+    const task = await finishedTask()
+    const worker = repo.listRuns(task.id).find((r) => r.role === 'worker')!
+    repo.updateRun(worker.id, { cliSessionId: null })
+    startTask(task.id, { feedback: 'Fix the typo' })
+    await wait(task.id)
+    expect(roles()).toEqual(['orchestrator', 'worker', 'reviewer'])
+  })
+
+  it('plans follow-ups after applying the previous work', async () => {
+    const task = await finishedTask()
+    const saved = repo.getTask(task.id)
+    sh(project.path, 'merge', '--ff-only', saved.branch!)
+    const commit = sh(project.path, 'rev-parse', 'HEAD')
+    sh(project.path, 'worktree', 'remove', saved.worktreePath!)
+    sh(project.path, 'branch', '-D', saved.branch!)
+    repo.updateTask(task.id, { worktreePath: null, branch: null, appliedCommit: commit })
+    startTask(task.id, { feedback: 'Fix the typo' })
+    expect((await wait(task.id)).runState).toBe('waiting')
+    expect(roles()).toEqual(['orchestrator', 'worker', 'reviewer'])
+    expect(calls[0].prompt).toContain('already merged into main')
   })
 
   it('resumes the previous session when the same worker is picked', async () => {
@@ -211,7 +313,7 @@ describe('follow-up prompts go to the orchestrator', () => {
   it('starts fresh when the orchestrator picks a different worker', async () => {
     const task = await finishedTask()
     plan = { ...plan, tier: 'standard' }
-    startTask(task.id, { feedback: 'more' })
+    startTask(task.id, { feedback: 'Use a different approach' })
     await wait(task.id)
     expect(workerCall().resume ?? null).toBeNull()
   })
@@ -219,7 +321,7 @@ describe('follow-up prompts go to the orchestrator', () => {
   it('stops with needs_input when the orchestrator asks, without running a worker', async () => {
     const task = await finishedTask()
     plan = { ...plan, question: 'Which theme?' }
-    startTask(task.id, { feedback: 'more' })
+    startTask(task.id, { feedback: 'Redesign the theme' })
     const t = await wait(task.id)
     expect(t).toMatchObject({ runState: 'needs_input' })
     expect(t.statusText).toContain('Which theme?')
@@ -229,7 +331,7 @@ describe('follow-up prompts go to the orchestrator', () => {
   it('keeps the original follow-up when the orchestrator asks and the user answers', async () => {
     const task = await finishedTask()
     plan = { ...plan, question: 'Which theme?' }
-    startTask(task.id, { feedback: 'add dark mode' })
+    startTask(task.id, { feedback: 'Redesign the theme and add dark mode' })
     const asked = await wait(task.id)
     expect(asked.statusText).toContain('add dark mode')
     plan = { ...plan, question: '' }
@@ -239,6 +341,28 @@ describe('follow-up prompts go to the orchestrator', () => {
     expect(calls[0].prompt).toContain('add dark mode')
     expect(workerCall().prompt).toContain('add dark mode')
     expect(workerCall().prompt).toContain('Solarized')
+  })
+
+  it.each([
+    ['long request', 'Adjust the spacing. '.repeat(70)],
+    ['truncated pivot', `${'Adjust copy. '.repeat(75)}Redesign the layout`]
+  ])('returns answers to the orchestrator after a %s was shortened in the saved question', async (_name, feedback) => {
+    const task = await finishedTask()
+    plan = { ...plan, question: 'Which theme?' }
+    startTask(task.id, { feedback })
+    const asked = await wait(task.id)
+    expect(asked.runState).toBe('needs_input')
+    expect(roles()).toEqual(['orchestrator'])
+    const answer = `You asked:\n${asked.statusText}\n\nThe user answered:\nSolarized`
+    expect(followUpRoute(answer, 0)).toBe('resume')
+    plan = { ...plan, question: '', instructions: 'Use Solarized in the theme settings' }
+    calls.length = 0
+    startTask(task.id, { feedback: answer })
+    expect((await wait(task.id)).runState).toBe('waiting')
+    expect(roles()).toEqual(['orchestrator', 'worker', 'reviewer'])
+    expect(calls[0].prompt).toContain('Which theme?')
+    expect(calls[0].prompt).toContain('Solarized')
+    expect(workerCall().prompt).toContain('Use Solarized in the theme settings')
   })
 
   it('does not frame the first-planning answer as a follow-up', async () => {
@@ -269,7 +393,7 @@ describe('follow-up prompts go to the orchestrator', () => {
   it('generates images requested by a follow-up plan before the worker runs', async () => {
     const task = await finishedTask()
     plan = { ...plan, images: [{ path: 'a.png', prompt: 'x' }] }
-    startTask(task.id, { feedback: 'add an app icon' })
+    startTask(task.id, { feedback: '/plan add an app icon' })
     await wait(task.id)
     expect(roles().slice(0, 3)).toEqual(['orchestrator', 'imageGenerator', 'worker'])
     expect(workerCall().prompt).toContain('<generated_images>')

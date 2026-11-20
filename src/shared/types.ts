@@ -255,6 +255,8 @@ export interface Task {
   parentId: string | null
   /** Skip the AI reviewer; repository changes still wait for human review. */
   skipReview: boolean
+  /** Run a light-tier worker without per-repository planning; workspace repository dispatch still runs. */
+  direct: boolean
   branch: string | null
   worktreePath: string | null
   /** Set once the worktree changes were applied to the main branch. */

@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -49,6 +50,49 @@ async function wait(task: Task): Promise<Task> {
 const create = () => repo.createTask({ projectId: project.id, title: 'Dark mode', description: 'Add dark mode', mode: 'plan' })
 
 describe('plan mode pipeline', () => {
+  it('creates preplanned tasks only for visible repos with a tier, including workspace files', async () => {
+    for (const name of ['app', 'hidden']) {
+      execFileSync('git', ['init', '-q', join(project.path, name)])
+    }
+    project.settings.hiddenRepos = ['hidden']
+    repo.updateProject(project.id, { settings: project.settings })
+    const requests = [
+      { title: 'App', description: 'Edit app', repo: 'app', tier: 'light', review: false },
+      { title: 'Workspace', description: 'Edit loose files', repo: '@workspace', tier: 'trivial' },
+      { title: 'Unknown', description: '', repo: 'unknown', tier: 'light' },
+      { title: 'Hidden', description: '', repo: 'hidden', tier: 'light' },
+      { title: 'No tier', description: '', repo: 'app' },
+      { title: 'No repo', description: '', tier: 'light' }
+    ]
+    output = `# Dark mode\n<create_tasks>${JSON.stringify(requests)}</create_tasks>`
+    const task = create()
+    startTask(task.id)
+    expect((await wait(task)).column).toBe('done')
+    const children = repo.listTasks(project.id).filter((t) => t.parentId === task.id)
+    expect(children).toHaveLength(6)
+    for (const child of children) {
+      expect(child).toMatchObject({ repo: null, mode: 'implement', column: 'backlog' })
+      const request = requests.find((r) => r.title === child.title)!
+      if (['App', 'Workspace'].includes(child.title)) {
+        expect(child.dispatchPlan).toEqual({ summary: child.title, question: '', assignments: [{ repo: request.repo, newRepo: false, title: child.title, tier: request.tier, workerIndex: -1, review: request.review !== false, executor: 'worker', summary: child.title, instructions: '', acceptanceCriteria: [], images: [] }] })
+      } else expect(child.dispatchPlan).toBeNull()
+    }
+    const events = repo.listRuns(task.id).flatMap((r) => repo.listRunEvents(r.id))
+    expect(events.some((e) => e.event.type === 'system' && e.event.text.includes('- App (app · light, preplanned)'))).toBe(true)
+    expect(readFileSync(join(project.path, repo.getTask(task.id).documentPath!), 'utf8')).not.toContain('create_tasks')
+  })
+
+  it.each([undefined, 'unknown', '@workspace'])('resolves preplanned tasks to the project root repo regardless of requested repo (%s)', async (requestedRepo) => {
+    execFileSync('git', ['init', '-q', project.path])
+    output = `# Dark mode\n<create_tasks>${JSON.stringify([{ title: 'Edit', description: 'Do it', repo: requestedRepo, tier: 'standard' }])}</create_tasks>`
+    const task = create()
+    startTask(task.id)
+    await wait(task)
+    const child = repo.listTasks(project.id).find((t) => t.parentId === task.id)!
+    expect(child.repo).toBeNull()
+    expect(child.dispatchPlan?.assignments[0]).toMatchObject({ repo: '.', tier: 'standard', instructions: '', workerIndex: -1 })
+  })
+
   it('runs one read-only orchestrator, saves Markdown, and never creates worktrees or implementation runs', async () => {
     const task = repo.updateTask(create().id, { skipReview: true })
     startTask(task.id)

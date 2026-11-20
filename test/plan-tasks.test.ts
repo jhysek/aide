@@ -16,6 +16,19 @@ describe('extractTaskRequests', () => {
   it('accepts a json fence', () => {
     expect(extractTaskRequests(wrap('```json\n' + ok + '\n```')).tasks).toHaveLength(1)
   })
+  it.each(['trivial', 'light', 'standard', 'hard'])('parses optional routing fields for %s tasks', (tier) => {
+    const body = JSON.stringify([{ title: ' A ', description: ' d ', repo: ' app ', tier, review: false }])
+    expect(extractTaskRequests(wrap(body)).tasks).toEqual([{ title: 'A', description: 'd', repo: 'app', tier, review: false }])
+  })
+  it.each([
+    { repo: '', tier: 'expensive', review: 'false' },
+    { repo: ' '.repeat(3), tier: null, review: 0 },
+    { repo: 'x'.repeat(201), tier: 2, review: null },
+    { repo: 123, tier: {}, review: [] }
+  ])('drops invalid optional routing fields and keeps the task: %j', (fields) => {
+    const body = JSON.stringify([{ title: 'A', description: 'd', ...fields }])
+    expect(extractTaskRequests(wrap(body))).toEqual({ markdown: '', tasks: [{ title: 'A', description: 'd' }] })
+  })
   it('uses the last block and strips all', () => {
     const r = extractTaskRequests(`# P\n${wrap('[{"title":"1","description":""}]')}\ntext\n${wrap('[{"title":"2","description":""}]')}`)
     expect(r.tasks).toEqual([{ title: '2', description: '' }])
@@ -40,6 +53,11 @@ describe('planPrompt', () => {
     expect(p).toContain('<create_tasks>')
     expect(p).toContain('explicitly asks')
     expect(p).toContain('docs/x.md')
+    expect(p).toContain('"repo":')
+    expect(p).toContain('"tier": "trivial|light|standard|hard"')
+    expect(p).toContain('"review": true')
+    expect(p).toContain('exactly one repository')
+    expect(p).toContain('without re-planning')
   })
   it('asks for concise, implementation-complete task descriptions', () => {
     const p = planPrompt({ title: 'T', description: 'split into tasks' } as never, { repos: [], documentPath: 'docs/x.md' })

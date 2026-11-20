@@ -107,7 +107,7 @@ export function removeProject(id: string): void {
 
 /** The JSON column may be null or garbage in old/damaged rows; always expose an array. */
 function normalizeTask(t: Task): Task {
-  return { ...t, skipReview: !!t.skipReview, attachments: Array.isArray(t.attachments) ? t.attachments : [] }
+  return { ...t, skipReview: !!t.skipReview, direct: !!t.direct, attachments: Array.isArray(t.attachments) ? t.attachments : [] }
 }
 
 export function listTasks(projectId: string): Task[] {
@@ -135,6 +135,7 @@ export interface NewTask {
   repo?: string | null
   parentId?: string | null
   skipReview?: boolean
+  direct?: boolean
   dispatchPlan?: DispatchPlan | null
 }
 
@@ -168,6 +169,7 @@ function insertTask(input: NewTask, db: DbOrTx = getDb()): Task {
     dispatchPlan: input.dispatchPlan ?? null,
     parentId: input.parentId ?? null,
     skipReview: input.skipReview ?? false,
+    direct: input.direct ?? false,
     branch: null,
     worktreePath: null,
     appliedCommit: null,

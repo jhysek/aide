@@ -18,6 +18,8 @@ import { getAdapter } from '../src/main/agents/registry'
 import { initAttachments } from '../src/main/attachments'
 import { describeRepos, repoRoot, taskTargets } from '../src/main/git/repos'
 import { projectInstructions } from '../src/main/orchestration/context'
+import { resolveWorkers } from '../src/main/agents/workers'
+import { pickWorker } from '../src/main/orchestration/routing'
 import { isRunning, startTask } from '../src/main/orchestration/pipeline'
 import { dispatchPrompt, parseDispatch } from '../src/main/orchestration/prompts'
 import { tasks as taskService } from '../src/main/services/tasks'
@@ -338,6 +340,55 @@ describe('workspace tasks', () => {
 })
 
 describe('multi-repo pipeline', () => {
+  it.each(['worker', 'orchestrator'] as const)('uses a light worker for Direct tasks after repository dispatch selects %s', async (executor) => {
+    dispatchAnswer = { summary: 'API copy edit', assignments: [assignment('api', { tier: 'hard', workerIndex: 0, executor, review: false })] }
+    const task = repo.createTask({ projectId: project.id, title: 'Copy edit', description: 'Fix API copy', direct: true })
+    startTask(task.id)
+    await settle()
+    expect(repo.getTask(task.id)).toMatchObject({ repo: 'api', direct: true, column: 'review', runState: 'waiting' })
+    const runs = repo.listRuns(task.id)
+    expect(runs.map((r) => r.role)).toEqual(['orchestrator', 'worker'])
+    expect(runs[1].model).toBe(pickWorker(resolveWorkers(project.settings.agents.workers), 'light').worker.model)
+    expect(calls.filter((c) => (c.jsonSchema as any)?.properties?.assignments)).toHaveLength(1)
+    expect(calls.some((c) => (c.jsonSchema as any)?.properties?.tier)).toBe(false)
+    const worker = calls.find((c) => !c.jsonSchema)!
+    expect(worker.prompt).toContain('the endpoint is GET /hello')
+    const notes = runs.flatMap((r) => repo.listRunEvents(r.id)).map((e) => e.event)
+    expect(notes).toContainEqual(expect.objectContaining({ type: 'system', text: expect.stringContaining('Direct: repository selection still uses the dispatcher') }))
+    expect(existsSync(join(root, '.git'))).toBe(false)
+  })
+
+  it('keeps Direct split children on light workers with review enabled', async () => {
+    dispatchAnswer = { summary: 'Both', assignments: [assignment('api', { tier: 'hard', executor: 'orchestrator' }), assignment('web', { tier: 'standard' })] }
+    const task = repo.createTask({ projectId: project.id, title: 'Small edits', description: 'Fix API and web copy', direct: true })
+    startTask(task.id)
+    const children = (await settle()).filter((t) => t.parentId === task.id)
+    expect(children).toHaveLength(2)
+    expect(repo.listRuns(task.id).map((r) => r.role)).toEqual(['orchestrator'])
+    const light = pickWorker(resolveWorkers(project.settings.agents.workers), 'light').worker
+    for (const child of children) {
+      expect(child).toMatchObject({ direct: true, column: 'review', runState: 'waiting' })
+      const runs = repo.listRuns(child.id)
+      expect(runs.map((r) => r.role)).toEqual(['worker', 'reviewer'])
+      expect(runs[0].model).toBe(light.model)
+    }
+  })
+
+  it('keeps a Direct task on a light worker after answering the repository dispatcher', async () => {
+    dispatchAnswer = { summary: '', question: 'Which repository?', assignments: [] }
+    const task = repo.createTask({ projectId: project.id, title: 'Copy edit', description: 'Fix copy', direct: true })
+    startTask(task.id)
+    await settle()
+    expect(repo.getTask(task.id).runState).toBe('needs_input')
+    dispatchAnswer = { summary: 'API', assignments: [assignment('api', { tier: 'hard', executor: 'orchestrator', review: false })] }
+    await taskService.requestChanges(task.id, 'api')
+    await settle()
+    expect(repo.getTask(task.id)).toMatchObject({ repo: 'api', direct: true, runState: 'waiting' })
+    const runs = repo.listRuns(task.id)
+    expect(runs.map((r) => r.role)).toEqual(['orchestrator', 'orchestrator', 'worker'])
+    expect(runs[2].model).toBe(pickWorker(resolveWorkers(project.settings.agents.workers), 'light').worker.model)
+  })
+
   it('persists the parent review opt-out on split children and their follow-ups', async () => {
     dispatchAnswer = { summary: 'Both', assignments: [assignment('api'), assignment('web')] }
     const parent = repo.createTask({ projectId: project.id, title: 'Simple edits', description: '', skipReview: true })
@@ -354,7 +405,7 @@ describe('multi-repo pipeline', () => {
     expect(repo.listRuns(children[0].id).some((r) => r.role === 'reviewer')).toBe(false)
   })
 
-  it.each([undefined, 'Implement a larger API change'])('honors split assignment choices for one run and replans review on retry/follow-up (%s)', async (feedback) => {
+  it.each([undefined, 'Redesign the API'])('honors split assignment choices for one run and replans review on retry/follow-up (%s)', async (feedback) => {
     dispatchAnswer = { summary: 'Both', assignments: [assignment('api', { review: false, executor: 'orchestrator' }), assignment('web')] }
     const parent = repo.createTask({ projectId: project.id, title: 'Simple API, larger web change', description: '' })
     startTask(parent.id)

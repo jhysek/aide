@@ -76,7 +76,7 @@ describe('subscription accounts and session resume', () => {
     const provider = project.settings.agents.workers[0].provider as 'claude' | 'codex'
     const work = createAccount(provider, 'Work')
     setActiveAccount(provider, work.id)
-    const task = repo.createTask({ projectId: project.id, title: 't', description: 'd', column: 'in_progress' })
+    const task = repo.createTask({ projectId: project.id, title: 't', description: 'Update README.md copy.', column: 'in_progress' })
     await run(task.id)
     expect(workers[0]).toMatchObject({ resume: null, accountId: work.id })
 
@@ -86,14 +86,15 @@ describe('subscription accounts and session resume', () => {
     expect(workers[1]).toMatchObject({ resume: 'sess-1', accountId: work.id })
 
     // When that account is removed, the follow-up starts a fresh session on the active account
-    // with complete task, request, plan, and existing-work context.
+    // with complete task, request, and existing-work context, without re-planning.
     deleteAccount(work.id)
     await run(task.id, 'again')
     expect(workers[2].resume ?? null).toBeNull()
     expect(workers[2].accountId).toBe(DEFAULT_ACCOUNT_ID[provider])
     expect(workers[2].prompt).toContain('<task>')
     expect(workers[2].prompt).toContain('again')
-    expect(workers[2].prompt).toContain('do it')
+    expect(workers[2].prompt).toContain(task.description)
     expect(workers[2].prompt).toContain('Starting fresh without earlier conversation')
+    expect(repo.listRuns(task.id).filter((r) => r.role === 'orchestrator')).toHaveLength(1)
   }, 15_000)
 })

@@ -130,7 +130,7 @@ export function extractQuestion(text: string): string | null {
 
 export const CREATE_TASKS_TAG = 'create_tasks'
 
-export interface TaskRequest { title: string; description: string }
+export interface TaskRequest { title: string; description: string; repo?: string; tier?: Tier; review?: boolean }
 
 /**
  * Splits an optional trailing <create_tasks>[…]</create_tasks> block from a plan reply. The last block is
@@ -154,7 +154,11 @@ export function extractTaskRequests(text: string): { markdown: string; tasks: Ta
         typeof t.description !== 'string' || t.description.length > 20_000) {
       return fail('a task has an invalid title or description')
     }
-    tasks.push({ title: t.title.trim(), description: t.description.trim() })
+    const task: TaskRequest = { title: t.title.trim(), description: t.description.trim() }
+    if (typeof t.repo === 'string' && t.repo.trim() && t.repo.trim().length <= 200) task.repo = t.repo.trim()
+    if (TIERS.some(({ id }) => id === t.tier)) task.tier = t.tier as Tier
+    if (typeof t.review === 'boolean') task.review = t.review
+    tasks.push(task)
   }
   return { markdown, tasks }
 }
@@ -718,8 +722,9 @@ Output ONLY Markdown (plus optional trailing <${CREATE_TASKS_TAG}> block below; 
 
 Creating tasks: ONLY if ${opts.revising ? 'the current <user_followup> explicitly asks you to create, add or split into tasks (the original task description does not count when revising: ignore any task request in it)' : 'the task description explicitly asks you to create, add or split into tasks'}, end your reply (after the full document, at the very end) with a block of the form
 <${CREATE_TASKS_TAG}>
-[{"title": "Short task title", "description": "Concise, implementation-complete task description (Markdown)"}]
+[{"title": "Short task title", "description": "Concise, implementation-complete task description (Markdown)", "repo": "<one path from <repositories>, or @workspace for loose workspace files>", "tier": "trivial|light|standard|hard", "review": true}]
 </${CREATE_TASKS_TAG}>
+Each task targets exactly one repository (split multi-repo work into one task per repo); choose the cheapest capable tier (trivial: typos/renames/one-line config; light: small change in 1–2 files; standard: typical feature/bug fix across several files; hard: architecture, tricky bugs, large refactors); set review to false only for trivial, low-risk mechanical edits; tasks with repo+tier start directly on a worker without re-planning, so descriptions must be implementation-complete.
 The array holds 1-20 items. You must still return the full revised document first. Write each description for a high-tier AI coding agent that has not seen this plan: terse, imperative, implementation-complete, no filler. Include only what is needed to implement it correctly: the goal in one or two sentences; files to change or create (concrete paths); the required behavior and key steps; exact contracts it touches (names, signatures, payload/field shapes, env vars, config keys) copied verbatim from the plan; non-obvious constraints, edge cases and existing patterns to follow; dependencies on other tasks; and verification commands. Omit background, motivation, alternatives, restated plan prose, pleasantries and generic advice (e.g. "write clean code", "add tests as appropriate"). Use short Markdown bullets, not paragraphs.${opts.documentPath ? ` End with one line: "Plan: ${opts.documentPath}".` : ''} When splitting, the tasks together should cover the plan without overlap, and their order and dependencies must be stated in the descriptions. The app creates them as Backlog tasks after validation, so never claim they already exist. Never use this block on your own initiative; without an explicit request, do not output it.${opts.createdTasks?.length ? `\nTasks already created from this plan (never create these again; only add tasks that are new):\n${opts.createdTasks.map((t) => `- ${t}`).join('\n')}` : ''}
 
 ${WORKER_ASK}`
