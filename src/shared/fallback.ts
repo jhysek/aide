@@ -1,5 +1,5 @@
 import { openRouterIssues, type OpenRouterRequirements } from './openrouter'
-import { TIERS, type AgentConfig, type AgentRole, type ModelOption, type Provider, type Tier } from './types'
+import { TIERS, type AgentConfig, type AgentRole, type ModelOption, type Provider, type ProviderUsage, type Tier, type UsageWindow } from './types'
 
 export type SubscriptionProvider = Exclude<Provider, 'openrouter'>
 
@@ -64,6 +64,32 @@ export function exhaustionKey(agent: Pick<AgentConfig, 'provider' | 'model'>): s
   return agent.provider === 'openrouter' ? `${agent.provider}:${agent.model}` : agent.provider
 }
 
+/** Key for a single model of a provider, used when only that model (not the whole subscription) is unavailable. */
+export function modelExhaustionKey(agent: Pick<AgentConfig, 'provider' | 'model'>): string {
+  return `${agent.provider}:${agent.model}`
+}
+
+/** True when the agent's provider or its specific model is marked exhausted. */
+export function isExhausted(exhausted: ReadonlySet<string>, agent: Pick<AgentConfig, 'provider' | 'model'>): boolean {
+  return exhausted.has(exhaustionKey(agent)) || exhausted.has(modelExhaustionKey(agent))
+}
+
+/**
+ * Subscription providers whose cached 5-hour or weekly window is fully used and has not reset yet.
+ * Only providers with a successfully read usage status are considered.
+ */
+export function quotaExhaustedProviders(
+  usage: Partial<Record<SubscriptionProvider, Pick<ProviderUsage, 'status' | 'fiveHour' | 'weekly'>>> | null | undefined,
+  now: number
+): SubscriptionProvider[] {
+  if (!usage) return []
+  const full = (w: UsageWindow | null | undefined) => !!w && w.usedPercent >= 100 && (w.resetsAt === null || w.resetsAt > now)
+  return SUBSCRIPTION_ORDER.filter((p) => {
+    const u = usage[p]
+    return !!u && u.status === 'ok' && (full(u.fiveHour) || full(u.weekly))
+  })
+}
+
 /** The analogous model on the next subscription provider, or null for unknown/OpenRouter models. */
 export function fallbackAgent(agent: AgentConfig): AgentConfig | null {
   if (agent.provider === 'openrouter') return null
@@ -101,10 +127,11 @@ export interface FallbackOptions {
 
 /**
  * Ordered agents to try: the agent itself, any additional models configured in the matching tier
- * (in priority order), then any remaining subscription providers (Claude → Codex → Gemini), and
- * finally global OpenRouter models for the role's tier.
- * Image generators never fall back to OpenRouter; standalone OpenRouter agents only fall back
- * within their configured tier list.
+ * (in priority order), then the same-tier model of any remaining subscription providers
+ * (Claude → Codex → Gemini), then a top-tier model of each subscription, and finally global
+ * OpenRouter models for the role's tier.
+ * Image generators never fall back to OpenRouter; standalone OpenRouter agents fall back within
+ * their configured tier list, then to top-tier subscription models, never to other OpenRouter models.
  */
 export function fallbackChain(
   agent: AgentConfig,
@@ -136,11 +163,16 @@ export function fallbackChain(
     }
   }
 
-  if (agent.provider === 'openrouter') return chain
-
-  for (const p of SUBSCRIPTION_ORDER) {
-    if (!coveredSub.has(p)) push(toAgent(TIER_TARGETS[p][cap], agent.tier))
+  if (agent.provider !== 'openrouter') {
+    for (const p of SUBSCRIPTION_ORDER) {
+      if (!coveredSub.has(p)) push(toAgent(TIER_TARGETS[p][cap], agent.tier))
+    }
   }
+
+  // Last subscription resort: a top-tier model from every subscription, in priority order.
+  for (const p of SUBSCRIPTION_ORDER) push(toAgent(TIER_TARGETS[p].hard, agent.tier))
+
+  if (agent.provider === 'openrouter') return chain
 
   if (role !== 'imageGenerator') {
     for (const candidate of openRouter(orTier)) push(candidate)

@@ -2,8 +2,12 @@ import { resolveMcpForRun, mcpRunMessage } from '../mcp/inject'
 import { ServiceError } from '../services/errors'
 import { checkpointOperation } from '../services/operationContext'
 import type { AgentEvent, ChatActivity, ChatMessage, ChatSnapshot, Project } from '@shared/types'
-import type { AgentProcess } from '../agents/types'
+import type { AgentProcess, AgentResult } from '../agents/types'
+import type { AgentConfig } from '@shared/types'
 import { getAdapter } from '../agents/registry'
+import { classifyFallbackFailure, exhaustionKey, fallbackChain, isExhausted, modelExhaustionKey } from '../agents/fallback'
+import { resolveWorkers } from '../agents/workers'
+import { canUseOpenRouterModel, openRouterFallbacks } from '../openrouter/catalog'
 import { existsSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 import { loadProjectContext } from '../orchestration/context'
@@ -68,37 +72,59 @@ async function execute(project: Project, turn: ActiveTurn): Promise<void> {
     if (!current()) return
     const context = await loadProjectContext(project.path)
     if (!current()) return
-    const agent = project.settings.chatAgent ?? project.settings.agents.orchestrator
+    const primary = project.settings.chatAgent ?? project.settings.agents.orchestrator
     const guidance = [...(context.agentsMd !== null ? ['AGENTS.md'] : []), ...(context.claudeMd !== null ? ['CLAUDE.md'] : []), ...(isDir(join(project.path, 'docs')) ? ['docs/'] : [])]
-    const script = agent.provider !== 'gemini' && projectToolsEnabled(project) ? projectToolsScript() : null
-    if (script) {
-      try {
-        toolsContext = writeProjectToolsContext(await buildProjectToolsContext(project, { cwd: project.path, currentRepo: context.isGitRepo ? '.' : null }))
-      } catch { toolsContext = null }
-      if (!current()) return
-    }
-    const prompt = buildChatPrompt(project, repo.listTasks(project.id), repo.listChatMessages(project.id), guidance, { tools: !!toolsContext })
-    const mcp = await resolveMcpForRun({ projectId: project.id, readOnly: true, provider: agent.provider, ...(toolsContext && script ? { projectTools: { file: toolsContext.file, script } } : {}) })
-    if (!current()) return
-    const mcpMessage = mcpRunMessage(mcp)
-    if (mcpMessage) publish(repo.addChatActivity(turn.messageId, { kind: 'progress', text: mcpMessage, ts: Date.now() }))
-    checkWorkspaceGit = watchWorkspaceGit(project.path)
-    turn.process = getAdapter(agent.provider).run({
-      ...(mcp.servers.length ? { mcpServers: mcp.servers } : {}),
-      cwd: project.path, model: agent.model, prompt,
-      // Guidance files are named in the prompt and read on demand, never inlined. Only the short
-      // workspace safety rule is appended.
-      ...(context.isGitRepo ? {} : { systemAppend: WORKSPACE_RULE }),
-      skipProjectDocs: true, readOnly: true, webSearch: true, jsonSchema: CHAT_RESPONSE_SCHEMA
-    }, (event) => {
-      if (!current()) return
-      const activity = activityForEvent(event)
-      if (!activity || activity.text === lastActivity) return
-      lastActivity = activity.text
-      publish(repo.addChatActivity(turn.messageId, { ...activity, ts: Date.now() }))
+    const orReq = { structuredOutput: true, imageInput: false }
+    const chain = fallbackChain(primary, 'orchestrator', (tier) => openRouterFallbacks(tier, orReq), {
+      workers: resolveWorkers(project.settings.agents.workers),
+      canUseOpenRouter: (model) => canUseOpenRouterModel(model, { structuredOutput: true })
     })
-    const result = await turn.process.result
-    if (!current()) return
+    const exhausted = new Set<string>()
+    const label = (a: AgentConfig) => a.label ?? a.model
+    let idx = 0
+    let result: AgentResult
+    for (;;) {
+      const agent = chain[idx]
+      toolsContext?.cleanup()
+      toolsContext = null
+      const script = agent.provider !== 'gemini' && projectToolsEnabled(project) ? projectToolsScript() : null
+      if (script) {
+        try {
+          toolsContext = writeProjectToolsContext(await buildProjectToolsContext(project, { cwd: project.path, currentRepo: context.isGitRepo ? '.' : null }))
+        } catch { toolsContext = null }
+        if (!current()) return
+      }
+      const prompt = buildChatPrompt(project, repo.listTasks(project.id), repo.listChatMessages(project.id), guidance, { tools: !!toolsContext })
+      const mcp = await resolveMcpForRun({ projectId: project.id, readOnly: true, provider: agent.provider, ...(toolsContext && script ? { projectTools: { file: toolsContext.file, script } } : {}) })
+      if (!current()) return
+      const mcpMessage = mcpRunMessage(mcp)
+      if (mcpMessage) publish(repo.addChatActivity(turn.messageId, { kind: 'progress', text: mcpMessage, ts: Date.now() }))
+      if (idx === 0) checkWorkspaceGit = watchWorkspaceGit(project.path)
+      turn.process = getAdapter(agent.provider).run({
+        ...(mcp.servers.length ? { mcpServers: mcp.servers } : {}),
+        cwd: project.path, model: agent.model, prompt,
+        // Guidance files are named in the prompt and read on demand, never inlined. Only the short
+        // workspace safety rule is appended.
+        ...(context.isGitRepo ? {} : { systemAppend: WORKSPACE_RULE }),
+        skipProjectDocs: true, readOnly: true, webSearch: true, jsonSchema: CHAT_RESPONSE_SCHEMA
+      }, (event) => {
+        if (!current()) return
+        const activity = activityForEvent(event)
+        if (!activity || activity.text === lastActivity) return
+        lastActivity = activity.text
+        publish(repo.addChatActivity(turn.messageId, { ...activity, ts: Date.now() }))
+      })
+      result = await turn.process.result
+      if (!current()) return
+      const failure = result.isError ? classifyFallbackFailure(result) : null
+      if (!failure) break
+      exhausted.add(failure.scope === 'model' ? modelExhaustionKey(agent) : exhaustionKey(agent))
+      let n = idx + 1
+      while (n < chain.length && isExhausted(exhausted, chain[n])) n++
+      if (n >= chain.length) break
+      publish(repo.addChatActivity(turn.messageId, { kind: 'progress', text: `${label(agent)} ${failure.reason} - switching to ${label(chain[n])}`, ts: Date.now() }))
+      idx = n
+    }
     if (result.cancelled) {
       publish(repo.endChatTurn(turn.messageId, 'cancelled', 'Stopped by you.'))
     } else if (result.isError || result.exitCode !== 0) {

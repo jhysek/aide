@@ -3,7 +3,8 @@ import { existsSync, statSync } from 'node:fs'
 import { dirname, join, relative } from 'node:path'
 import { getRepoDescription } from '@shared/repoDescriptions'
 import { TIERS, WORKSPACE_TARGET, repoScanDepth, type AgentConfig, type AgentEvent, type AgentRole, type ImageRequest, type Project, type Provider, type Task, type Tier } from '@shared/types'
-import { exhaustionKey, fallbackChain, isUnavailableError, isUsageLimitError } from '../agents/fallback'
+import { classifyFallbackFailure, exhaustionKey, fallbackChain, isExhausted, modelExhaustionKey } from '../agents/fallback'
+import { cachedQuotaExhausted } from '../agents/quota'
 import { resolveWorkers } from '../agents/workers'
 import { canUseOpenRouterModel, openRouterFallbacks } from '../openrouter/catalog'
 import { getAdapter } from '../agents/registry'
@@ -184,23 +185,29 @@ async function runAgent(
   const describe = (a: AgentConfig) => a.provider === 'openrouter' ? `${label(a)} (OpenRouter${a.tier ? `, ${a.tier}` : ''})` : label(a)
   const original = agent
   let idx = 0
-  const nextIndex = (from: number) => { let i = from; while (i < chain.length && ctl.exhausted.has(exhaustionKey(chain[i]))) i++; return i }
-  const start = ctl.exhausted.has(exhaustionKey(agent)) ? nextIndex(1) : 0
-  if (start > 0 && start < chain.length) {
+  const nextIndex = (from: number) => { let i = from; while (i < chain.length && isExhausted(ctl.exhausted, chain[i])) i++; return i }
+  // Skip providers whose cached usage already shows a full window; if that leaves nothing, run the original anyway.
+  const quotaFull = await cachedQuotaExhausted()
+  const proactive = quotaFull.filter((p) => !ctl.exhausted.has(p))
+  const blocked = (a: AgentConfig) => isExhausted(ctl.exhausted, a) || proactive.includes(exhaustionKey(a))
+  let start = 0
+  while (start < chain.length && blocked(chain[start])) start++
+  if (start >= chain.length) start = 0
+  else for (const p of proactive) ctl.exhausted.add(p)
+  if (start > 0) {
     idx = start
     agent = switchTo(chain[idx], `${label(original)} is out of usage — using ${describe(chain[idx])} instead`)
   }
   for (;;) {
     const r = await runOnce(ctl, task, role, agent, opts)
     if (r.interrupted) return { res: r.res, agent, interrupted: true }
-    const limitHit = isUsageLimitError(r.res)
-    const unavailable = idx > 0 && isUnavailableError(r.res)
-    if (!r.res.isError || (!limitHit && !unavailable)) return finish(r, role, agent, agent === original ? undefined : original)
-    ctl.exhausted.add(exhaustionKey(agent))
+    const failure = r.res.isError ? classifyFallbackFailure(r.res) : null
+    if (!failure) return finish(r, role, agent, agent === original ? undefined : original)
+    ctl.exhausted.add(failure.scope === 'model' ? modelExhaustionKey(agent) : exhaustionKey(agent))
     const n = nextIndex(idx + 1)
     if (n >= chain.length) return finish(r, role, agent, agent === original ? undefined : original)
     const alt = chain[n]
-    const reason = limitHit ? 'hit its usage limit' : 'is unavailable'
+    const reason = failure.reason
     const msg = `${label(agent)} ${reason} — switching to ${describe(alt)}`
     repo.addRunEvent(r.runId, task.id, { type: 'system', text: msg })
     setStatus(task.id, `${roleTitle(role)} · ${msg}`.slice(0, 160))

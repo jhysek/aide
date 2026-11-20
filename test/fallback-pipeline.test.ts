@@ -169,15 +169,14 @@ describe('pipeline fallback', () => {
     ])
   })
 
-  it('fails loudly without falling back when the primary CLI is missing', async () => {
-    handler = () => result({ isError: true, exitCode: 127, errorMessage: 'Failed to start claude: spawn claude ENOENT' })
+  it('falls back when the primary CLI is missing', async () => {
+    handler = (provider) => provider === 'claude' ? result({ isError: true, exitCode: 127, errorMessage: 'Failed to start claude: spawn claude ENOENT' }) : result()
 
     const task = repo.createTask({ projectId: project.id, title: 'Missing primary', description: 'Do work' })
     startTask(task.id)
-    const done = await settle(task.id)
-    expect(done.runState).toBe('failed')
-    expect(calls).toHaveLength(1)
+    await settle(task.id)
     expect(calls[0].provider).toBe('claude')
+    expect(calls[1].provider).toBe('codex')
   })
 
   it('uses global tier priority order across projects for orchestrator, worker and reviewer', async () => {

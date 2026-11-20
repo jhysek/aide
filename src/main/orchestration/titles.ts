@@ -1,4 +1,4 @@
-import { fallbackChain, isUnavailableError, isUsageLimitError } from '../agents/fallback'
+import { classifyFallbackFailure, exhaustionKey, fallbackChain, isExhausted, modelExhaustionKey } from '../agents/fallback'
 import { resolveWorkers } from '../agents/workers'
 import { canUseOpenRouterModel, openRouterFallbacks } from '../openrouter/catalog'
 import { getAdapter } from '../agents/registry'
@@ -54,8 +54,17 @@ async function run(taskId: string): Promise<void> {
       workers,
       canUseOpenRouter: (model) => canUseOpenRouterModel(model, orReq)
     })
-    let res = await attempt(chain[0])
-    for (let i = 1; i < chain.length && (isUsageLimitError(res) || (i > 1 && isUnavailableError(res))); i++) {
+    const exhausted = new Set<string>()
+    let i = 0
+    let res = await attempt(chain[i])
+    for (;;) {
+      const failure = res.isError ? classifyFallbackFailure(res) : null
+      if (!failure) break
+      exhausted.add(failure.scope === 'model' ? modelExhaustionKey(chain[i]) : exhaustionKey(chain[i]))
+      let n = i + 1
+      while (n < chain.length && isExhausted(exhausted, chain[n])) n++
+      if (n >= chain.length) break
+      i = n
       res = await attempt(chain[i])
     }
     if (res.isError || res.cancelled) return

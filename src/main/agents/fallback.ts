@@ -1,6 +1,6 @@
 import type { AgentResult } from './types'
 
-export { exhaustionKey, fallbackAgent, fallbackChain, type FallbackOptions } from '@shared/fallback'
+export { exhaustionKey, isExhausted, modelExhaustionKey, quotaExhaustedProviders, fallbackAgent, fallbackChain, type FallbackOptions } from '@shared/fallback'
 
 const LIMIT_RE =
   /usage limit|rate[ _-]?limit|hit your (?:usage )?limit|limit reached|limit will reset|out of (?:credits|tokens)|quota|resource[ _-]?exhausted|\b429\b|too many requests/i
@@ -24,4 +24,27 @@ export function isUnavailableError(
 ): boolean {
   if (res.cancelled || !res.isError || res.budgetRefused) return false
   return UNAVAILABLE_RE.test(res.errorMessage || res.finalText || '')
+}
+
+const MODEL_UNAVAILABLE_RE =
+  /model (?:\S+ )?(?:was |is )?not found|model [^\n]{0,80}does not exist|(?:not supported|unsupported)[^\n]{0,60}\bmodel\b|model (?:\S+ )?is (?:currently )?(?:not available|unavailable|not supported|unsupported)|do(?:es)? not have access to[^\n]{0,60}\bmodel\b|unknown model|invalid model|model_not_found/i
+
+/** True when only the requested model is unavailable (unknown, retired or not entitled), so another model may still work. */
+export function isModelUnavailableError(
+  res: Pick<AgentResult, 'isError' | 'cancelled' | 'errorMessage' | 'finalText'> & { budgetRefused?: boolean }
+): boolean {
+  if (res.cancelled || !res.isError || res.budgetRefused) return false
+  return MODEL_UNAVAILABLE_RE.test(res.errorMessage || res.finalText || '')
+}
+
+export type FallbackFailure = { scope: 'provider' | 'model'; reason: string }
+
+/** Classifies a failed run as a reason to move down the fallback chain, or null when it is a normal failure. */
+export function classifyFallbackFailure(
+  res: Parameters<typeof isUsageLimitError>[0] & { budgetRefused?: boolean }
+): FallbackFailure | null {
+  if (isUsageLimitError(res)) return { scope: 'provider', reason: 'hit its usage limit' }
+  if (isUnavailableError(res)) return { scope: 'provider', reason: 'is unavailable' }
+  if (isModelUnavailableError(res)) return { scope: 'model', reason: 'model is unavailable' }
+  return null
 }
