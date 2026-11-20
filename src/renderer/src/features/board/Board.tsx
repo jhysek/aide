@@ -141,7 +141,7 @@ export function Board() {
       <div className="flex h-full min-w-0 gap-3 overflow-x-auto px-4 pt-1 pb-4">
         {COLUMNS.map((c) => (
           <BoardColumn
-            key={c.id}
+            key={`${project.id}:${c.id}`}
             id={c.id}
             title={c.title}
             ids={cols[c.id]}
@@ -171,7 +171,9 @@ function BoardColumn({
   onAdd?: () => void
 }) {
   const { setNodeRef, isOver } = useDroppable({ id })
+  const [visibleLimit, setVisibleLimit] = useState(20)
   const running = ids.filter((tid) => tasks[tid]?.runState === 'running').length
+  const visibleIds = id === 'done' ? ids.slice(0, visibleLimit) : ids
 
   return (
     <section
@@ -193,9 +195,18 @@ function BoardColumn({
           </Button>
         )}
       </header>
-      <SortableContext id={id} items={ids} strategy={verticalListSortingStrategy}>
+      <SortableContext id={id} items={visibleIds} strategy={verticalListSortingStrategy}>
         <div ref={setNodeRef} className="flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto px-2.5 pb-3">
-          {ids.map((tid) => tasks[tid] && <SortableTaskCard key={tid} task={tasks[tid]} />)}
+          {visibleIds.map((tid) => tasks[tid] && <SortableTaskCard key={tid} task={tasks[tid]} />)}
+          {id === 'done' && visibleIds.length < ids.length && (
+            <button
+              type="button"
+              className="self-start px-1 text-[12px] text-muted underline hover:text-fg"
+              onClick={() => setVisibleLimit((limit) => limit + 20)}
+            >
+              load more....
+            </button>
+          )}
           {ids.length === 0 && (
             <div className="mt-1 flex h-24 items-center justify-center rounded-xl border border-dashed border-line px-4 text-center text-[12px] text-faint">
               {COLUMN_EMPTY[id]}
