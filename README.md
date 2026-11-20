@@ -105,6 +105,9 @@ snapshot file (no credentials) that is deleted when the run ends. Turn off **Pro
 Project context → Built-in project tools** to inline `CLAUDE.md` / `AGENTS.md` and the
 repository descriptions into every prompt instead, as before.
 
+When you revise a plan you can ask the planner to create tasks or split the plan into several
+tasks; they appear in Backlog, linked to the plan.
+
 **Image generation.** The orchestrator can request up to eight PNG, JPG or WebP assets with
 worktree-relative paths and detailed visual prompts. The image generator creates them before
 the worker starts; the worker uses the saved files. Repository assets are committed and reviewed

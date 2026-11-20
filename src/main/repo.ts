@@ -180,6 +180,13 @@ export function createTask(input: NewTask): Task {
   return task
 }
 
+/** Creates several tasks atomically. */
+export function createTasks(inputs: NewTask[]): Task[] {
+  const created = getDb().transaction((tx) => inputs.map((input) => insertTask(input, tx)))
+  for (const t of created) emit.taskChanged(t)
+  return created
+}
+
 /** Child creation and closing their parent must survive a process exit as one operation. */
 export function splitTask(parentId: string, inputs: NewTask[], statusText: string): Task[] {
   const children = getDb().transaction((tx) => {

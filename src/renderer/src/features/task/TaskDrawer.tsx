@@ -377,7 +377,7 @@ function DrawerContent({ task, expanded }: { task: Task; expanded: boolean }) {
                     : task.runState === 'needs_input'
                     ? 'Answer the agent’s question…'
                     : isPlan
-                    ? 'Tell the planner how to revise the document…'
+                    ? 'Tell the planner how to revise the document, or ask it to split the plan into tasks…'
                     : task.column === 'done'
                     ? 'Something wrong? Tell the agent what to fix…'
                     : 'Tell the agent what to change…'

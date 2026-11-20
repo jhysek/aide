@@ -36,6 +36,7 @@ import {
   parseImageRequests,
   parseDispatch,
   extractQuestion,
+  extractTaskRequests,
   humanFeedbackPrompt,
   ORCHESTRATOR_SCHEMA,
   orchestratorPrompt,
@@ -690,6 +691,7 @@ async function runPlanPipeline(ctl: Control, task: Task, project: Project, opts:
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
     }
   }
+  const revising = existingPlan !== undefined
   let feedback = opts.feedback
   let feedbackImages = opts.feedbackImages ?? []
   let planner = project.settings.agents.orchestrator
@@ -702,7 +704,7 @@ async function runPlanPipeline(ctl: Control, task: Task, project: Project, opts:
     }
     const planTools = tools && supportsProjectTools(planner.provider)
     const planPromptFor = (m: PromptMode) =>
-      planPrompt(task, { repos, repoDescriptions: project.settings.repoDescriptions, existingPlan, feedback, feedbackImages, tools: !!m.tools })
+      planPrompt(task, { repos, repoDescriptions: project.settings.repoDescriptions, existingPlan, documentPath: task.documentPath, revising, createdTasks: repo.listTasks(task.projectId).filter((t) => t.parentId === task.id).map((t) => t.title), feedback, feedbackImages, tools: !!m.tools })
     const ran = await runAgent(ctl, task, 'orchestrator', planner, {
       cwd: project.path,
       prompt: planPromptFor({ tools: planTools }),
@@ -726,15 +728,23 @@ async function runPlanPipeline(ctl: Control, task: Task, project: Project, opts:
     }
     if (ctl.steering.length) {
       if (!question) {
-        try { existingPlan = planMarkdown(ran.res.finalText) } catch { /* Keep the previous plan when an intermediate reply is empty. */ }
+        try { existingPlan = planMarkdown(extractTaskRequests(ran.res.finalText).markdown) } catch { /* Keep the previous plan when an intermediate reply is empty. */ }
       }
       continue
     }
     if (ctl.cancelled) throw new CancelledError()
-    const documentPath = savePlan(project, task, ran.res.finalText)
-    const text = `Plan saved to ${documentPath}`
+    const requests = extractTaskRequests(ran.res.finalText)
+    const documentPath = savePlan(project, task, requests.markdown)
+    if (ctl.cancelled) throw new CancelledError()
+    const created = requests.tasks?.length
+      ? repo.createTasks(requests.tasks.map((t) => ({ ...t, projectId: task.projectId, mode: 'implement' as const, parentId: task.id })))
+      : []
+    const text = `Plan saved to ${documentPath}${created.length ? ` · Created ${created.length} task${created.length === 1 ? '' : 's'}` : ''}`
     repo.updateTask(task.id, { documentPath, column: 'done', runState: 'idle', statusText: text })
-    repo.addRunEvent(repo.listRuns(task.id).at(-1)!.id, task.id, { type: 'system', text })
+    const runId = repo.listRuns(task.id).at(-1)!.id
+    repo.addRunEvent(runId, task.id, { type: 'system', text })
+    if (created.length) repo.addRunEvent(runId, task.id, { type: 'system', text: `Created tasks:\n${created.map((t) => `- ${t.title}`).join('\n')}` })
+    if (requests.error) repo.addRunEvent(runId, task.id, { type: 'system', text: `Task request ignored: ${requests.error}. No tasks were created.` })
     return
   }
 }

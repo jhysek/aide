@@ -151,10 +151,21 @@ export function DocumentsView({ project }: { project: Project }) {
                       </div>
                     )}
                     {linkedTask.runState === 'failed' && linkedTask.statusText && <p className="selectable mb-2 text-[12px] text-failed">{linkedTask.statusText}</p>}
+                    {Object.values(tasks).some((t) => t.parentId === linkedTask.id) && (
+                      <div className="mb-2 space-y-1">
+                        <p className="text-[11px] text-muted">Tasks from this plan</p>
+                        {Object.values(tasks).filter((t) => t.parentId === linkedTask.id).map((t) => (
+                          <button key={t.id} className="block text-left text-[12px] text-accent hover:underline"
+                            onClick={() => { const st = useStore.getState(); st.setProjectTab(project.id, 'tasks'); st.selectTask(t.id) }}>
+                            {t.title}
+                          </button>
+                        ))}
+                      </div>
+                    )}
                     <FollowUpComposer
                       task={linkedTask}
                       autoFocus={needsInput}
-                      placeholder={running ? 'Steer the planner — your message is delivered right away…' : needsInput ? 'Answer the planner’s question…' : 'Ask for changes to this plan… (⌘↵ to send)'}
+                      placeholder={running ? 'Steer the planner — your message is delivered right away…' : needsInput ? 'Answer the planner’s question…' : 'Ask for changes, or ask to split it into tasks… (⌘↵ to send)'}
                     />
                   </div>
                 </div>

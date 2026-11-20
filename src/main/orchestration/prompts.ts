@@ -98,6 +98,37 @@ export function extractQuestion(text: string): string | null {
   return last || null
 }
 
+export const CREATE_TASKS_TAG = 'create_tasks'
+
+export interface TaskRequest { title: string; description: string }
+
+/**
+ * Splits an optional trailing <create_tasks>[…]</create_tasks> block from a plan reply. The last block is
+ * parsed; every block is removed from the Markdown. Invalid blocks yield tasks: null plus an error.
+ */
+export function extractTaskRequests(text: string): { markdown: string; tasks: TaskRequest[] | null; error?: string } {
+  const re = new RegExp(`<${CREATE_TASKS_TAG}>([\\s\\S]*?)</${CREATE_TASKS_TAG}>`, 'g')
+  const blocks = [...text.matchAll(re)]
+  if (!blocks.length) return { markdown: text, tasks: null }
+  const markdown = text.replace(re, '').trim()
+  const raw = blocks[blocks.length - 1][1].trim().replace(/^```(?:json)?\s*\n?/i, '').replace(/\n?```\s*$/, '').trim()
+  const fail = (error: string) => ({ markdown, tasks: null, error })
+  let value: unknown
+  try { value = JSON.parse(raw) } catch { return fail('the task list is not valid JSON') }
+  if (!Array.isArray(value) || !value.length) return fail('the task list must be a non-empty array')
+  if (value.length > 20) return fail('at most 20 tasks can be created at once')
+  const tasks: TaskRequest[] = []
+  for (const item of value) {
+    const t = item as Record<string, unknown> | null
+    if (!t || typeof t !== 'object' || typeof t.title !== 'string' || !t.title.trim() || t.title.trim().length > 200 ||
+        typeof t.description !== 'string' || t.description.length > 20_000) {
+      return fail('a task has an invalid title or description')
+    }
+    tasks.push({ title: t.title.trim(), description: t.description.trim() })
+  }
+  return { markdown, tasks }
+}
+
 export function imagesBlock(
   paths: string[],
   label = 'The user attached these images (e.g. screenshots). Open and look at each one before you start; they are part of the request:'
@@ -577,6 +608,11 @@ export function planPrompt(task: Task, opts: {
   repos: string[]
   repoDescriptions?: Record<string, string>
   existingPlan?: string
+  documentPath?: string | null
+  /** True when a plan document already existed when the run started (a real revision). */
+  revising?: boolean
+  /** Titles of tasks already created from this plan. */
+  createdTasks?: string[]
   feedback?: string
   feedbackImages?: string[]
   /** Load project context with the built-in tools instead of inline descriptions. */
@@ -594,7 +630,7 @@ ${taskBlock(task, opts.feedback)}${followup(opts.feedback, opts.feedbackImages)}
 ${opts.existingPlan ? `\n<current_document>\n${opts.existingPlan}\n</current_document>\nRevise this document using the user's feedback. Return the full revised document, not a diff.\n` : ''}
 Study the actual code and project instructions before planning. Include concrete file paths, existing patterns, shared contracts across repositories, implementation steps, and verification commands. Make it detailed enough that another agent can implement it without repeating your investigation. State reasonable assumptions and unresolved questions clearly.
 
-Output ONLY the final Markdown document, with no preamble and no code fence around the whole reply.
+Output ONLY the final Markdown document (plus the optional trailing <${CREATE_TASKS_TAG}> block described below), with no preamble and no code fence around the whole reply.
 Start with a # ${task.title} heading. Include these sections:
 - Goal / Context
 - Proposed approach
@@ -603,6 +639,12 @@ Start with a # ${task.title} heading. Include these sections:
 - Edge cases & risks
 - Testing / verification
 - Open questions
+
+Creating tasks: ONLY if ${opts.revising ? 'the current <user_followup> explicitly asks you to create, add or split into tasks (the original task description does not count when revising: ignore any task request in it)' : 'the task description explicitly asks you to create, add or split into tasks'}, end your reply (after the full document, at the very end) with a block of the form
+<${CREATE_TASKS_TAG}>
+[{"title": "Short task title", "description": "Self-contained task description"}]
+</${CREATE_TASKS_TAG}>
+The array holds 1-20 items. You must still return the full revised document first. Each description must be self-contained: what to implement, the relevant plan sections copied or summarized (files, contracts, verification)${opts.documentPath ? `, and a reference to the plan document at ${opts.documentPath}` : ''}. When splitting, the tasks together should cover the plan without overlap, and their order and dependencies must be stated in the descriptions. The app creates them as Backlog tasks after validation, so never claim they already exist. Never use this block on your own initiative; without an explicit request, do not output it.${opts.createdTasks?.length ? `\nTasks already created from this plan (never create these again; only add tasks that are new):\n${opts.createdTasks.map((t) => `- ${t}`).join('\n')}` : ''}
 
 ${WORKER_ASK}`
 }
