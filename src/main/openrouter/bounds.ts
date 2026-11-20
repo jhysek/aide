@@ -16,6 +16,8 @@ const TOOL_TYPES = new Set(['function', 'custom', 'local_shell'])
 const SERVER_TOOL = /^(web_search(_preview\w*)?|image_generation|file_search|code_interpreter|computer_use\w*|mcp)$/
 const FLAT_NAME = /^[A-Za-z0-9_-]{1,64}$/
 const IMAGE_URL = /^data:image\/(png|jpeg|gif|webp);base64,[A-Za-z0-9+/=]+$/
+/** Tokens reserved on top of the forwarded body for chat-template and tool-formatting overhead providers add. */
+export const INPUT_TOKEN_MARGIN = 4096
 
 /** Original Codex identity of a flattened namespaced tool, keyed by the flat upstream name. */
 export type ToolNames = Map<string, { namespace: string; name: string }>
@@ -191,18 +193,23 @@ export function boundRequest(input: unknown, model: string, meta: OpenRouterMode
   const internalReasoning = price('internal_reasoning')
   if (usdUnits(internalReasoning) && (!reasoningBounded || Number(internalReasoning) > Number(completion))) unpriced('separate internal-reasoning pricing has no enforceable ceiling')
   const image = price('image', images > 0)
-  // Full context, rather than a guessed tokenizer ratio, bounds input including tool schemas,
-  // instructions and image tokens. OpenRouter enforces the selected model's context window.
+  // Input is bounded by the forwarded body's UTF-8 size rather than a guessed tokenizer ratio.
+  // Byte-level BPE tokenizers emit at most one token per UTF-8 byte, and the JSON body carries all
+  // instructions, tool schemas, history and base64 images (JSON syntax and base64 inflation only
+  // overstate it; images are also charged by the image price below). INPUT_TOKEN_MARGIN covers
+  // provider template overhead, and the model's context window still caps the bound.
   const maxPrice = { prompt: Number(prompt) * 1_000_000, completion: Number(completion) * 1_000_000, request: Number(request), image: Number(image) }
-  // Account from the exact JSON-number ceilings being forwarded, including any decimal
-  // conversion rounding, rather than from a different floating-point estimate.
-  const units = usdUnits(maxPrice.prompt, meta.contextLength, 1_000_000) + usdUnits(maxPrice.completion, output + reasoning, 1_000_000) + usdUnits(maxPrice.request) + usdUnits(maxPrice.image, images)
-  if (!Number.isSafeInteger(units)) unpriced('request bound exceeds the supported monetary range')
   body.provider = { require_parameters: true, allow_fallbacks: false, max_price: maxPrice }
   if (model.startsWith('openai/')) body.prompt_cache_options = { mode: 'explicit' }
   delete body.prompt_cache_key
   delete body.service_tier // Priority tiers can add a surcharge outside the token price ceiling.
   body.store = false
   for (const key of STRIPPED) delete body[key]
+  // Measured on the final body, exactly as forwarded.
+  const inputBound = Math.min(meta.contextLength, Buffer.byteLength(JSON.stringify(body), 'utf8') + INPUT_TOKEN_MARGIN)
+  // Account from the exact JSON-number ceilings being forwarded, including any decimal
+  // conversion rounding, rather than from a different floating-point estimate.
+  const units = usdUnits(maxPrice.prompt, inputBound, 1_000_000) + usdUnits(maxPrice.completion, output + reasoning, 1_000_000) + usdUnits(maxPrice.request) + usdUnits(maxPrice.image, images)
+  if (!Number.isSafeInteger(units)) unpriced('request bound exceeds the supported monetary range')
   return { body, units, toolNames }
 }

@@ -16,8 +16,8 @@ import { emit } from '../src/main/events'
 import { getAdapter } from '../src/main/agents/registry'
 import { loadProjectContext } from '../src/main/orchestration/context'
 import { cancelAllChats, cancelChat, chatHistory, sendChat } from '../src/main/chat/service'
-import { buildChatPrompt, chatHistoryForPrompt, validateChatResponse } from '../src/main/chat/prompt'
-import { WORKSPACE_GIT_WARNING } from '../src/main/orchestration/workspace'
+import { buildChatPrompt, CHAT_REPLY_LIMIT, chatHistoryForPrompt, validateChatResponse } from '../src/main/chat/prompt'
+import { WORKSPACE_GIT_WARNING, WORKSPACE_RULE } from '../src/main/orchestration/workspace'
 
 function deferred<T>() {
   let resolve!: (value: T) => void
@@ -138,7 +138,22 @@ describe('project chat lifecycle and persistence', () => {
     await tick()
     expect(calls).toHaveLength(2)
     expect(calls[0].opts).toMatchObject({ cwd: project.path, readOnly: true, webSearch: true, model: project.settings.agents.orchestrator.model })
-    expect(calls[0].opts.systemAppend).toBe('Project instructions')
+    expect(calls[0].opts.systemAppend).toBe(WORKSPACE_RULE)
+    expect(calls[0].opts.skipProjectDocs).toBe(true)
+  })
+
+  it('names guidance files and docs in the prompt without inlining their contents', async () => {
+    mkdirSync(join(project.path, 'docs'), { recursive: true })
+    vi.mocked(loadProjectContext).mockResolvedValue({ claudeMd: 'CLAUDE BODY TEXT', agentsMd: 'AGENTS BODY TEXT', isGitRepo: true })
+    sendChat(project.id, 'How is this project organised?')
+    await tick()
+    const { prompt, systemAppend, skipProjectDocs } = calls[0].opts
+    expect(prompt).toContain('Project guidance files (read them with your tools when relevant): AGENTS.md, CLAUDE.md, docs/')
+    expect(prompt).not.toContain('BODY TEXT')
+    expect(systemAppend).toBeUndefined()
+    expect(skipProjectDocs).toBe(true)
+    calls[0].result.resolve(success({ reply: 'Like this', tasks: [] }))
+    await tick()
   })
 
   it('creates normal Backlog tasks once, only from the validated final result', async () => {
@@ -334,6 +349,39 @@ describe('chat prompt and action contract', () => {
     expect(prompt).not.toContain('SECRET')
     expect(prompt).toContain(project.path)
     expect(prompt).toContain('latest question')
+  })
+
+  it('sends a compact partial task snapshot without descriptions', () => {
+    const tasks = Array.from({ length: 60 }, (_, i) => repo.createTask({ projectId: project.id, title: `Task ${i} ${'t'.repeat(200)}`, description: `DESCRIPTION BODY ${i}` }))
+    repo.recordChatTurn(project.id, 'What is on the board?', project.settings.agents.orchestrator)
+    const prompt = buildChatPrompt(project, tasks, repo.listChatMessages(project.id))
+    const context = JSON.parse(prompt.slice(prompt.indexOf('{"project"')))
+    expect(prompt).not.toContain('DESCRIPTION BODY')
+    expect(context.tasks.length).toBeGreaterThan(0)
+    expect(context.tasks.length).toBeLessThanOrEqual(50)
+    expect(JSON.stringify(context.tasks).length).toBeLessThanOrEqual(4_000)
+    expect(context.tasks[0]).toEqual({ id: tasks[0].id, title: tasks[0].title.slice(0, 120), column: tasks[0].column })
+  })
+
+  it('keeps history small, shortens long earlier replies, and never truncates the latest request', () => {
+    const agent = project.settings.agents.orchestrator
+    for (let i = 0; i < 10; i++) {
+      repo.recordChatTurn(project.id, `question ${i}`, agent)
+      repo.completeChatTurn(repo.listChatMessages(project.id).at(-1)!.id, `answer ${i} ${'a'.repeat(5_000)}`, [])
+    }
+    const latest = 'q'.repeat(20_000)
+    repo.recordChatTurn(project.id, latest, agent)
+    const history = chatHistoryForPrompt(repo.listChatMessages(project.id))
+    expect(history.at(-1)?.content).toBe(latest)
+    expect(history).toHaveLength(1)
+    const shorter = repo.listChatMessages(project.id).map((m) => m.content === latest ? { ...m, content: 'latest' } : m)
+    const recent = chatHistoryForPrompt(shorter)
+    const replies = recent.filter((m) => m.role === 'assistant')
+    expect(replies.length).toBeGreaterThan(0)
+    expect(replies.every((m) => m.content.length === CHAT_REPLY_LIMIT + '…[truncated]'.length && m.content.endsWith('…[truncated]'))).toBe(true)
+    expect(recent.reduce((total, m) => total + m.content.length, 0)).toBeLessThanOrEqual(12_000)
+    expect(recent.at(-2)?.content.startsWith('answer 9 ')).toBe(true)
+    expect(repo.listChatMessages(project.id).at(-3)?.content).toHaveLength('answer 9 '.length + 5_000)
   })
 
   it('rejects extra operations and malformed task data', () => {

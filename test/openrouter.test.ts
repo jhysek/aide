@@ -8,7 +8,7 @@ import { connection, credential, removeKey, saveKey, setting, testConnection, wr
 import { budget, pendingRequests, reconcile, rememberGeneration, requestFinished, reserve, setBudget, settle, weekStart } from '../src/main/openrouter/ledger'
 import { usdUnits, validateLimit } from '../src/main/openrouter/money'
 import { cachedModels, enabledModelIds, setEnabledModels, setModelTier, modelTiers, fallbackEnabled, setFallbackEnabled, openRouterFallbacks, modelMetadata, parseCatalog, refreshCatalog, validateCapabilities } from '../src/main/openrouter/catalog'
-import { boundRequest, flatToolName } from '../src/main/openrouter/bounds'
+import { boundRequest, flatToolName, INPUT_TOKEN_MARGIN } from '../src/main/openrouter/bounds'
 import { OpenRouterGateway } from '../src/main/openrouter/gateway'
 import { SseDecoder } from '../src/main/openrouter/sse'
 import { createProject, removeProject } from '../src/main/repo'
@@ -218,6 +218,25 @@ describe('catalog and request capability bounds', () => {
     // Reasoning billed above the completion ceiling, or by a model whose reasoning is unbounded, stays refused.
     expect(() => boundRequest(request({ model: gemini }), gemini, { ...meta, pricing: { ...meta.pricing, internal_reasoning: '0.00002' } })).toThrow(/internal-reasoning/)
     expect(() => boundRequest(request(), model, { ...metadata(), supportedParameters: ['tools', 'max_tokens'], pricing: { ...metadata().pricing, internal_reasoning: '0.000001' } })).toThrow(/internal-reasoning/)
+  })
+  it('reserves input by the forwarded body size, not the full context window', () => {
+    const meta = { ...metadata(), contextLength: 1_000_000 }
+    const { body, units } = boundRequest(request({ instructions: 'Be brief. ✓', tools: [{ type: 'function', name: 'read', parameters: { type: 'object' } }] }), model, meta)
+    const bytes = Buffer.byteLength(JSON.stringify(body), 'utf8')
+    expect(units).toBe(usdUnits('0.000001', bytes + INPUT_TOKEN_MARGIN) + usdUnits('0.000002', 100))
+    expect(units).toBeLessThan(usdUnits('0.000001', 1_000_000) / 100)
+  })
+  it('caps the input bound at the context window for oversized requests', () => {
+    const meta = { ...metadata(), contextLength: 2000 }
+    const big = request({ input: [{ role: 'user', content: [{ type: 'input_text', text: 'x'.repeat(10_000) }] }] })
+    expect(boundRequest(big, model, meta).units).toBe(usdUnits('0.000001', 2000) + usdUnits('0.000002', 100))
+  })
+  it('still charges images by the image price on top of the byte-length input bound', () => {
+    const meta = { ...metadata(), contextLength: 1_000_000, pricing: { ...metadata().pricing, image: '0.001' } }
+    const image = { type: 'input_image', image_url: 'data:image/png;base64,iVBORw0KGgo=' }
+    const { body, units } = boundRequest(request({ input: [{ role: 'user', content: [{ type: 'input_text', text: 'look' }, image, image] }] }), model, meta)
+    const bytes = Buffer.byteLength(JSON.stringify(body), 'utf8')
+    expect(units).toBe(usdUnits('0.000001', bytes + INPUT_TOKEN_MARGIN) + usdUnits('0.000002', 100) + usdUnits('0.001', 2))
   })
   it('accepts reasoning models without a reasoning token budget from other providers', () => {
     const muse = 'meta/muse-wonder'

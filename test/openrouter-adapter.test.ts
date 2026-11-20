@@ -67,9 +67,11 @@ describe('Codex-backed OpenRouter adapter', () => {
   it('uses per-process routing, preserves restrictions/context/structured tool events, and hides the real key', async () => {
     const events: any[] = []
     const mcp = { name: 'read-tools', transport: 'http' as const, url: 'https://mcp.example', headers: { Authorization: 'Bearer mcp-secret' } }
-    const result = await openrouterAdapter.run({ ...opts, mcpServers: [mcp] }, (e) => events.push(e)).result
+    const result = await openrouterAdapter.run({ ...opts, mcpServers: [mcp], skipProjectDocs: true }, (e) => events.push(e)).result
     const [cmd, args, spawn] = vi.mocked(spawnLines).mock.calls[0]
     expect(cmd).toBe('codex')
+    // Chat's run option survives the OpenRouter launch args, so Codex does not inline AGENTS.md.
+    expect(args[args.indexOf('project_doc_max_bytes=0') - 1]).toBe('-c')
     expect(args).toContain('read-only')
     expect(args).toContain('model_provider="aide_openrouter"')
     expect(args.join(' ')).toMatch(/base_url="http:\/\/127\.0\.0\.1:\d+\/api\/v1"/)

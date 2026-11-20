@@ -20,6 +20,8 @@ export interface AgentRunOptions {
   webSearch?: boolean
   /** Enable the provider's built-in bitmap generation tool for the image generator role. */
   imageGeneration?: boolean
+  /** Don't let the CLI auto-load project instruction files (Codex: AGENTS.md) into the prompt. Used by project chat, which reads them on demand. */
+  skipProjectDocs?: boolean
   /** Absolute paths of images the agent should look at. */
   images?: string[]
 }

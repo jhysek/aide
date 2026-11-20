@@ -4,11 +4,13 @@ import { checkpointOperation } from '../services/operationContext'
 import type { AgentEvent, ChatActivity, ChatMessage, ChatSnapshot, Project } from '@shared/types'
 import type { AgentProcess } from '../agents/types'
 import { getAdapter } from '../agents/registry'
-import { loadProjectContext, projectInstructions } from '../orchestration/context'
+import { existsSync, statSync } from 'node:fs'
+import { join } from 'node:path'
+import { loadProjectContext } from '../orchestration/context'
 import * as repo from '../repo'
 import { emit } from '../events'
 import { buildChatPrompt, CHAT_RESPONSE_SCHEMA, validateChatResponse } from './prompt'
-import { watchWorkspaceGit } from '../orchestration/workspace'
+import { WORKSPACE_RULE, watchWorkspaceGit } from '../orchestration/workspace'
 
 interface ActiveTurn {
   messageId: string
@@ -64,7 +66,8 @@ async function execute(project: Project, turn: ActiveTurn): Promise<void> {
     const context = await loadProjectContext(project.path)
     if (!current()) return
     const agent = project.settings.chatAgent ?? project.settings.agents.orchestrator
-    const prompt = buildChatPrompt(project, repo.listTasks(project.id), repo.listChatMessages(project.id))
+    const guidance = [...(context.agentsMd !== null ? ['AGENTS.md'] : []), ...(context.claudeMd !== null ? ['CLAUDE.md'] : []), ...(isDir(join(project.path, 'docs')) ? ['docs/'] : [])]
+    const prompt = buildChatPrompt(project, repo.listTasks(project.id), repo.listChatMessages(project.id), guidance)
     const mcp = await resolveMcpForRun({ projectId: project.id, readOnly: true, provider: agent.provider })
     if (!current()) return
     const mcpMessage = mcpRunMessage(mcp)
@@ -73,8 +76,10 @@ async function execute(project: Project, turn: ActiveTurn): Promise<void> {
     turn.process = getAdapter(agent.provider).run({
       ...(mcp.servers.length ? { mcpServers: mcp.servers } : {}),
       cwd: project.path, model: agent.model, prompt,
-      systemAppend: projectInstructions(agent.provider, context, project.path).slice(0, 32_000),
-      readOnly: true, webSearch: true, jsonSchema: CHAT_RESPONSE_SCHEMA
+      // Guidance files are named in the prompt and read on demand, never inlined. Only the short
+      // workspace safety rule is appended.
+      ...(context.isGitRepo ? {} : { systemAppend: WORKSPACE_RULE }),
+      skipProjectDocs: true, readOnly: true, webSearch: true, jsonSchema: CHAT_RESPONSE_SCHEMA
     }, (event) => {
       if (!current()) return
       const activity = activityForEvent(event)
@@ -103,6 +108,10 @@ async function execute(project: Project, turn: ActiveTurn): Promise<void> {
     if (warning) publish(repo.addChatActivity(turn.messageId, { kind: 'error', text: warning, ts: Date.now() }, true))
     if (current()) active.delete(project.id)
   }
+}
+
+function isDir(path: string): boolean {
+  try { return existsSync(path) && statSync(path).isDirectory() } catch { return false }
 }
 
 function publish(message: ChatMessage | undefined): void {
