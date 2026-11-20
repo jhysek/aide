@@ -1,6 +1,6 @@
 import { create } from 'zustand'
 import { toast } from 'sonner'
-import type { AgentConfig, Column, ModelOption, Project, Task, TaskMode } from '@shared/types'
+import { DEFAULT_SETTINGS, type AgentConfig, type Column, type ModelOption, type Project, type RoleDefaults, type Task, type TaskMode } from '@shared/types'
 
 const api = window.aide
 
@@ -46,6 +46,8 @@ interface State {
   models: ModelOption[]
   workers: AgentConfig[]
   setWorkers(workers: AgentConfig[]): Promise<void>
+  roleDefaults: RoleDefaults
+  setRoleDefaults(defaults: RoleDefaults): Promise<void>
   selectedTaskId: string | null
   drawerExpanded: boolean
   settingsOpen: boolean
@@ -110,6 +112,14 @@ export const useStore = create<State>((set, get) => ({
     const saved = await api.workers.set(workers)
     set({ workers: saved })
   },
+  roleDefaults: {
+    orchestrator: structuredClone(DEFAULT_SETTINGS.agents.orchestrator),
+    reviewer: structuredClone(DEFAULT_SETTINGS.agents.reviewer)
+  },
+  async setRoleDefaults(roleDefaults) {
+    const saved = await api.roleDefaults.set(roleDefaults)
+    set({ roleDefaults: saved })
+  },
   selectedTaskId: null,
   drawerExpanded: load('drawerExpanded', false),
   settingsOpen: false,
@@ -140,14 +150,20 @@ export const useStore = create<State>((set, get) => ({
   async init() {
     api.on.keepAwakeChanged((keepAwake) => set({ keepAwake }))
     api.keepAwake.get().then((keepAwake) => set({ keepAwake })).catch(() => {})
-    const [projects, models, workers] = await Promise.all([api.projects.list(), api.models(), api.workers.get()])
+    const [projects, models, workers, roleDefaults] = await Promise.all([
+      api.projects.list(),
+      api.models(),
+      api.workers.get(),
+      api.roleDefaults.get()
+    ])
     const lists = await Promise.all(projects.map((p) => api.tasks.list(p.id)))
     const tasks: Record<string, Task> = {}
     for (const t of lists.flat()) tasks[t.id] = t
     let activeProjectId = get().activeProjectId
     if (!projects.some((p) => p.id === activeProjectId)) activeProjectId = projects[0]?.id ?? null
-    set({ projects, models, workers, tasks, activeProjectId, ready: true })
+    set({ projects, models, workers, roleDefaults, tasks, activeProjectId, ready: true })
     api.workers.onChanged((workers) => set({ workers }))
+    api.roleDefaults.onChanged((roleDefaults) => set({ roleDefaults }))
     const refreshModels = () => { void api.models().then((models) => set({ models })).catch(() => {}) }
     api.openrouter.onChanged(refreshModels)
     refreshModels() // Catch a catalog refresh that completed while the initial project lists loaded.

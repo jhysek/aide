@@ -18,7 +18,8 @@ import type {
   SubscriptionUsage,
   Task,
   TaskMode,
-  ProjectDocument
+  ProjectDocument,
+  RoleDefaults
 } from './types'
 
 /** Request/response API exposed to the renderer as `window.aide`. */
@@ -31,6 +32,11 @@ export interface AideApi {
     get(): Promise<AgentConfig[]>
     set(workers: AgentConfig[]): Promise<AgentConfig[]>
     onChanged(cb: (workers: AgentConfig[]) => void): () => void
+  }
+  roleDefaults: {
+    get(): Promise<RoleDefaults>
+    set(defaults: RoleDefaults): Promise<RoleDefaults>
+    onChanged(cb: (defaults: RoleDefaults) => void): () => void
   }
   projects: {
     list(): Promise<Project[]>
@@ -133,7 +139,6 @@ export const IPC = {
   openrouterRefreshModels: 'openrouter:refreshModels',
   openrouterCatalog: 'openrouter:catalog',
   openrouterSetEnabledModels: 'openrouter:setEnabledModels',
-  openrouterSetModelTier: 'openrouter:setModelTier',
   openrouterSetFallbackEnabled: 'openrouter:setFallbackEnabled',
   evOpenrouterChanged: 'openrouter:changed',
   mcpList: 'mcp:list',
@@ -153,6 +158,9 @@ export const IPC = {
   workersGet: 'workers:get',
   workersSet: 'workers:set',
   evWorkersChanged: 'workers:changed',
+  roleDefaultsGet: 'roleDefaults:get',
+  roleDefaultsSet: 'roleDefaults:set',
+  evRoleDefaultsChanged: 'roleDefaults:changed',
   evRemoteAccessStatus: 'remoteAccess:status',
   evRemoteAccessPairing: 'remoteAccess:pairing',
   evRemoteAccessDevices: 'remoteAccess:devices',

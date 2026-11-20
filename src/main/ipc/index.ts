@@ -1,6 +1,6 @@
 import { connection, saveKey, removeKey, testConnection as testOpenRouter, onOpenRouterChanged } from '../openrouter/settings'
 import { budget, setBudget } from '../openrouter/ledger'
-import { refreshCatalog, cachedModels, enabledModelIds, setEnabledModels, modelTiers, setModelTier, fallbackEnabled, setFallbackEnabled } from '../openrouter/catalog'
+import { refreshCatalog, cachedModels, enabledModelIds, setEnabledModels, modelTiers, fallbackEnabled, setFallbackEnabled } from '../openrouter/catalog'
 import { listModels } from '../agents/registry'
 import { listServerViews, saveServer, deleteServer, setSecret } from '../mcp/registry'
 import { getMcpOAuth } from '../mcp/oauth'
@@ -17,7 +17,7 @@ import { getKeepAwake, setKeepAwake as setKeepAwakeService } from '../power/keep
 import { ensureTerminal, killTerminal, resizeTerminal, writeTerminal } from '../terminal/ptyManager'
 import { registerWindowSink } from './windowSink'
 import { addAccount, listAccounts, loginAccount, onSubscriptionsChanged, removeAccount, renameAccount, setActiveAccount } from '../subscriptions/service'
-import { getGlobalWorkers, onWorkersChanged, setGlobalWorkers } from '../agents/workers'
+import { getGlobalRoleDefaults, getGlobalWorkers, getMigratedOpenRouterModels, onRoleDefaultsChanged, onWorkersChanged, setGlobalRoleDefaults, setGlobalWorkers } from '../agents/workers'
 
 export function registerIpc(): void {
   registerWindowSink()
@@ -31,9 +31,8 @@ export function registerIpc(): void {
   handle(IPC.openrouterBudget, () => budget())
   handle(IPC.openrouterSetBudget, setBudget)
   handle(IPC.openrouterRefreshModels, async () => { await refreshCatalog(true); return listModels() })
-  handle(IPC.openrouterCatalog, () => ({ models: cachedModels(), enabled: enabledModelIds(), tiers: modelTiers(), fallback: fallbackEnabled() }))
+  handle(IPC.openrouterCatalog, () => ({ models: cachedModels(), enabled: enabledModelIds(), tiers: modelTiers(), fallback: fallbackEnabled(), migratedModels: getMigratedOpenRouterModels() }))
   handle(IPC.openrouterSetEnabledModels, setEnabledModels)
-  handle(IPC.openrouterSetModelTier, setModelTier)
   handle(IPC.openrouterSetFallbackEnabled, setFallbackEnabled)
   onOpenRouterChanged(() => {
     for (const win of BrowserWindow.getAllWindows()) {
@@ -56,6 +55,13 @@ export function registerIpc(): void {
   onWorkersChanged((workers) => {
     for (const win of BrowserWindow.getAllWindows()) {
       if (!win.isDestroyed()) win.webContents.send(IPC.evWorkersChanged, workers)
+    }
+  })
+  handle(IPC.roleDefaultsGet, getGlobalRoleDefaults)
+  handle(IPC.roleDefaultsSet, setGlobalRoleDefaults)
+  onRoleDefaultsChanged((defaults) => {
+    for (const win of BrowserWindow.getAllWindows()) {
+      if (!win.isDestroyed()) win.webContents.send(IPC.evRoleDefaultsChanged, defaults)
     }
   })
   handle(IPC.mcpList, listServerViews)

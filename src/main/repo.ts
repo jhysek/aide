@@ -1,5 +1,6 @@
 import { and, asc, desc, eq, sql } from 'drizzle-orm'
 import { randomBytes } from 'node:crypto'
+import { getGlobalRoleDefaults } from './agents/workers'
 import { getDb, schema } from './db'
 import { emit } from './events'
 import {
@@ -28,12 +29,24 @@ function nanoid(size: number): string {
   return id
 }
 
+function hasAgentRole(value: unknown): value is AgentConfig {
+  return !!value && typeof value === 'object' && typeof (value as AgentConfig).provider === 'string' && typeof (value as AgentConfig).model === 'string' && !!(value as AgentConfig).model
+}
+
 /** Fills in fields added to settings after a project was created. */
 function withDefaults(settings: Partial<ProjectSettings>): ProjectSettings {
+  const savedAgents = settings.agents as Partial<ProjectSettings['agents']> | undefined
+  const missingRole = !hasAgentRole(savedAgents?.orchestrator) || !hasAgentRole(savedAgents?.reviewer)
+  const roleDefaults = missingRole ? getGlobalRoleDefaults() : null
   return {
     ...DEFAULT_SETTINGS,
     ...settings,
-    agents: { ...DEFAULT_SETTINGS.agents, ...(settings.agents ?? {}) }
+    agents: {
+      ...DEFAULT_SETTINGS.agents,
+      ...(savedAgents ?? {}),
+      orchestrator: hasAgentRole(savedAgents?.orchestrator) ? savedAgents.orchestrator : roleDefaults!.orchestrator,
+      reviewer: hasAgentRole(savedAgents?.reviewer) ? savedAgents.reviewer : roleDefaults!.reviewer
+    }
   }
 }
 
@@ -55,11 +68,20 @@ export function getProject(id: string): Project {
 }
 
 export function createProject(name: string, path: string): Project {
+  const defaults = getGlobalRoleDefaults()
+  const base = structuredClone(DEFAULT_SETTINGS)
   const project: Project = {
     id: nanoid(10),
     name,
     path,
-    settings: structuredClone(DEFAULT_SETTINGS),
+    settings: {
+      ...base,
+      agents: {
+        ...base.agents,
+        orchestrator: defaults.orchestrator,
+        reviewer: defaults.reviewer
+      }
+    },
     createdAt: Date.now()
   }
   getDb().insert(projects).values(project).run()

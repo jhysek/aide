@@ -51,6 +51,7 @@ export function ProjectSettings() {
 
 function SettingsBody({ project, onClose }: { project: Project; onClose: () => void }) {
   const models = useStore((s) => s.models)
+  const roleDefaults = useStore((s) => s.roleDefaults)
   const updateProject = useStore((s) => s.updateProject)
   const removeProject = useStore((s) => s.removeProject)
   const [draft, setDraft] = useState<Project>(() => structuredClone(project))
@@ -262,7 +263,23 @@ function SettingsBody({ project, onClose }: { project: Project; onClose: () => v
           <div className="mb-2 flex flex-wrap gap-1.5">
             <Button size="sm" variant="ghost" onClick={() => useStore.getState().set({ globalSettingsOpen: true, globalSettingsTab: 'subscriptions' })}>Manage subscriptions</Button>
             <Button size="sm" variant="ghost" onClick={() => useStore.getState().set({ globalSettingsOpen: true, globalSettingsTab: 'workers' })}>
-              <Bot size={13} /> Workers &amp; fallback tiers
+              <Bot size={13} /> Models &amp; tiers
+            </Button>
+            <Button
+              size="sm"
+              variant="ghost"
+              disabled={
+                agents.orchestrator.provider === roleDefaults.orchestrator.provider &&
+                agents.orchestrator.model === roleDefaults.orchestrator.model &&
+                agents.reviewer.provider === roleDefaults.reviewer.provider &&
+                agents.reviewer.model === roleDefaults.reviewer.model
+              }
+              onClick={() => setAgents({
+                orchestrator: structuredClone(roleDefaults.orchestrator),
+                reviewer: structuredClone(roleDefaults.reviewer)
+              })}
+            >
+              Use global defaults
             </Button>
           </div>
           <div className="space-y-2">
@@ -277,7 +294,7 @@ function SettingsBody({ project, onClose }: { project: Project; onClose: () => v
             </RoleRow>
           </div>
           <p className="mt-2.5 text-[11.5px] text-faint">
-            Workers and per-tier fallback priorities are configured globally in Settings → Workers &amp; tiers.
+            Default roles, workers and per-tier fallback priorities are configured globally in Settings → Models &amp; tiers.
           </p>
         </Section>
 
@@ -347,7 +364,22 @@ function SettingsBody({ project, onClose }: { project: Project; onClose: () => v
           <div className="flex gap-2">
             <Button
               variant="secondary"
-              onClick={() => setDraft((d) => ({ ...d, settings: { ...structuredClone(DEFAULT_SETTINGS), repos: d.settings.repos, hiddenRepos: d.settings.hiddenRepos, repoScanDepth: d.settings.repoScanDepth, deployCommands: d.settings.deployCommands, repoDescriptions: d.settings.repoDescriptions } }))}
+              onClick={() => setDraft((d) => ({
+                ...d,
+                settings: {
+                  ...structuredClone(DEFAULT_SETTINGS),
+                  agents: {
+                    ...structuredClone(DEFAULT_SETTINGS.agents),
+                    orchestrator: structuredClone(roleDefaults.orchestrator),
+                    reviewer: structuredClone(roleDefaults.reviewer)
+                  },
+                  repos: d.settings.repos,
+                  hiddenRepos: d.settings.hiddenRepos,
+                  repoScanDepth: d.settings.repoScanDepth,
+                  deployCommands: d.settings.deployCommands,
+                  repoDescriptions: d.settings.repoDescriptions
+                }
+              }))}
             >
               Reset agents to defaults
             </Button>

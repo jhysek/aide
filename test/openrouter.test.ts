@@ -7,7 +7,9 @@ import { configureMcpStorage } from '../src/main/mcp/registry'
 import { connection, credential, removeKey, saveKey, setting, testConnection, writeSetting } from '../src/main/openrouter/settings'
 import { budget, pendingRequests, reconcile, rememberGeneration, requestFinished, reserve, setBudget, settle, weekStart } from '../src/main/openrouter/ledger'
 import { usdUnits, validateLimit } from '../src/main/openrouter/money'
-import { cachedModels, enabledModelIds, setEnabledModels, setModelTier, modelTiers, fallbackEnabled, setFallbackEnabled, openRouterFallbacks, modelMetadata, parseCatalog, refreshCatalog, validateCapabilities } from '../src/main/openrouter/catalog'
+import { canUseOpenRouterModel, cachedModels, enabledModelIds, setEnabledModels, modelTiers, fallbackEnabled, setFallbackEnabled, openRouterFallbacks, modelMetadata, parseCatalog, refreshCatalog, validateCapabilities } from '../src/main/openrouter/catalog'
+import { getGlobalWorkers, getMigratedOpenRouterModels, resolveWorkers, setGlobalWorkers } from '../src/main/agents/workers'
+import { fallbackChain } from '../src/main/agents/fallback'
 import { boundRequest, flatToolName, INPUT_TOKEN_MARGIN } from '../src/main/openrouter/bounds'
 import { OpenRouterGateway } from '../src/main/openrouter/gateway'
 import { SseDecoder } from '../src/main/openrouter/sse'
@@ -101,33 +103,28 @@ describe('enabled OpenRouter models', () => {
 })
 
 describe('OpenRouter model tiers and fallback', () => {
-  const mk = (id: string, structured = true) => ({ id, name: id, context_length: 1000,
+  const mk = (id: string, structured = true, tools = true) => ({ id, name: id, context_length: 1000,
     architecture: { input_modalities: ['text'], output_modalities: ['text'] }, top_provider: {},
-    supported_parameters: structured ? ['tools', 'structured_outputs'] : ['tools'], endpoints: ['/api/v1/responses'],
+    supported_parameters: [...(tools ? ['tools'] : []), ...(structured ? ['structured_outputs'] : [])], endpoints: ['/api/v1/responses'],
     pricing: { prompt: '0.000001', completion: '0.000002' } })
-  const seed = (ids: string[], noStructured: string[] = []) => {
-    writeSetting('openrouter.catalog', { fetchedAt: Date.now(), models: parseCatalog({ data: ids.map((id) => mk(id, !noStructured.includes(id))) }) })
+  const seed = (ids: string[], opts: { noStructured?: string[]; noTools?: string[] } = {}) => {
+    const noStructured = opts.noStructured ?? []
+    const noTools = opts.noTools ?? []
+    writeSetting('openrouter.catalog', { fetchedAt: Date.now(), models: parseCatalog({ data: ids.map((id) => mk(id, !noStructured.includes(id), !noTools.includes(id))) }) })
     setEnabledModels({ models: ids })
   }
-  it('validates and stores tiers, rejecting disabled models', () => {
+  it('derives modelTiers from the centralized roster and excludes disabled models', () => {
     seed(['a/one', 'a/two'])
-    expect(setModelTier({ model: 'a/one', tier: 'hard' })).toEqual({ tiers: { 'a/one': 'hard' } })
-    expect(setModelTier({ model: 'a/one', tier: null })).toEqual({ tiers: {} })
-    for (const bad of [null, { model: 'a/one', tier: 'huge' }, { model: 'a/one' }, { model: 'a/three', tier: 'hard' }, { model: 'a/one', tier: 'hard', x: 1 }])
-      expect(() => setModelTier(bad)).toThrow(/Invalid OpenRouter model tier/)
-  })
-  it('prunes tiers when a model is disabled', () => {
-    seed(['a/one', 'a/two'])
-    setModelTier({ model: 'a/one', tier: 'hard' }); setModelTier({ model: 'a/two', tier: 'light' })
+    setGlobalWorkers([
+      { provider: 'openrouter', model: 'a/one', tier: 'hard' },
+      { provider: 'openrouter', model: 'a/two', tier: 'light' }
+    ])
+    expect(modelTiers()).toEqual({ 'a/one': 'hard', 'a/two': 'light' })
     setEnabledModels({ models: ['a/two'] })
     expect(modelTiers()).toEqual({ 'a/two': 'light' })
-  })
-  it('does not resurrect a tier after disabling and re-enabling a model', () => {
-    seed(['a/one', 'a/two'])
-    setModelTier({ model: 'a/one', tier: 'hard' })
-    setEnabledModels({ models: ['a/two'] })
+    // Re-enabling keeps its centralized tier placement.
     setEnabledModels({ models: ['a/one', 'a/two'] })
-    expect(modelTiers()).toEqual({})
+    expect(modelTiers()).toEqual({ 'a/one': 'hard', 'a/two': 'light' })
   })
   it('fallback flag defaults to true and toggles', () => {
     expect(fallbackEnabled()).toBe(true)
@@ -135,17 +132,176 @@ describe('OpenRouter model tiers and fallback', () => {
     expect(fallbackEnabled()).toBe(false)
     expect(() => setFallbackEnabled({ enabled: 'no' })).toThrow(/Invalid/)
   })
-  it('orders fallbacks by tier proximity and filters by capability', () => {
-    seed(['m/trivial', 'm/light', 'm/std', 'm/hard', 'm/hard2', 'm/untiered'], ['m/hard2'])
-    for (const [m, t] of [['m/trivial', 'trivial'], ['m/light', 'light'], ['m/std', 'standard'], ['m/hard', 'hard'], ['m/hard2', 'hard']] as const) setModelTier({ model: m, tier: t })
+  it('derives fallback order from the centralized roster, deduplicates, and filters disabled/incompatible models', () => {
+    seed(['m/trivial', 'm/light', 'm/std', 'm/hard', 'm/hard2', 'm/untiered', 'm/notools'], { noStructured: ['m/hard2'], noTools: ['m/notools'] })
+    setGlobalWorkers([
+      { provider: 'claude', model: 'claude-opus-5-5', tier: 'hard' },
+      { provider: 'openrouter', model: 'm/hard', tier: 'hard' },
+      { provider: 'openrouter', model: 'm/hard2', tier: 'hard' },
+      { provider: 'openrouter', model: 'm/notools', tier: 'hard' },
+      { provider: 'openrouter', model: 'm/std', tier: 'standard' },
+      { provider: 'openrouter', model: 'm/light', tier: 'light' },
+      // Duplicate model in a lower tier should not appear twice.
+      { provider: 'openrouter', model: 'm/light', tier: 'trivial' },
+      { provider: 'openrouter', model: 'm/trivial', tier: 'trivial' }
+    ])
     expect(openRouterFallbacks('light', {}).map((a) => a.model)).toEqual(['m/light', 'm/std', 'm/hard', 'm/hard2', 'm/trivial'])
     expect(openRouterFallbacks('light', { structuredOutput: true }).map((a) => a.model)).toEqual(['m/light', 'm/std', 'm/hard', 'm/trivial'])
     expect(openRouterFallbacks('hard', {})[0]).toEqual({ provider: 'openrouter', model: 'm/hard', label: 'm/hard', tier: 'hard' })
+    expect(canUseOpenRouterModel('m/hard', {})).toBe(true)
+    expect(canUseOpenRouterModel('m/notools', {})).toBe(false)
+    expect(canUseOpenRouterModel('m/hard2', { structuredOutput: true })).toBe(false)
+
+    // Disabled OpenRouter models must not become fallback candidates.
+    setEnabledModels({ models: ['m/std', 'm/hard'] })
+    expect(openRouterFallbacks('light', {}).map((a) => a.model)).toEqual(['m/std', 'm/hard'])
+    expect(canUseOpenRouterModel('m/light', {})).toBe(false)
+
+    // Paid fallback opt-out blocks automatic OpenRouter fallback and fallback eligibility checks.
     setFallbackEnabled({ enabled: false })
     expect(openRouterFallbacks('light', {})).toEqual([])
+    expect(canUseOpenRouterModel('m/hard', {})).toBe(false)
+
     setFallbackEnabled({ enabled: true })
     removeKey()
     expect(openRouterFallbacks('light', {})).toEqual([])
+    expect(canUseOpenRouterModel('m/hard', {})).toBe(false)
+  })
+  it('migrates valid enabled legacy OpenRouter tiers once without overriding centralized order or resurrecting removed entries', () => {
+    seed(['m/legacy-hard', 'm/legacy-light', 'm/existing', 'm/bad-tools'], { noTools: ['m/bad-tools'] })
+    setEnabledModels({ models: ['m/legacy-hard', 'm/legacy-light', 'm/existing', 'm/bad-tools'] })
+    // Legacy settings: m/disabled is not enabled, m/bad-tools lacks tool calling, m/existing is already placed centrally.
+    writeSetting('openrouter.modelTiers', {
+      'm/legacy-hard': 'hard',
+      'm/legacy-light': 'light',
+      'm/existing': 'trivial',
+      'm/disabled': 'standard',
+      'm/bad-tools': 'hard',
+      'm/invalid-tier': 'huge'
+    })
+    writeSetting('agents.workers', [
+      { provider: 'openrouter', model: 'm/existing', tier: 'hard', label: 'Existing Central' },
+      { provider: 'claude', model: 'claude-opus-5-5', tier: 'hard', label: 'Opus 5.5' }
+    ])
+
+    const migrated = getGlobalWorkers()
+    expect(migrated).toEqual([
+      { provider: 'openrouter', model: 'm/existing', tier: 'hard', label: 'Existing Central' },
+      { provider: 'claude', model: 'claude-opus-5-5', tier: 'hard', label: 'Opus 5.5' },
+      { provider: 'openrouter', model: 'm/legacy-hard', tier: 'hard', label: 'm/legacy-hard' },
+      { provider: 'openrouter', model: 'm/legacy-light', tier: 'light', label: 'm/legacy-light' }
+    ])
+    expect(openRouterFallbacks('hard', {}).map((a) => a.model)).toEqual(['m/existing', 'm/legacy-hard', 'm/legacy-light'])
+
+    // Removing or reordering must not resurrect legacy entries.
+    setGlobalWorkers([
+      { provider: 'claude', model: 'claude-opus-5-5', tier: 'hard', label: 'Opus 5.5' },
+      { provider: 'openrouter', model: 'm/legacy-light', tier: 'standard', label: 'm/legacy-light' }
+    ])
+    expect(getGlobalWorkers().map((w) => w.model)).toEqual(['claude-opus-5-5', 'm/legacy-light'])
+    expect(openRouterFallbacks('hard', {}).map((a) => a.model)).toEqual(['m/legacy-light'])
+  })
+  it('preserves migrated post-subscription fallback order until priority is changed and keeps enabledModels order', () => {
+    // Enable A then B, but insert tiers in reverse order (B then A).
+    seed(['m/or-a', 'm/or-b'])
+    setEnabledModels({ models: ['m/or-a', 'm/or-b'] })
+    writeSetting('openrouter.modelTiers', {
+      'm/or-b': 'hard',
+      'm/or-a': 'hard'
+    })
+
+    // Migration preserves enabledModels order (A before B) and does not populate agents.workers when unset.
+    expect(getMigratedOpenRouterModels()).toEqual(['m/or-a', 'm/or-b'])
+    expect(openRouterFallbacks('hard', {}).map((a) => a.model)).toEqual(['m/or-a', 'm/or-b'])
+
+    // Default Hard roster: Codex -> Claude -> Gemini -> OpenRouter (A -> B), not Codex -> OpenRouter -> Claude -> Gemini.
+    const defaultChain = fallbackChain(
+      { provider: 'codex', model: 'gpt-6.1-sol', tier: 'hard', label: 'Sol 6.1' },
+      'worker',
+      (t) => openRouterFallbacks(t, {}),
+      { workers: resolveWorkers(), canUseOpenRouter: (m) => canUseOpenRouterModel(m, {}) }
+    )
+    expect(defaultChain.map((a) => `${a.provider}:${a.model}`)).toEqual([
+      'codex:gpt-6.1-sol',
+      'claude:claude-opus-5-5',
+      'gemini:gemini-4-neon-high',
+      'openrouter:m/or-a',
+      'openrouter:m/or-b'
+    ])
+
+    // Editing another tier keeps m/or-a and m/or-b post-subscription.
+    setGlobalWorkers([
+      ...getGlobalWorkers(),
+      { provider: 'gemini', model: 'gemini-3.8-flash-low', tier: 'trivial', label: 'Flash Low' }
+    ])
+    expect(getMigratedOpenRouterModels()).toEqual(['m/or-a', 'm/or-b'])
+
+    // Explicitly moving m/or-a above Codex Sol promotes m/or-a before unconfigured subscription providers while keeping m/or-b post-subscription.
+    const current = getGlobalWorkers()
+    const solIdx = current.findIndex((w) => w.model === 'gpt-6.1-sol')
+    const orA = current.find((w) => w.model === 'm/or-a')!
+    const reordered = current.filter((w) => w.model !== 'm/or-a')
+    reordered.splice(solIdx, 0, orA)
+    setGlobalWorkers(reordered)
+    expect(getMigratedOpenRouterModels()).toEqual(['m/or-b'])
+    const promotedChain = fallbackChain(
+      orA,
+      'orchestrator',
+      (t) => openRouterFallbacks(t, {}),
+      { workers: resolveWorkers(), canUseOpenRouter: (m) => canUseOpenRouterModel(m, {}) }
+    )
+    expect(promotedChain.map((a) => `${a.provider}:${a.model}`)).toEqual(['openrouter:m/or-a', 'codex:gpt-6.1-sol'])
+    const orchChain = fallbackChain(
+      { provider: 'claude', model: 'claude-opus-5-5', label: 'Opus 5.5' },
+      'orchestrator',
+      (t) => openRouterFallbacks(t, {}),
+      { workers: resolveWorkers(), canUseOpenRouter: (m) => canUseOpenRouterModel(m, {}) }
+    )
+    expect(orchChain.map((a) => `${a.provider}:${a.model}`)).toEqual([
+      'claude:claude-opus-5-5',
+      'openrouter:m/or-a',
+      'codex:gpt-6.1-sol',
+      'gemini:gemini-4-neon-high',
+      'openrouter:m/or-b'
+    ])
+  })
+  it('preserves custom project legacy workers when legacy OpenRouter tiers exist and no global roster was saved', () => {
+    seed(['m/or-hard'])
+    writeSetting('openrouter.modelTiers', { 'm/or-hard': 'hard' })
+
+    const projectWorkers = [
+      { provider: 'gemini' as const, model: 'gemini-4-neon-xhigh', tier: 'hard' as const, label: 'Gemini 4 Neon (XHigh)' }
+    ]
+    const resolved = resolveWorkers(projectWorkers)
+    expect(resolved).toEqual(projectWorkers)
+
+    const chain = fallbackChain(
+      resolved[0],
+      'worker',
+      (t) => openRouterFallbacks(t, {}),
+      { workers: resolved, canUseOpenRouter: (m) => canUseOpenRouterModel(m, {}) }
+    )
+    expect(chain.map((a) => `${a.provider}:${a.model}`)).toEqual([
+      'gemini:gemini-4-neon-xhigh',
+      'claude:claude-opus-5-5',
+      'codex:gpt-6.1-sol',
+      'openrouter:m/or-hard'
+    ])
+  })
+  it('migrates and edits large legacy rosters exceeding 100 combined entries without truncation or save errors', () => {
+    const ids = Array.from({ length: 120 }, (_, i) => `vendor/model-${i}`)
+    seed(ids)
+    writeSetting('openrouter.modelTiers', Object.fromEntries(ids.map((id, i) => [id, i % 2 === 0 ? 'hard' : 'standard'])))
+
+    const initial = getGlobalWorkers()
+    expect(initial).toHaveLength(125)
+    expect(getMigratedOpenRouterModels()).toEqual(ids)
+
+    // Saving the full >100-entry list and removing or reordering entries must succeed.
+    const removedFirst = initial.filter((w) => w.model !== 'vendor/model-0')
+    expect(setGlobalWorkers(removedFirst)).toHaveLength(124)
+    expect(getGlobalWorkers().some((w) => w.model === 'vendor/model-0')).toBe(false)
+    expect(getGlobalWorkers().some((w) => w.model === 'vendor/model-119')).toBe(true)
   })
 })
 

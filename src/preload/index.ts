@@ -24,7 +24,6 @@ const api: AideApi = {
     refreshModels: invoke(IPC.openrouterRefreshModels),
     catalog: invoke(IPC.openrouterCatalog),
     setEnabledModels: invoke(IPC.openrouterSetEnabledModels),
-    setModelTier: invoke(IPC.openrouterSetModelTier),
     setFallbackEnabled: invoke(IPC.openrouterSetFallbackEnabled),
     onChanged: subscribe(IPC.evOpenrouterChanged)
   },
@@ -50,6 +49,11 @@ const api: AideApi = {
     get: invoke(IPC.workersGet) as AideApi['workers']['get'],
     set: invoke(IPC.workersSet) as AideApi['workers']['set'],
     onChanged: subscribe(IPC.evWorkersChanged)
+  },
+  roleDefaults: {
+    get: invoke(IPC.roleDefaultsGet) as AideApi['roleDefaults']['get'],
+    set: invoke(IPC.roleDefaultsSet) as AideApi['roleDefaults']['set'],
+    onChanged: subscribe(IPC.evRoleDefaultsChanged)
   },
   remoteAccess: {
     getSettings: invoke('remoteAccess.getSettings') as AideApi['remoteAccess']['getSettings'],

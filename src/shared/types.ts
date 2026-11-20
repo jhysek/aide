@@ -36,6 +36,11 @@ export interface AgentConfig {
   label?: string
 }
 
+export interface RoleDefaults {
+  orchestrator: AgentConfig
+  reviewer: AgentConfig
+}
+
 export interface ProjectSettings {
   /** Folder for plan documents, relative to the project folder. Undefined = DEFAULT_DOCS_DIR. */
   docsDir?: string

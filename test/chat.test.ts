@@ -10,6 +10,7 @@ vi.mock('../src/main/orchestration/context', () => ({ loadProjectContext: vi.fn(
 vi.mock('../src/main/agents/registry', () => ({ getAdapter: vi.fn() }))
 
 import { saveServer } from '../src/main/mcp/registry'
+import { setGlobalRoleDefaults } from '../src/main/agents/workers'
 import { initDb, getDb } from '../src/main/db'
 import * as repo from '../src/main/repo'
 import { emit } from '../src/main/events'
@@ -112,6 +113,22 @@ describe('project chat lifecycle and persistence', () => {
     expect(getAdapter).toHaveBeenNthCalledWith(2, other.settings.agents.orchestrator.provider)
     expect(calls[1].opts.model).toBe(other.settings.agents.orchestrator.model)
     expect(repo.getProject(other.id).settings.chatAgent).toBeUndefined()
+  })
+
+  it('uses updated global orchestrator default for new projects when chatAgent is unset without altering existing projects', async () => {
+    const newDefault = { provider: 'gemini' as const, model: 'gemini-4-neon-xhigh', label: 'Gemini 4 Neon (XHigh)' }
+    setGlobalRoleDefaults({
+      orchestrator: newDefault,
+      reviewer: project.settings.agents.reviewer
+    })
+    const created = repo.createProject('With global default', '/with-global-default')
+    sendChat(created.id, 'Use global orchestrator default')
+    sendChat(project.id, 'Existing project keeps its orchestrator')
+    await tick()
+    expect(getAdapter).toHaveBeenNthCalledWith(1, newDefault.provider)
+    expect(calls[0].opts.model).toBe(newDefault.model)
+    expect(getAdapter).toHaveBeenNthCalledWith(2, project.settings.agents.orchestrator.provider)
+    expect(calls[1].opts.model).toBe(project.settings.agents.orchestrator.model)
   })
 
   it('keeps an accepted turn on its selected model and applies a model change to the next turn', async () => {

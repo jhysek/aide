@@ -1,15 +1,16 @@
 import { useCallback, useEffect, useState } from 'react'
 import { Check, Plus, RefreshCw, X } from 'lucide-react'
-import { TIERS, type ModelOption, type Tier } from '@shared/types'
+import { type ModelOption, type Tier } from '@shared/types'
 import type { OpenRouterBudget, OpenRouterConnection } from '@shared/openrouter'
 import { Button, Input, Label } from '@/components/ui'
+import { useStore } from '@/store/useStore'
 
-type OpenRouterCatalog = { models: ModelOption[]; enabled: string[]; tiers: Record<string, Tier>; fallback: boolean }
+type OpenRouterCatalog = { models: ModelOption[]; enabled: string[]; tiers: Record<string, Tier>; fallback: boolean; migratedModels?: string[] }
 const usd = (amount: number) => `$${amount.toFixed(6)}`
 export function useOpenRouter({ withCatalog = false }: { withCatalog?: boolean } = {}) {
   const [connection, setConnection] = useState<OpenRouterConnection | null>(null)
   const [budget, setBudget] = useState<OpenRouterBudget | null>(null)
-  const [catalog, setCatalog] = useState<OpenRouterCatalog>({ models: [], enabled: [], tiers: {}, fallback: true })
+  const [catalog, setCatalog] = useState<OpenRouterCatalog>({ models: [], enabled: [], tiers: {}, fallback: true, migratedModels: [] })
   const reload = useCallback(async () => {
     const [c, b, cat] = await Promise.all([window.aide.openrouter.connection(), window.aide.openrouter.budget(), withCatalog ? window.aide.openrouter.catalog() : undefined])
     setConnection(c); setBudget(b); if (cat) setCatalog(cat)
@@ -45,11 +46,14 @@ export function OpenRouterSpend({ budget }: { budget: OpenRouterBudget }) {
 const compact = (n: number) => n >= 1_000_000 ? `${+(n / 1_000_000).toFixed(1)}M` : n >= 1000 ? `${Math.round(n / 1000)}k` : String(n)
 const Badge = ({ children }: { children: string }) => <span className="rounded border border-line px-1 text-[10px] text-muted">{children}</span>
 
-function OpenRouterModelChooser({ catalog, connection, busy, onChange, onTier, onFallback, onRefresh }: { catalog: OpenRouterCatalog; connection: OpenRouterConnection | null; busy: boolean; onChange: (models: string[]) => void; onTier: (model: string, tier: Tier | null) => void; onFallback: (enabled: boolean) => void; onRefresh: () => void }) {
+function OpenRouterModelChooser({ catalog, connection, busy, onChange, onFallback, onRefresh }: { catalog: OpenRouterCatalog; connection: OpenRouterConnection | null; busy: boolean; onChange: (models: string[]) => void; onFallback: (enabled: boolean) => void; onRefresh: () => void }) {
   const [query, setQuery] = useState('')
   const [onlyCompatible, setOnlyCompatible] = useState(true)
   const [picking, setPicking] = useState(false)
+  const workers = useStore((s) => s.workers)
+  const setStore = useStore((s) => s.set)
   const enabled = new Set(catalog.enabled)
+  const hasTieredOpenRouter = workers.some((w) => w.provider === 'openrouter' && enabled.has(w.model))
   const byId = new Map(catalog.models.map((m) => [m.model, m]))
   const q = query.trim().toLowerCase()
   const visible = catalog.models.filter((m) =>
@@ -58,7 +62,7 @@ function OpenRouterModelChooser({ catalog, connection, busy, onChange, onTier, o
   const toggle = (id: string) => onChange(enabled.has(id) ? catalog.enabled.filter((x) => x !== id) : [...catalog.enabled, id])
   return <div className="space-y-2 border-t border-line pt-3">
     <Label hint={`${catalog.enabled.length} enabled`}>Models</Label>
-    <p className="text-xs text-muted">Only these models appear in project agent settings and chat.</p>
+    <p className="text-xs text-muted">Only these models appear in Models &amp; tiers, project agent settings, and chat.</p>
     {catalog.enabled.length === 0
       ? <p className="text-xs text-muted">No OpenRouter models added yet.</p>
       : <ul className="space-y-1" aria-label="Enabled OpenRouter models">
@@ -66,10 +70,6 @@ function OpenRouterModelChooser({ catalog, connection, busy, onChange, onTier, o
           const m = byId.get(id)
           return <li key={id} className="flex items-center gap-2 rounded border border-line px-2 py-1 text-xs">
             <span className="min-w-0 flex-1 truncate">{m?.label ?? id} <span className="text-muted">{id}</span>{!m && <span className="text-waiting"> · not in catalog</span>}</span>
-            <select aria-label={`Tier for ${id}`} disabled={busy} value={catalog.tiers[id] ?? ''} className="w-32 shrink-0 rounded border border-line bg-transparent px-1 py-0.5 text-xs" onChange={(e) => onTier(id, (e.target.value || null) as Tier | null)}>
-              <option value="">No tier</option>
-              {TIERS.map((t) => <option key={t.id} value={t.id}>{t.title}</option>)}
-            </select>
             <button type="button" aria-label={`Remove ${id}`} disabled={busy} className="shrink-0 text-muted hover:text-failed" onClick={() => toggle(id)}><X size={12} /></button>
           </li>
         })}
@@ -119,7 +119,19 @@ function OpenRouterModelChooser({ catalog, connection, busy, onChange, onTier, o
       <label className="flex items-center gap-2 text-xs" title="Fallback starts only after the subscription providers (Claude, Codex and Gemini) have hit their usage limits or are unavailable. It picks the configured tier, or the nearest one, preferring a more capable tier. Fallback runs are paid and count against the weekly USD limit.">
         <input type="checkbox" checked={catalog.fallback} disabled={busy} onChange={(e) => onFallback(e.target.checked)} /> Use tiered models as fallback when subscription limits run out
       </label>
-      {catalog.fallback && !Object.keys(catalog.tiers).length && <p className="text-xs text-muted">No model has a tier yet, so there is nothing to fall back to.</p>}
+      {catalog.fallback && !hasTieredOpenRouter && (
+        <p className="text-xs text-muted">
+          No enabled OpenRouter model is assigned to a tier in{' '}
+          <button
+            type="button"
+            className="text-accent underline hover:text-accent/80"
+            onClick={() => setStore({ globalSettingsOpen: true, globalSettingsTab: 'workers' })}
+          >
+            Models &amp; tiers
+          </button>
+          , so there is nothing to fall back to.
+        </p>
+      )}
     </div>}
   </div>
 }
@@ -193,7 +205,6 @@ export function OpenRouterSettingsPanel() {
     </div>}
     {(connection?.hasKey || catalog.enabled.length > 0) && <OpenRouterModelChooser catalog={catalog} connection={connection} busy={busy} onRefresh={refresh}
       onChange={(models) => void action(async () => { await window.aide.openrouter.setEnabledModels({ models }) })}
-      onTier={(model, tier) => void action(async () => { await window.aide.openrouter.setModelTier({ model, tier }) })}
       onFallback={(enabled) => void action(async () => { await window.aide.openrouter.setFallbackEnabled({ enabled }) })} />}
     <form className="space-y-2 border-t border-line pt-3" onSubmit={(e) => {
       e.preventDefault()

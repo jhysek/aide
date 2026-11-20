@@ -12,7 +12,7 @@ import { SHOW_MCP_SETTINGS } from '@/lib/features'
 
 const allTabs: { id: GlobalSettingsTab; label: string; icon: LucideIcon; Panel: () => React.JSX.Element }[] = [
   { id: 'subscriptions', label: 'Subscriptions', icon: KeyRound, Panel: SubscriptionsSettingsPanel },
-  { id: 'workers', label: 'Workers & tiers', icon: Bot, Panel: WorkersSettingsPanel },
+  { id: 'workers', label: 'Models & tiers', icon: Bot, Panel: WorkersSettingsPanel },
   { id: 'openrouter', label: 'OpenRouter & spending', icon: Settings2, Panel: OpenRouterSettingsPanel },
   { id: 'remote', label: 'Remote access', icon: Smartphone, Panel: RemoteAccessSettingsPanel },
   { id: 'mcp', label: 'MCP servers', icon: Plug, Panel: McpSettingsPanel }

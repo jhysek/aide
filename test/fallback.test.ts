@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { exhaustionKey, fallbackAgent, fallbackChain, isUnavailableError, isUsageLimitError } from '../src/main/agents/fallback'
+import { inferredModelTier, roleFallbackOpenRouterTier, roleFallbackPoolTier, selectOpenRouterFallbacks } from '../src/shared/fallback'
 
 const fail = (errorMessage: string, extra = {}) => ({ isError: true, cancelled: false, errorMessage, finalText: '', ...extra })
 
@@ -217,5 +218,41 @@ describe('fallbackChain', () => {
       'codex:gpt-6.1-sol',
       'gemini:gemini-4-neon-high'
     ])
+  })
+})
+
+describe('shared role fallback policy', () => {
+  it('infers reviewer pool tier from built-in models and falls back to standard', () => {
+    expect(inferredModelTier({ provider: 'claude', model: 'claude-opus-5-5' })).toBe('hard')
+    expect(inferredModelTier({ provider: 'gemini', model: 'gemini-3.8-flash-high' })).toBe('light')
+    expect(inferredModelTier({ provider: 'codex', model: 'gpt-6-luna' })).toBe('trivial')
+    expect(inferredModelTier({ provider: 'openrouter', model: 'openai/gpt-5' })).toBeNull()
+
+    expect(roleFallbackPoolTier({ provider: 'claude', model: 'claude-sonnet-5-5' }, 'orchestrator')).toBe('hard')
+    expect(roleFallbackPoolTier({ provider: 'claude', model: 'claude-opus-5-5' }, 'reviewer')).toBe('hard')
+    expect(roleFallbackPoolTier({ provider: 'gemini', model: 'gemini-3.8-flash-high' }, 'reviewer')).toBe('light')
+    expect(roleFallbackPoolTier({ provider: 'openrouter', model: 'openai/gpt-5' }, 'reviewer')).toBe('standard')
+
+    expect(roleFallbackOpenRouterTier({ tier: 'light' }, 'orchestrator')).toBe('hard')
+    expect(roleFallbackOpenRouterTier({ tier: 'hard' }, 'reviewer')).toBe('standard')
+  })
+
+  it('selectOpenRouterFallbacks matches tier proximity, capability filtering, enabled set, and deduplication', () => {
+    const workers = [
+      { provider: 'openrouter' as const, model: 'm/hard', tier: 'hard' as const },
+      { provider: 'openrouter' as const, model: 'm/no-struct', tier: 'hard' as const },
+      { provider: 'openrouter' as const, model: 'm/std', tier: 'standard' as const },
+      { provider: 'openrouter' as const, model: 'm/std', tier: 'light' as const },
+      { provider: 'openrouter' as const, model: 'm/disabled', tier: 'light' as const }
+    ]
+    const catalog = [
+      { provider: 'openrouter' as const, model: 'm/hard', label: 'Hard OR', openrouter: { contextLength: 1000, maxCompletionTokens: null, inputModalities: ['text'], outputModalities: ['text'], supportedParameters: ['tools', 'structured_outputs'], pricing: { prompt: '0', completion: '0' } } },
+      { provider: 'openrouter' as const, model: 'm/no-struct', label: 'No Struct', openrouter: { contextLength: 1000, maxCompletionTokens: null, inputModalities: ['text'], outputModalities: ['text'], supportedParameters: ['tools'], pricing: { prompt: '0', completion: '0' } } },
+      { provider: 'openrouter' as const, model: 'm/std', label: 'Std OR', openrouter: { contextLength: 1000, maxCompletionTokens: null, inputModalities: ['text'], outputModalities: ['text'], supportedParameters: ['tools', 'structured_outputs'], pricing: { prompt: '0', completion: '0' } } },
+      { provider: 'openrouter' as const, model: 'm/disabled', label: 'Disabled OR', openrouter: { contextLength: 1000, maxCompletionTokens: null, inputModalities: ['text'], outputModalities: ['text'], supportedParameters: ['tools', 'structured_outputs'], pricing: { prompt: '0', completion: '0' } } }
+    ]
+    expect(
+      selectOpenRouterFallbacks('light', { structuredOutput: true }, workers, catalog, ['m/hard', 'm/no-struct', 'm/std']).map((a) => a.model)
+    ).toEqual(['m/std', 'm/hard'])
   })
 })
