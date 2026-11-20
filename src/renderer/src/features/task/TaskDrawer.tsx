@@ -25,9 +25,12 @@ import { AttachButton, filesToUploads, ThumbStrip, useImageDropHandlers } from '
 import { useStore } from '@/store/useStore'
 import { WORKSPACE_TARGET, type DiffSummary, type Task } from '@shared/types'
 import { Timeline } from './Timeline'
+import { TaskSummary } from './TaskSummary'
 import { FollowUpComposer, errorText } from './FollowUpComposer'
 import { DiffView } from './DiffView'
 import { ConflictPanel } from './ConflictPanel'
+
+type DrawerTab = 'output' | 'summary' | 'changes'
 
 const COLUMN_LABEL = { backlog: 'Backlog', in_progress: 'In Progress', review: 'Review', done: 'Done' } as const
 
@@ -63,7 +66,6 @@ function DrawerContent({ task, expanded }: { task: Task; expanded: boolean }) {
   const set = useStore((s) => s.set)
   const openWorktreeTerminal = useStore((s) => s.openWorktreeTerminal)
   const project = useStore((s) => s.projects.find((p) => p.id === task.projectId))
-  const [tab, setTab] = useState<'activity' | 'changes'>('activity')
   const [summary, setSummary] = useState<DiffSummary | null>(null)
   const [conflicts, setConflicts] = useState({ withMain: [] as string[], inWorktree: [] as string[] })
   const [title, setTitle] = useState(task.title)
@@ -84,6 +86,14 @@ function DrawerContent({ task, expanded }: { task: Task; expanded: boolean }) {
   }
   const descDrop = useImageDropHandlers((files) => !running && void addToTask(files))
   const done = task.column === 'done'
+  const finished = !running && (task.column === 'review' || task.column === 'done' || task.runState === 'failed')
+  const [tab, setTab] = useState<DrawerTab>(() => (finished ? 'summary' : 'output'))
+  const prevFinished = useRef<{ id: string; finished: boolean }>({ id: task.id, finished })
+  useEffect(() => {
+    const prev = prevFinished.current
+    if (prev.id !== task.id || prev.finished !== finished) setTab(finished ? 'summary' : 'output')
+    prevFinished.current = { id: task.id, finished }
+  }, [task.id, finished])
 
   useEffect(() => {
     setTitle(task.title)
@@ -370,7 +380,7 @@ function DrawerContent({ task, expanded }: { task: Task; expanded: boolean }) {
               <FollowUpComposer
                 task={task}
                 autoFocus={task.runState === 'needs_input'}
-                onSent={() => setTab('activity')}
+                onSent={() => setTab('output')}
                 placeholder={
                   running
                     ? 'Steer the agent — your message is delivered right away…'
@@ -396,28 +406,10 @@ function DrawerContent({ task, expanded }: { task: Task; expanded: boolean }) {
 
       {isPlan ? (
         <div className="min-h-0 flex-1"><Timeline taskId={task.id} /></div>
-      ) : expanded ? (
-        <div className="flex min-h-0 flex-1">
-          <div className="flex min-h-0 w-[42%] min-w-0 flex-col border-r border-line">
-            <div className="px-4 pt-3 pb-2 text-[12px] font-medium text-muted">Activity</div>
-            <div className="min-h-0 flex-1">
-              <Timeline taskId={task.id} />
-            </div>
-          </div>
-          <div className="flex min-h-0 min-w-0 flex-1 flex-col">
-            <div className="px-4 pt-3 pb-2 text-[12px] font-medium text-muted">
-              Changes
-              {summary?.hasChanges && <span className="ml-1.5 font-mono text-[10px] text-muted">{summary.files.length}</span>}
-            </div>
-            <div className="min-h-0 flex-1">
-              <DiffView task={task} />
-            </div>
-          </div>
-        </div>
       ) : (
         <>
-          <div className="flex gap-1 px-4 pt-3 pb-2">
-            {(['activity', 'changes'] as const).map((t) => (
+          <div className={cn('flex gap-1 px-4 pt-3 pb-2', expanded && 'mx-auto w-full max-w-5xl')}>
+            {(['output', 'summary', 'changes'] as const).map((t) => (
               <button
                 key={t}
                 onClick={() => setTab(t)}
@@ -436,7 +428,15 @@ function DrawerContent({ task, expanded }: { task: Task; expanded: boolean }) {
               </button>
             ))}
           </div>
-          <div className="min-h-0 flex-1">{tab === 'activity' ? <Timeline taskId={task.id} /> : <DiffView task={task} />}</div>
+          <div className={cn('min-h-0 flex-1', expanded && 'mx-auto w-full max-w-5xl')}>
+            {tab === 'output' ? (
+              <Timeline taskId={task.id} />
+            ) : tab === 'summary' ? (
+              <TaskSummary task={task} diff={summary} onShowChanges={() => setTab('changes')} />
+            ) : (
+              <DiffView task={task} />
+            )}
+          </div>
         </>
       )}
     </>

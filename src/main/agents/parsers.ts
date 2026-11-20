@@ -39,6 +39,11 @@ function stringifyContent(content: unknown): string {
   return content == null ? '' : JSON.stringify(content)
 }
 
+/** Structured (schema) output as JSON text, so it reaches the result event when the agent's text is empty. */
+function structuredText(structured: unknown): string {
+  return structured != null && typeof structured === 'object' ? JSON.stringify(structured) : ''
+}
+
 export interface ClaudeParseState {
   sessionId: string | null
   finalText: string
@@ -81,7 +86,7 @@ export function parseClaudeLine(obj: any, state: ClaudeParseState): AgentEvent[]
       state.structured = obj.structured_output ?? null
       state.isError = !!obj.is_error
       out.push(normalizeUsage('claude', obj.usage, obj.total_cost_usd))
-      out.push({ type: 'result', text: state.finalText, isError: state.isError })
+      out.push({ type: 'result', text: state.finalText || structuredText(state.structured), isError: state.isError })
       break
     }
   }
@@ -273,7 +278,7 @@ export function parseGeminiLine(obj: any, state: GeminiParseState): AgentEvent[]
           : 'Tool permission denied in headless mode'
       }
       state.resultEmitted = true
-      out.push({ type: 'result', text: state.finalText, isError: state.isError })
+      out.push({ type: 'result', text: state.finalText || structuredText(state.structured), isError: state.isError })
       break
     }
   }

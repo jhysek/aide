@@ -1,13 +1,14 @@
 import { usageText } from '@shared/agentUsage'
 import { useEffect, useRef, useState } from 'react'
+import { useTaskRuns } from './useTaskRuns'
 import { AlertCircle, Brain, ChevronRight, CircleCheck, CircleX, Info, Loader2, MessageSquare, Wrench } from 'lucide-react'
 import { cn } from '@/lib/cn'
 import { duration } from '@/lib/format'
 import { AgentChip } from '@/components/ui'
 import { useStore } from '@/store/useStore'
-import type { AgentEvent, AgentRole, Run, RunEvent } from '@shared/types'
+import type { AgentEvent, AgentRole, Run } from '@shared/types'
 
-const ROLE_TITLE: Record<AgentRole, string> = {
+export const ROLE_TITLE: Record<AgentRole, string> = {
   orchestrator: 'Orchestrator',
   worker: 'Worker',
   reviewer: 'Reviewer',
@@ -16,48 +17,11 @@ const ROLE_TITLE: Record<AgentRole, string> = {
 
 /** Live list of runs and their events for one task. */
 export function Timeline({ taskId }: { taskId: string }) {
-  const [runs, setRuns] = useState<Run[]>([])
-  const [events, setEvents] = useState<Record<string, RunEvent[]>>({})
+  const { runs, events } = useTaskRuns(taskId)
   const models = useStore((s) => s.models)
   const bottomRef = useRef<HTMLDivElement>(null)
   const stickToBottom = useRef(true)
   const scrollRef = useRef<HTMLDivElement>(null)
-
-  useEffect(() => {
-    let alive = true
-    setRuns([])
-    setEvents({})
-    void (async () => {
-      const list = await window.aide.tasks.runs(taskId)
-      const evs = await Promise.all(list.map((r) => window.aide.tasks.events(r.id)))
-      if (!alive) return
-      setRuns(list)
-      setEvents(Object.fromEntries(list.map((r, i) => [r.id, evs[i]])))
-    })()
-    const offRun = window.aide.on.runChanged((run) => {
-      if (run.taskId !== taskId) return
-      setRuns((prev) => {
-        const i = prev.findIndex((r) => r.id === run.id)
-        if (i < 0) return [...prev, run]
-        const next = [...prev]
-        next[i] = run
-        return next
-      })
-    })
-    const offEv = window.aide.on.runEvent((ev) => {
-      if (ev.taskId !== taskId) return
-      setEvents((prev) => {
-        const list = prev[ev.runId] ?? []
-        if (list.some((e) => e.id === ev.id)) return prev
-        return { ...prev, [ev.runId]: [...list, ev] }
-      })
-    })
-    return () => {
-      alive = false
-      offRun()
-      offEv()
-    }
-  }, [taskId])
 
   useEffect(() => {
     if (stickToBottom.current) bottomRef.current?.scrollIntoView({ block: 'end' })
