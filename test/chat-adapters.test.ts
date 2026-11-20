@@ -72,7 +72,7 @@ describe('read-only chat CLI arguments', () => {
     if (failed) expect(result.errorMessage).toBe('Connection lost')
   })
 
-  it('runs agy in read-only plan mode or auto write mode, streams NDJSON stdin, and reads native structured_output', async () => {
+  it('runs agy with --dangerously-skip-permissions and read-only --settings for read-only runs, streams NDJSON stdin, and reads native structured_output', async () => {
     vi.mocked(spawnLines).mockImplementation((_cmd, _args, _opts, onLine) => {
       onLine(JSON.stringify({ event: 'init', conversation_id: 'agy-1', init: { model: 'test-model' } }))
       onLine(JSON.stringify({ event: 'step_update', step_update: { step_index: 1, state: 'DONE', step_type: 'agent_response', text_delta: '{"reply":"hi","tasks":[]}' } }))
@@ -86,23 +86,40 @@ describe('read-only chat CLI arguments', () => {
       resumeSessionId: 'prev-1'
     }, () => {}).result
     const [cmd, args, spawnOpts] = vi.mocked(spawnLines).mock.calls[0]
-    expect(cmd).toBe('agy')
-    expect(args).toEqual(expect.arrayContaining([
+    if (process.platform === 'darwin') {
+      expect(cmd).toBe('sandbox-exec')
+      expect(args[0]).toBe('-p')
+      expect(args[1]).toContain('(deny file-write* (subpath "/project"))')
+      expect(args[2]).toBe('agy')
+    } else {
+      expect(cmd).toBe('agy')
+    }
+    const agyArgs = process.platform === 'darwin' ? args.slice(3) : args
+    expect(agyArgs).toEqual(expect.arrayContaining([
       '--input-format', 'stream-json',
       '--output-format', 'stream-json',
       '--model', 'test-model',
-      '--mode', 'plan',
+      '--dangerously-skip-permissions',
       '--conversation', 'prev-1',
       '--json-schema', JSON.stringify({ type: 'object' }),
       '--add-dir', '/tmp/imgs'
     ]))
-    expect(args).not.toContain('--dangerously-skip-permissions')
-    expect(JSON.parse(spawnOpts.stdin!.trim())).toEqual({ event: 'user', message: { content: 'hello' } })
+    const settingsArg = JSON.parse(agyArgs[agyArgs.indexOf('--settings') + 1])
+    expect(settingsArg.permissions.deny).toEqual(expect.arrayContaining(['write_file(/)', 'edit_file(/)', 'command(rm)', 'command(git reset)']))
+    expect(agyArgs).not.toContain('plan')
+    expect(agyArgs).not.toContain('auto')
+    const sent = JSON.parse(spawnOpts.stdin!.trim())
+    expect(sent.event).toBe('user')
+    expect(sent.message.content).toContain('Read-only run:')
+    expect(sent.message.content).toContain('hello')
     expect(res.structured).toEqual({ reply: 'hi', tasks: [] })
     expect(res.sessionId).toBe('agy-1')
 
     await geminiAdapter.run({ ...options, readOnly: false }, () => {}).result
-    expect(vi.mocked(spawnLines).mock.calls[1][1]).toEqual(expect.arrayContaining(['--mode', 'auto', '--dangerously-skip-permissions']))
+    const writeArgs = vi.mocked(spawnLines).mock.calls[1][1]
+    expect(writeArgs).toContain('--dangerously-skip-permissions')
+    expect(writeArgs).not.toContain('--settings')
+    expect(writeArgs).not.toContain('--mode')
     expect(() => geminiAdapter.run({ ...options, resumeSessionId: 'openrouter:abc' }, () => {})).toThrow(/OpenRouter/)
   })
 })

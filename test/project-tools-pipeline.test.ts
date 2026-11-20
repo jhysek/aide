@@ -152,4 +152,101 @@ describe('pipeline with built-in project tools', () => {
     expect(worker.opts.prompt).toContain('API DESCRIPTION')
     expect(worker.opts.systemAppend).toContain('WORKSPACE AGENTS BODY')
   })
+
+  it('gives Gemini inline instructions and descriptions without aide_project even when the setting is on', async () => {
+    const gemini = { provider: 'gemini' as const, model: 'gemini-4-neon-high' }
+    repo.updateProject(project.id, {
+      settings: {
+        ...repo.getProject(project.id).settings,
+        agents: { ...repo.getProject(project.id).settings.agents, orchestrator: gemini, reviewer: gemini, workers: [{ ...gemini, tier: 'standard' }] }
+      }
+    })
+    const task = repo.createTask({ projectId: project.id, title: 'Add hello', description: 'Add a hello endpoint' })
+    startTask(task.id)
+    await settle()
+    expect(repo.getTask(task.id)).toMatchObject({ repo: 'api', runState: 'waiting' })
+    const [dispatch, worker, reviewer] = calls
+    for (const { opts } of calls) {
+      expect(opts.mcpServers?.some((s) => s.name === 'aide_project') ?? false).toBe(false)
+      expect(opts.prompt).not.toContain(PROJECT_TOOLS_NOTE)
+      expect(opts.skipProjectDocs).toBeUndefined()
+    }
+    expect(dispatch.opts.prompt).toContain('API DESCRIPTION')
+    expect(dispatch.opts.systemAppend).toContain('WORKSPACE AGENTS BODY')
+    expect(worker.opts.prompt).toContain('API DESCRIPTION')
+    expect(worker.opts.systemAppend).toContain('WORKSPACE AGENTS BODY')
+    expect(reviewer.opts.prompt).toContain('API DESCRIPTION')
+    expect(reviewer.opts.systemAppend).toContain('WORKSPACE AGENTS BODY')
+  })
+
+  it('rebuilds inline prompts with descriptions on Claude → Gemini fallback and restores aide_project on Gemini → Codex', async () => {
+    const geminiHard = { provider: 'gemini' as const, model: 'gemini-4-neon-high', tier: 'hard' as const }
+    const geminiStd = { provider: 'gemini' as const, model: 'gemini-4-neon-medium', tier: 'standard' as const }
+    const codexStd = { provider: 'codex' as const, model: 'gpt-6.1-terra', tier: 'standard' as const }
+    const orig = repo.getProject(project.id).settings.agents
+    repo.updateProject(project.id, {
+      settings: {
+        ...repo.getProject(project.id).settings,
+        agents: {
+          ...orig,
+          reviewer: { provider: 'codex', model: 'gpt-6.1-sol' },
+          workers: [geminiHard, geminiStd, codexStd]
+        }
+      }
+    })
+    const base = vi.mocked(getAdapter).getMockImplementation()!
+    vi.mocked(getAdapter).mockImplementation((provider) => {
+      const adapter = base(provider)
+      return {
+        provider,
+        run(opts, event) {
+          const isDispatch = !!(opts.jsonSchema as any)?.properties?.assignments
+          if (provider === 'claude') {
+            const env = opts.mcpServers?.find((s) => s.name === 'aide_project')?.env
+            const file = env?.AIDE_PROJECT_TOOLS_CONTEXT ?? null
+            calls.push({ opts, file, snapshot: file && existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) : null })
+            return {
+              result: Promise.resolve({ exitCode: 1, sessionId: null, finalText: '', structured: null, isError: true, cancelled: false, errorMessage: 'Claude AI usage limit reached' }),
+              cancel: vi.fn()
+            }
+          }
+          // Let Gemini succeed on dispatch, and hit quota on worker so worker falls back Gemini → Codex.
+          if (provider === 'gemini' && !isDispatch && !(opts.jsonSchema as any)?.properties?.verdict) {
+            calls.push({ opts, file: null, snapshot: null })
+            return {
+              result: Promise.resolve({ exitCode: 1, sessionId: null, finalText: '', structured: null, isError: true, cancelled: false, errorMessage: 'RESOURCE_EXHAUSTED: Quota exceeded' }),
+              cancel: vi.fn()
+            }
+          }
+          return adapter.run(opts, event)
+        }
+      }
+    })
+    const task = repo.createTask({ projectId: project.id, title: 'Add hello', description: 'Add a hello endpoint' })
+    startTask(task.id)
+    await settle()
+    expect(repo.getTask(task.id)).toMatchObject({ repo: 'api', runState: 'waiting' })
+
+    const geminiDispatch = calls.find((c) => c.opts.model.startsWith('gemini') && (c.opts.jsonSchema as any)?.properties?.assignments)!
+    expect(geminiDispatch.opts.mcpServers?.some((s) => s.name === 'aide_project') ?? false).toBe(false)
+    expect(geminiDispatch.opts.skipProjectDocs).toBeUndefined()
+    expect(geminiDispatch.opts.prompt).not.toContain(PROJECT_TOOLS_NOTE)
+    expect(geminiDispatch.opts.prompt).not.toContain('Call project_overview first')
+    expect(geminiDispatch.opts.prompt).toContain('API DESCRIPTION')
+    expect(geminiDispatch.opts.prompt).toContain('WEB DESCRIPTION')
+    expect(geminiDispatch.opts.systemAppend).toContain('WORKSPACE AGENTS BODY')
+
+    const geminiWorker = calls.find((c) => c.opts.model === 'gemini-4-neon-medium' && !c.opts.jsonSchema)!
+    expect(geminiWorker.opts.mcpServers?.some((s) => s.name === 'aide_project') ?? false).toBe(false)
+    expect(geminiWorker.opts.prompt).not.toContain(PROJECT_TOOLS_NOTE)
+    expect(geminiWorker.opts.prompt).toContain('API DESCRIPTION')
+    expect(geminiWorker.opts.systemAppend).toContain('WORKSPACE AGENTS BODY')
+
+    const codexWorker = calls.find((c) => c.opts.model === 'gpt-6.1-terra')!
+    expect(codexWorker.opts.mcpServers?.map((s) => s.name)).toContain('aide_project')
+    expect(codexWorker.opts.skipProjectDocs).toBe(true)
+    expect(codexWorker.opts.prompt).toContain(PROJECT_TOOLS_NOTE)
+    expect(codexWorker.opts.prompt).not.toContain('API DESCRIPTION')
+    expect(codexWorker.opts.systemAppend).not.toContain('WORKSPACE AGENTS BODY')
+  })
 })

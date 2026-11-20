@@ -76,4 +76,18 @@ describe('MCP registry', () => {
     expect(result.skipped.join(' ')).toMatch(/login required/)
     expect(result.skipped.join(' ')).toMatch(/Codex requires Streamable HTTP/)
   })
+  it('skips per-run MCP servers and built-in projectTools for gemini', async () => {
+    saveServer(config(), 'token')
+    const project = createProject('project', '/project')
+    const result = await resolveMcpForRun({
+      projectId: project.id,
+      readOnly: false,
+      provider: 'gemini',
+      projectTools: { file: '/tmp/context.json', script: '/app/out/main/projectTools.js' }
+    })
+    expect(result.servers).toEqual([])
+    expect(result.skipped).toEqual([
+      'MCP server "tools" skipped: Antigravity CLI (agy) does not support per-run MCP injection; configure it in agy instead.'
+    ])
+  })
 })

@@ -43,15 +43,18 @@ Configurations are stored in `app_settings.mcpServers`, with encrypted credentia
 records in `app_settings.mcpSecrets`. Credentials are kept in the main process and
 passed to agent subprocesses using environment variables, never command-line
 arguments. Claude receives an additional private temporary config file containing
-environment references; it is removed on exit or cancellation. Antigravity CLI (`agy`) uses its
-own configured MCP servers (`~/.gemini/config/mcp_config.json` / `.agents/mcp_config.json`) rather
-than per-run injection. Deleting a server also removes its credentials and project overrides.
+environment references; it is removed on exit or cancellation. Antigravity CLI (`agy`) does
+not support per-run MCP injection and uses its own configured MCP servers
+(`~/.gemini/config/mcp_config.json` / `.agents/mcp_config.json`) instead; any enabled aIDE
+MCP servers are logged as skipped for `agy` runs. Deleting a server also removes its
+credentials and project overrides.
 
-aIDE also adds its own read-only `aide_project` server to every run (see the README,
-"Project context on demand"). It runs as `<aIDE binary> out/main/projectTools.js` with
-`ELECTRON_RUN_AS_NODE=1` and reads only the run's snapshot file and project files. The
+aIDE also adds its own read-only `aide_project` server to Claude Code and Codex runs (see
+the README, "Project context on demand"). It runs as `<aIDE binary> out/main/projectTools.js`
+with `ELECTRON_RUN_AS_NODE=1` and reads only the run's snapshot file and project files. The
 name is reserved: a configured server named `aide_project` is skipped while the built-in
-tools are on.
+tools are on. Gemini (`agy`) runs receive inline project instructions and repository
+descriptions instead.
 
 Native CLI configuration references: [Claude Code MCP](https://code.claude.com/docs/en/mcp),
 [Codex MCP](https://developers.openai.com/codex/mcp). OAuth discovery and PKCE follow

@@ -49,7 +49,7 @@ export function sendChat(projectId: string, content: string): ChatSnapshot {
 function activityForEvent(event: AgentEvent): Omit<ChatActivity, 'ts'> | null {
   switch (event.type) {
     case 'tool':
-      if (event.name === 'StructuredOutput') return null
+      if (event.name === 'StructuredOutput' || event.name === 'finish') return null
       return { kind: 'tool', text: `${event.name}${event.input ? `: ${event.input.slice(0, 400)}` : ''}` }
     case 'tool_result': return { kind: event.isError ? 'error' : 'progress', text: event.isError ? 'Tool reported an error' : 'Tool finished' }
     case 'session': return { kind: 'progress', text: 'Reading project context…' }
@@ -70,7 +70,7 @@ async function execute(project: Project, turn: ActiveTurn): Promise<void> {
     if (!current()) return
     const agent = project.settings.chatAgent ?? project.settings.agents.orchestrator
     const guidance = [...(context.agentsMd !== null ? ['AGENTS.md'] : []), ...(context.claudeMd !== null ? ['CLAUDE.md'] : []), ...(isDir(join(project.path, 'docs')) ? ['docs/'] : [])]
-    const script = projectToolsEnabled(project) ? projectToolsScript() : null
+    const script = agent.provider !== 'gemini' && projectToolsEnabled(project) ? projectToolsScript() : null
     if (script) {
       try {
         toolsContext = writeProjectToolsContext(await buildProjectToolsContext(project, { cwd: project.path, currentRepo: context.isGitRepo ? '.' : null }))

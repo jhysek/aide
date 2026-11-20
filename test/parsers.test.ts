@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
-import { parseClaudeLine, parseCodexLine, parseGeminiLine, unwrapShell, type ClaudeParseState, type CodexParseState, type GeminiParseState } from '../src/main/agents/parsers'
+import { parseClaudeLine, parseCodexLine, parseGeminiLine, summarizeToolInput, unwrapShell, type ClaudeParseState, type CodexParseState, type GeminiParseState } from '../src/main/agents/parsers'
 import type { AgentEvent } from '../src/shared/types'
 
 const lines = (name: string) =>
@@ -197,6 +197,35 @@ describe('parseGeminiLine', () => {
       event: 'step_update',
       step_update: { step_index: 2, state: 'ERROR', step_type: 'tool', tool_name: 'run_command', tool_info: { name: 'run_command', parameters: { CommandLine: 'ls' }, error: { type: 'TOOL_ERROR', message: 'denied' } } }
     }, s)
+    expect(out).toContainEqual({ type: 'tool', name: 'run_command', input: 'ls' })
     expect(out).toContainEqual({ type: 'tool_result', output: 'denied', isError: true })
+  })
+
+  it('summarizes agy PascalCase tool parameters and emits thinking_delta', () => {
+    expect(summarizeToolInput('run_command', { CommandLine: 'rg -n foo src/' })).toBe('rg -n foo src/')
+    expect(summarizeToolInput('read_file', { Path: '/tmp/project/a.ts' })).toBe('/tmp/project/a.ts')
+    expect(summarizeToolInput('write_file', { Path: '/tmp/project/b.ts' })).toBe('/tmp/project/b.ts')
+    expect(summarizeToolInput('edit_file', { Path: '/tmp/project/c.ts' })).toBe('/tmp/project/c.ts')
+
+    const s: GeminiParseState = { sessionId: null, finalText: '', structured: null, isError: false }
+    const events = parseGeminiLine({
+      event: 'step_update',
+      step_update: { step_index: 1, state: 'ACTIVE', step_type: 'agent_response', thinking_delta: 'Let me check...', text_delta: 'Answer' }
+    }, s)
+    expect(events).toEqual([
+      { type: 'thinking', text: 'Let me check...' },
+      { type: 'text', text: 'Answer' }
+    ])
+  })
+
+  it('marks result with denied_actions and empty output as an error', () => {
+    const s: GeminiParseState = { sessionId: null, finalText: '', structured: null, isError: false }
+    const out = parseGeminiLine({
+      event: 'result',
+      result: { conversation_id: 'c3', status: 'SUCCESS', response: '', denied_actions: [{ action: 'run_command', display_name: 'Run command' }] }
+    }, s)
+    expect(s.isError).toBe(true)
+    expect(s.errorMessage).toContain('run_command')
+    expect(out.at(-1)).toEqual({ type: 'result', text: '', isError: true })
   })
 })

@@ -62,6 +62,20 @@ describe('project chat lifecycle and persistence', () => {
     await tick()
   })
 
+  it('skips per-run MCP and aide_project instructions when chat uses gemini', async () => {
+    saveServer({ id: '', name: 'docs', transport: 'http', url: 'https://docs.example/mcp', auth: { kind: 'none' }, enabledByDefault: true, allowReadOnlyRoles: true })
+    repo.updateProject(project.id, { settings: { ...project.settings, chatAgent: { provider: 'gemini', model: 'gemini-4-neon-high' } } })
+    sendChat(project.id, 'Look up the docs')
+    await tick()
+    expect(calls[0].opts.mcpServers).toBeUndefined()
+    expect(calls[0].opts.prompt).not.toContain('aide_project')
+    const activityTexts = chatHistory(project.id).messages.at(-1)?.activity?.map((a) => a.text) ?? []
+    expect(activityTexts.some((t) => t.startsWith('MCP servers:'))).toBe(false)
+    expect(activityTexts.some((t) => t.includes('MCP server "docs" skipped'))).toBe(true)
+    calls[0].result.resolve(success({ reply: 'Looked locally', tasks: [] }))
+    await tick()
+  })
+
   it.each(['success', 'error', 'cancelled'] as const)('warns about root .git after a %s chat run without deleting metadata', async (outcome) => {
     mkdirSync(project.path)
     sendChat(project.id, 'Inspect the workspace')

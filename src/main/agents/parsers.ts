@@ -6,18 +6,23 @@ function clip(s: string, n = MAX_OUTPUT): string {
   return s.length > n ? `${s.slice(0, n)}\n… (${s.length - n} more chars)` : s
 }
 
-/** Short one-line description of a Claude Code tool call. */
+/** Short one-line description of a tool call (Claude Code or Antigravity CLI). */
 export function summarizeToolInput(name: string, input: unknown): string {
   if (!input || typeof input !== 'object') return ''
   const i = input as Record<string, unknown>
   const pick = (k: string) => (typeof i[k] === 'string' ? (i[k] as string) : undefined)
   const s =
-    (name === 'Bash' && pick('command')) ||
+    ((name === 'Bash' || name === 'run_command') && (pick('CommandLine') || pick('command'))) ||
     pick('file_path') ||
     pick('path') ||
+    pick('Path') ||
+    pick('TargetFile') ||
+    pick('AbsolutePath') ||
     pick('pattern') ||
     pick('url') ||
+    pick('Url') ||
     pick('query') ||
+    pick('Query') ||
     pick('description') ||
     JSON.stringify(i)
   return clip(s, 400)
@@ -214,9 +219,14 @@ export function parseGeminiLine(obj: any, state: GeminiParseState): AgentEvent[]
     case 'step_update': {
       const u = obj.step_update
       if (!u || typeof u !== 'object') break
-      if (u.step_type === 'agent_response' && typeof u.text_delta === 'string' && u.text_delta.length > 0) {
-        state.finalText += u.text_delta
-        out.push({ type: 'text', text: u.text_delta })
+      if (u.step_type === 'agent_response') {
+        if (typeof u.thinking_delta === 'string' && u.thinking_delta.length > 0) {
+          out.push({ type: 'thinking', text: u.thinking_delta })
+        }
+        if (typeof u.text_delta === 'string' && u.text_delta.length > 0) {
+          state.finalText += u.text_delta
+          out.push({ type: 'text', text: u.text_delta })
+        }
       } else if (u.step_type === 'tool') {
         const name = String(u.tool_name || u.tool_info?.name || 'tool')
         const idx = typeof u.step_index === 'number' ? u.step_index : -1
@@ -264,6 +274,15 @@ export function parseGeminiLine(obj: any, state: GeminiParseState): AgentEvent[]
       } else if (typeof r.error === 'string' && r.error) {
         state.isError = true
         state.errorMessage = r.error
+      } else if (Array.isArray(r.denied_actions) && r.denied_actions.length > 0 && !state.finalText && state.structured == null) {
+        state.isError = true
+        const actions = r.denied_actions
+          .map((a: any) => (typeof a?.action === 'string' ? a.action : typeof a?.display_name === 'string' ? a.display_name : ''))
+          .filter(Boolean)
+          .join(', ')
+        state.errorMessage = actions
+          ? `Tool permission denied in headless mode: ${actions}`
+          : 'Tool permission denied in headless mode'
       }
       state.resultEmitted = true
       out.push({ type: 'result', text: state.finalText, isError: state.isError })

@@ -68,6 +68,7 @@ describe('isUnavailableError', () => {
   it('detects missing CLI and unauthenticated errors', () => {
     for (const m of [
       'Failed to start agy: spawn agy ENOENT',
+      "sandbox-exec: execvp() of 'agy' failed: No such file or directory",
       'Not logged in. Please login first.',
       'Authentication required',
       'UNAUTHENTICATED: missing credentials'

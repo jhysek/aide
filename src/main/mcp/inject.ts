@@ -47,15 +47,22 @@ export async function resolveMcpForRun({ projectId, readOnly, provider, projectT
   projectTools?: { file: string; script: string; execPath?: string }
 }): Promise<{ servers: ResolvedMcp[]; skipped: string[] }> {
   const settings = getProject(projectId).settings
+  const enabled = enabledServers(listServers(), settings, readOnly)
+  if (provider === 'gemini') {
+    return {
+      servers: [],
+      skipped: enabled.map((s) => `MCP server "${s.name}" skipped: Antigravity CLI (agy) does not support per-run MCP injection; configure it in agy instead.`)
+    }
+  }
   const servers: ResolvedMcp[] = projectTools ? [builtinProjectTools(projectTools.file, projectTools.script, projectTools.execPath)] : []
   const skipped: string[] = []
-  for (const server of enabledServers(listServers(), settings, readOnly)) {
+  for (const server of enabled) {
     if (projectTools && server.name === PROJECT_TOOLS_SERVER) {
       skipped.push(`MCP server "${server.name}" skipped: the name is reserved for aIDE's built-in project tools; rename the server.`)
       continue
     }
     if (provider !== 'claude' && server.transport === 'sse') {
-      skipped.push(`MCP server "${server.name}" skipped: ${provider === 'gemini' ? 'Antigravity CLI' : 'Codex'} requires Streamable HTTP or stdio; use the server's HTTP endpoint.`)
+      skipped.push(`MCP server "${server.name}" skipped: Codex requires Streamable HTTP or stdio; use the server's HTTP endpoint.`)
       continue
     }
     try {

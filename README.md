@@ -165,9 +165,11 @@ Manual drag & drop is always allowed. Dragging a running task out of In Progress
 agents, and dropping a task with unapplied changes into Done asks what to do with them.
 
 Agent permissions: Claude workers run with `--permission-mode auto`, Codex workers use the
-`workspace-write` sandbox, and Gemini (`agy`) workers run with `--mode auto --dangerously-skip-permissions`.
-Orchestrator and reviewer are read-only (`agy` uses `--mode plan`). Antigravity CLI uses a single
-system login and reports 5-hour and weekly Gemini quota via `agy -p /usage`.
+`workspace-write` sandbox, and Gemini (`agy`) workers run with `--dangerously-skip-permissions`.
+Orchestrator, reviewer, planner and chat are read-only (`agy` runs under a macOS `sandbox-exec`
+profile blocking filesystem writes in the workspace/worktree, session `--settings` denying
+`write_file(/)`, `edit_file(/)`, and mutating shell/git commands, and read-only instructions).
+Antigravity CLI uses a single system login and reports 5-hour and weekly Gemini quota via `agy -p /usage`.
 
 ## Shortcuts
 

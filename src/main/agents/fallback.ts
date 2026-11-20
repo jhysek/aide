@@ -142,7 +142,7 @@ export function isUsageLimitError(
 }
 
 const UNAVAILABLE_RE =
-  /failed to start .*enoent|\benoent\b|not logged in|not authenticated|authentication required|login required|please log ?in|unauthenticated/i
+  /failed to start .*enoent|\benoent\b|execvp\(\) of '[^']+' failed:\s*no such file or directory|not logged in|not authenticated|authentication required|login required|please log ?in|unauthenticated/i
 
 /** True when a fallback candidate is not installed or not signed in, so fallback can continue to the next provider. */
 export function isUnavailableError(
