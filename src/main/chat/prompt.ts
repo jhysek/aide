@@ -67,7 +67,7 @@ export function chatHistoryForPrompt(messages: ChatMessage[], budget = 12_000): 
  * Chat sends a minimal prompt: guidance files and docs are only named here, and the agent reads
  * them with its tools when relevant. `guidance` lists names such as `AGENTS.md` or `docs/`.
  */
-export function buildChatPrompt(project: Project, tasks: Task[], messages: ChatMessage[], guidance: string[] = []): string {
+export function buildChatPrompt(project: Project, tasks: Task[], messages: ChatMessage[], guidance: string[] = [], opts: { tools?: boolean } = {}): string {
   let remaining = 4_000
   const snapshot = tasks.filter((t) => t.projectId === project.id).slice(0, 50).flatMap((t) => {
     const item = { id: t.id, title: t.title.slice(0, 120), column: t.column }
@@ -78,9 +78,10 @@ export function buildChatPrompt(project: Project, tasks: Task[], messages: ChatM
     role: m.role, content: m.content, ...(m.createdTaskIds.length ? { createdTaskIds: m.createdTaskIds } : {})
   }))
   const files = guidance.length ? `\nProject guidance files (read them with your tools when relevant): ${guidance.join(', ')}` : ''
+  const tools = opts.tools ? '\nThe `aide_project` MCP tools (project_overview, project_instructions, repository_info, list_docs, read_file) load project instructions, repository descriptions and docs on demand.' : ''
   return `Consult with the user about this project. Answer the latest user message.
 Read-only: do not modify files, run implementation work, or change the board through tools. Implementation belongs in board tasks.
-Project files are not included here. Search and read them with your tools when needed instead of assuming.${files}
+Project files are not included here. Search and read them with your tools when needed instead of assuming.${files}${tools}
 Give source URLs for web research. Use readable Markdown.
 Return ONLY an object matching the response schema: {"reply": string, "tasks": [{"title": string, "description": string}]}.
 Keep tasks empty unless the user explicitly asks to create/add tasks. The app adds them as Backlog tasks in this project after validation (title 1-200 chars, at most 20), so never claim they already exist.

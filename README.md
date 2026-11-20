@@ -90,8 +90,19 @@ The `.icns`/`.ico` files are for future packaging; the running app uses `icon.pn
 | Reviewer | Opus 5.5 | Reviews the diff; requested changes go back to the same worker session |
 | Image generator | Sol 6.1 | Generates bitmap assets requested in the plan before the worker starts |
 
-Each project has its own agent roster (Project settings, `⌘,`). The project's `CLAUDE.md` and
-`AGENTS.md` are given to every agent, whichever CLI it runs on.
+Each project has its own agent roster (Project settings, `⌘,`).
+
+**Project context on demand.** Agent prompts stay short: they carry the task and the role's
+contract, not the project's instructions. Every role (and project chat) gets aIDE's built-in,
+read-only `aide_project` MCP server and web search, and loads what it needs when it needs it:
+`project_overview` (repos, branches, origins, manifests, your repository descriptions),
+`project_instructions` (`AGENTS.md` / `CLAUDE.md` of the repo and the project folder, read
+live from disk), `repository_info`, `list_docs`, `read_file` (text files in the project folder;
+`.git`, hidden repos and paths outside the project are refused) and `task_details` (task,
+parent request, plan, earlier run summaries and review comments). Each run gets a private
+snapshot file (no credentials) that is deleted when the run ends. Turn off **Project settings →
+Project context → Built-in project tools** to inline `CLAUDE.md` / `AGENTS.md` and the
+repository descriptions into every prompt instead, as before.
 
 **Image generation.** The orchestrator can request up to eight PNG, JPG or WebP assets with
 worktree-relative paths and detailed visual prompts. The image generator creates them before
@@ -139,8 +150,8 @@ themselves) to work out which repos need changes:
   parent. Shared contracts (endpoints, payloads) are written into every repo task that needs
   them, and each repo task is reviewed and applied on its own.
 
-The orchestrator is given an overview of every visible repo (branch, origin, manifests, short
-description). Repos you hide in the Repos tab are left out and never changed. Each worker and
+The orchestrator sees the list of visible repos and reads their details (branch, origin,
+manifests, your descriptions) with the project tools (inline when they are turned off). Repos you hide in the Repos tab are left out and never changed. Each worker and
 reviewer is told which repo its worktree belongs to and that it must not touch the others.
 When a task needs a codebase that fits no existing repo (a new mobile app, a new service), the
 orchestrator can create one: a new folder in the project with a local git repo, one empty
@@ -165,6 +176,7 @@ Agent permissions: Claude workers run with `--permission-mode auto`, and Codex w
 src/main            Electron main: SQLite (Drizzle), IPC, agent adapters, pipeline, git, PTY
 src/main/agents     claude / codex CLI adapters and stream parsers
 src/main/orchestration  pipeline, prompts, worker routing, CLAUDE.md/AGENTS.md context
+src/main/projectTools   built-in aide_project MCP server (stdio, out/main/projectTools.js)
 src/preload         typed window.aide bridge
 src/renderer        React UI (board, task drawer, terminal, settings)
 src/shared          types shared by both sides

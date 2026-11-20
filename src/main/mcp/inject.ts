@@ -3,6 +3,7 @@ import type { ProjectSettings, Provider } from '@shared/types'
 import { getProject } from '../repo'
 import { listServers, getSecret } from './registry'
 import { getMcpOAuth } from './oauth'
+import { PROJECT_TOOLS_CONTEXT_ENV, PROJECT_TOOLS_SERVER } from '@shared/projectTools'
 
 /** Main-process only. Never expose these headers over IPC or in argv. */
 export interface ResolvedMcp {
@@ -27,11 +28,32 @@ export async function resolveHeaders(server: McpServerConfig): Promise<Record<st
   if (!token) return null
   return server.auth.kind === 'bearer' ? { Authorization: `Bearer ${token}` } : { [server.auth.headerName]: token }
 }
-export async function resolveMcpForRun({ projectId, readOnly, provider }: { projectId: string; readOnly: boolean; provider: Provider }): Promise<{ servers: ResolvedMcp[]; skipped: string[] }> {
+/**
+ * The built-in read-only project tools server (src/main/projectTools/server.ts), run by the
+ * Electron binary as plain Node. `snapshotFile` is the run's private context file.
+ */
+export function builtinProjectTools(snapshotFile: string, script: string, execPath: string = process.execPath): ResolvedMcp {
+  return {
+    name: PROJECT_TOOLS_SERVER, transport: 'stdio', command: execPath, args: [script],
+    env: { ELECTRON_RUN_AS_NODE: '1', [PROJECT_TOOLS_CONTEXT_ENV]: snapshotFile }, headers: {}
+  }
+}
+
+export async function resolveMcpForRun({ projectId, readOnly, provider, projectTools }: {
+  projectId: string
+  readOnly: boolean
+  provider: Provider
+  /** Adds the built-in `aide_project` server for every role, including read-only ones. */
+  projectTools?: { file: string; script: string; execPath?: string }
+}): Promise<{ servers: ResolvedMcp[]; skipped: string[] }> {
   const settings = getProject(projectId).settings
-  const servers: ResolvedMcp[] = []
+  const servers: ResolvedMcp[] = projectTools ? [builtinProjectTools(projectTools.file, projectTools.script, projectTools.execPath)] : []
   const skipped: string[] = []
   for (const server of enabledServers(listServers(), settings, readOnly)) {
+    if (projectTools && server.name === PROJECT_TOOLS_SERVER) {
+      skipped.push(`MCP server "${server.name}" skipped: the name is reserved for aIDE's built-in project tools; rename the server.`)
+      continue
+    }
     if (provider !== 'claude' && server.transport === 'sse') {
       skipped.push(`MCP server "${server.name}" skipped: Codex requires Streamable HTTP or stdio; use the server's HTTP endpoint.`)
       continue

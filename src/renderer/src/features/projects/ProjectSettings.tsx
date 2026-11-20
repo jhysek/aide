@@ -231,6 +231,23 @@ function SettingsBody({ project, onClose }: { project: Project; onClose: () => v
           )}
         </Section>
 
+        <Section title="Project context" description="How agents learn about this project.">
+          <label className="flex items-center gap-2 text-[12.5px] text-muted">
+            <input
+              type="checkbox"
+              className="accent-[#8b7bff]"
+              checked={draft.settings.projectTools !== false}
+              onChange={(e) => setSetting('projectTools', e.target.checked)}
+            />
+            Built-in project tools (load project info on demand)
+          </label>
+          <p className="mt-1 text-[12px] text-faint">
+            {draft.settings.projectTools !== false
+              ? 'Agents get short prompts and read AGENTS.md / CLAUDE.md, repository descriptions, docs and task history with tools when they need them.'
+              : 'AGENTS.md / CLAUDE.md and repository descriptions are included in every agent prompt.'}
+          </p>
+        </Section>
+
         {SHOW_MCP_SETTINGS && <Section title="MCP servers" description="Choose the connections available to agents in this project. Manage servers in Settings.">
           <Button size="sm" variant="ghost" onClick={() => useStore.getState().set({ globalSettingsOpen: true, globalSettingsTab: 'mcp' })}>Open MCP server settings</Button>
           {mcpServers.length === 0 && <p className="text-[12px] text-muted">No MCP servers configured.</p>}
@@ -348,7 +365,7 @@ function SettingsBody({ project, onClose }: { project: Project; onClose: () => v
           </label>
         </Section>
 
-        <Section title="Context files" description="Loaded from the project root and given to every agent.">
+        <Section title="Context files" description={draft.settings.projectTools !== false ? 'Project instruction files at the project root. Agents read them on demand.' : 'Loaded from the project root and given to every agent.'}>
           <div className="grid grid-cols-2 gap-2">
             {(['claudeMd', 'agentsMd'] as const).map((k) => {
               const body = ctx?.[k]

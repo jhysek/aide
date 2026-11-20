@@ -5,6 +5,7 @@ import { refineErrorMessage } from './diagnostics'
 import { spawnLines } from './process'
 import { accountEnv } from '../subscriptions/store'
 import type { AgentAdapter } from './types'
+import { PROJECT_TOOLS_SERVER } from '@shared/projectTools'
 
 /** Runs Claude Code headless. Uses the user's Claude subscription login (no API key). */
 export const claudeAdapter: AgentAdapter = {
@@ -22,7 +23,9 @@ export const claudeAdapter: AgentAdapter = {
       // Workers edit a task worktree or workspace files. Auto mode lets them edit and run commands
       // without prompting, while a classifier still blocks risky actions.
       args.push('--permission-mode', 'auto')
-      if (opts.webSearch) args.push('--allowedTools', 'WebSearch,WebFetch')
+      // The built-in project tools are read-only; allow them without a classifier round-trip.
+      const allowed = [...(opts.webSearch ? ['WebSearch', 'WebFetch'] : []), ...(opts.mcpServers ?? []).filter((s) => s.name === PROJECT_TOOLS_SERVER).map((s) => `mcp__${s.name}`)]
+      if (allowed.length) args.push('--allowedTools', allowed.join(','))
     }
     if (opts.systemAppend) args.push('--append-system-prompt', opts.systemAppend)
     if (opts.jsonSchema) args.push('--json-schema', JSON.stringify(opts.jsonSchema))

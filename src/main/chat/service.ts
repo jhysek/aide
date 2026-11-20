@@ -11,6 +11,8 @@ import * as repo from '../repo'
 import { emit } from '../events'
 import { buildChatPrompt, CHAT_RESPONSE_SCHEMA, validateChatResponse } from './prompt'
 import { WORKSPACE_RULE, watchWorkspaceGit } from '../orchestration/workspace'
+import { buildProjectToolsContext, projectToolsEnabled, writeProjectToolsContext } from '../projectTools/snapshot'
+import { projectToolsScript } from '../projectTools/script'
 
 interface ActiveTurn {
   messageId: string
@@ -61,14 +63,22 @@ async function execute(project: Project, turn: ActiveTurn): Promise<void> {
   const current = () => active.get(project.id) === turn
   let lastActivity = ''
   let checkWorkspaceGit = () => null as string | null
+  let toolsContext: { file: string; cleanup: () => void } | null = null
   try {
     if (!current()) return
     const context = await loadProjectContext(project.path)
     if (!current()) return
     const agent = project.settings.chatAgent ?? project.settings.agents.orchestrator
     const guidance = [...(context.agentsMd !== null ? ['AGENTS.md'] : []), ...(context.claudeMd !== null ? ['CLAUDE.md'] : []), ...(isDir(join(project.path, 'docs')) ? ['docs/'] : [])]
-    const prompt = buildChatPrompt(project, repo.listTasks(project.id), repo.listChatMessages(project.id), guidance)
-    const mcp = await resolveMcpForRun({ projectId: project.id, readOnly: true, provider: agent.provider })
+    const script = projectToolsEnabled(project) ? projectToolsScript() : null
+    if (script) {
+      try {
+        toolsContext = writeProjectToolsContext(await buildProjectToolsContext(project, { cwd: project.path, currentRepo: context.isGitRepo ? '.' : null }))
+      } catch { toolsContext = null }
+      if (!current()) return
+    }
+    const prompt = buildChatPrompt(project, repo.listTasks(project.id), repo.listChatMessages(project.id), guidance, { tools: !!toolsContext })
+    const mcp = await resolveMcpForRun({ projectId: project.id, readOnly: true, provider: agent.provider, ...(toolsContext && script ? { projectTools: { file: toolsContext.file, script } } : {}) })
     if (!current()) return
     const mcpMessage = mcpRunMessage(mcp)
     if (mcpMessage) publish(repo.addChatActivity(turn.messageId, { kind: 'progress', text: mcpMessage, ts: Date.now() }))
@@ -104,6 +114,7 @@ async function execute(project: Project, turn: ActiveTurn): Promise<void> {
   } catch (error) {
     if (current()) publish(repo.endChatTurn(turn.messageId, 'failed', String(error instanceof Error ? error.message : error).slice(0, 4000)))
   } finally {
+    toolsContext?.cleanup()
     const warning = checkWorkspaceGit()
     if (warning) publish(repo.addChatActivity(turn.messageId, { kind: 'error', text: warning, ts: Date.now() }, true))
     if (current()) active.delete(project.id)

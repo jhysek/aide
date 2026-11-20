@@ -2,7 +2,11 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { existsSync, readFileSync, statSync } from 'node:fs'
 import type { ResolvedMcp } from '../src/main/mcp/inject'
 vi.mock('../src/main/agents/process', () => ({ spawnLines: vi.fn() }))
+vi.mock('../src/main/repo', () => ({ getProject: vi.fn(() => ({ settings: {} })) }))
+vi.mock('../src/main/mcp/registry', () => ({ listServers: vi.fn(() => []), getSecret: vi.fn(() => null) }))
 import { spawnLines } from '../src/main/agents/process'
+import { listServers } from '../src/main/mcp/registry'
+import { builtinProjectTools, resolveMcpForRun } from '../src/main/mcp/inject'
 import { claudeAdapter } from '../src/main/agents/claudeAdapter'
 import { codexAdapter } from '../src/main/agents/codexAdapter'
 
@@ -62,5 +66,47 @@ describe('MCP agent injection', () => {
     await adapter.run({ ...options, mcpServers: [] }, () => {}).result
     expect(vi.mocked(spawnLines).mock.calls[1].slice(0, 3)).toEqual(baseline)
     expect(baseline[1]).not.toContain('--mcp-config')
+  })
+  describe('built-in project tools', () => {
+    const projectTools = { file: '/tmp/aide-ptools-x/context.json', script: '/app/out/main/projectTools.js', execPath: '/app/Electron' }
+    const user = (name: string, allowReadOnlyRoles: boolean) => ({ id: name, name, transport: 'stdio' as const, command: 'node', args: ['x.js'], auth: { kind: 'none' as const }, enabledByDefault: true, allowReadOnlyRoles })
+    it.each([true, false])('is merged for read-only=%s roles, and a same-name user server is skipped', async (readOnly) => {
+      vi.mocked(listServers).mockReturnValue([user('aide_project', true), user('other', true)])
+      const resolved = await resolveMcpForRun({ projectId: 'p', readOnly, provider: 'codex', projectTools })
+      expect(resolved.servers.map((s) => s.name)).toEqual(['aide_project', 'other'])
+      expect(resolved.servers[0]).toEqual({
+        name: 'aide_project', transport: 'stdio', command: '/app/Electron', args: ['/app/out/main/projectTools.js'],
+        env: { ELECTRON_RUN_AS_NODE: '1', AIDE_PROJECT_TOOLS_CONTEXT: projectTools.file }, headers: {}
+      })
+      expect(resolved.skipped).toEqual([expect.stringContaining('"aide_project" skipped')])
+    })
+    it('is absent without a snapshot, keeping user servers as before', async () => {
+      vi.mocked(listServers).mockReturnValue([user('aide_project', true)])
+      const resolved = await resolveMcpForRun({ projectId: 'p', readOnly: true, provider: 'claude' })
+      expect(resolved.servers.map((s) => s.name)).toEqual(['aide_project'])
+      expect(resolved.skipped).toEqual([])
+    })
+    it('defaults to the Electron binary run as Node', () => {
+      expect(builtinProjectTools('/f', '/s').command).toBe(process.execPath)
+    })
+    it('is allowed for Claude read-only and worker runs together with web search', async () => {
+      const server = builtinProjectTools(projectTools.file, projectTools.script, projectTools.execPath)
+      await claudeAdapter.run({ ...options, webSearch: true, mcpServers: [server] }, () => {}).result
+      let args = vi.mocked(spawnLines).mock.calls[0][1]
+      expect(args[args.indexOf('--tools') + 1]).toBe('Read,Grep,Glob,WebSearch,WebFetch')
+      expect(args[args.indexOf('--allowedTools') + 1]).toBe('Read,Grep,Glob,WebSearch,WebFetch,mcp__aide_project')
+      await claudeAdapter.run({ ...options, readOnly: false, webSearch: true, mcpServers: [server] }, () => {}).result
+      args = vi.mocked(spawnLines).mock.calls[1][1]
+      expect(args[args.indexOf('--allowedTools') + 1]).toBe('WebSearch,WebFetch,mcp__aide_project')
+    })
+    it('is passed to Codex as a stdio server next to live web search', async () => {
+      const server = builtinProjectTools(projectTools.file, projectTools.script, projectTools.execPath)
+      await codexAdapter.run({ ...options, webSearch: true, skipProjectDocs: true, mcpServers: [server] }, () => {}).result
+      const args = vi.mocked(spawnLines).mock.calls[0][1]
+      expect(args.slice(0, 3)).toEqual(['-a', 'never', 'exec'])
+      expect(args).toContain('web_search="live"')
+      expect(args).toContain('project_doc_max_bytes=0')
+      expect(args.join(' ')).toContain('mcp_servers.aide_project={enabled=true,command="/app/Electron",args=["/app/out/main/projectTools.js"],env={"ELECTRON_RUN_AS_NODE"="1","AIDE_PROJECT_TOOLS_CONTEXT"="/tmp/aide-ptools-x/context.json"}}')
+    })
   })
 })

@@ -63,6 +63,12 @@ export interface ProjectSettings {
   repoDescriptions?: Record<string, string>
   /** How many folder levels below the project folder are searched for git repos (1 = direct subfolders). Undefined = DEFAULT_REPO_SCAN_DEPTH. */
   repoScanDepth?: number
+  /**
+   * Built-in `aide_project` MCP tools: agents get minimal prompts and load project instructions,
+   * repository descriptions, docs and task history on demand. Undefined = on. When off, the
+   * instructions and descriptions are inlined into the prompts as before.
+   */
+  projectTools?: boolean
 }
 
 export const DEFAULT_DOCS_DIR = 'docs'
