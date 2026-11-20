@@ -238,6 +238,7 @@ describe('pipeline fallback', () => {
     expect(calls[1].opts.prompt).toContain('Role: read-only planner')
 
     // 2. Reviewer fallback: primary reviewer hits limit -> fallback reviewer gets reviewerPrompt.
+    repo.updateProject(project.id, { settings: { ...project.settings, crossFamilyReview: false } })
     calls = []
     handler = (provider, opts) => {
       if (opts.jsonSchema && 'tier' in ((opts.jsonSchema as any).properties ?? {})) {

@@ -14,3 +14,17 @@ export function pickWorker(workers: AgentConfig[], tier: Tier, suggested?: numbe
   }
   return { worker: workers[0], index: 0 }
 }
+
+const NATIVE_FAMILIES: readonly string[] = ['claude', 'codex', 'gemini']
+
+/**
+ * Prefers a reviewer from a different native model family than the worker to reduce shared blind spots.
+ * Candidates come from the configured workers (hard tier first, then standard); light/trivial are never used.
+ */
+export function reviewerFor(reviewer: AgentConfig, worker: AgentConfig, workers: AgentConfig[], enabled: boolean): AgentConfig {
+  if (!enabled) return reviewer
+  if (!NATIVE_FAMILIES.includes(worker.provider) || !NATIVE_FAMILIES.includes(reviewer.provider)) return reviewer
+  if (reviewer.provider !== worker.provider) return reviewer
+  const others = workers.filter((w) => NATIVE_FAMILIES.includes(w.provider) && w.provider !== worker.provider)
+  return others.find((w) => w.tier === 'hard') ?? others.find((w) => (w.tier ?? 'standard') === 'standard') ?? reviewer
+}

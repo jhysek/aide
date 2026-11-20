@@ -561,6 +561,7 @@ describe('multi-repo pipeline', () => {
 
   it('splits a task into one task per repo, each worked on and reviewed in its own repo worktree', async () => {
     dispatchAnswer = { summary: 'API and client', assignments: [assignment('api'), assignment('web', { tier: 'trivial', workerIndex: 3 })] }
+    repo.updateProject(project.id, { settings: { ...project.settings, crossFamilyReview: false } })
     const parent = repo.createTask({ projectId: project.id, title: 'Add hello', description: 'Add a hello endpoint and show it' })
     startTask(parent.id)
     const tasks = await settle()

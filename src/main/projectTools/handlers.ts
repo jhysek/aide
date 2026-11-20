@@ -582,7 +582,7 @@ export function taskDetails(ctx: ProjectToolsContext, a: Record<string, unknown>
   if (sections.includes('parent')) {
     out.push('', 'Parent request:', ...(t.parentTitle || t.parentDescription ? [t.parentTitle ?? '', t.parentDescription ?? ''].filter(Boolean) : ['(none)']))
   }
-  if (sections.includes('plan')) out.push('', 'Orchestrator plan:', t.planInstructions ?? '(none)')
+  if (sections.includes('plan')) out.push('', 'Orchestrator plan:', t.planInstructions ?? '(none)', ...(t.acceptanceCriteria?.length ? ['', 'Acceptance criteria:', ...t.acceptanceCriteria.map((c, i) => `AC${i + 1}. ${c}`)] : []))
   if (sections.includes('history')) {
     const limit = a.historyLimit ?? 3
     if (typeof limit !== 'number' || !Number.isInteger(limit) || limit < 1 || limit > 10) {

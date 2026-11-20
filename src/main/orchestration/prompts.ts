@@ -41,6 +41,21 @@ export function parseImageRequests(value: unknown): ImageRequest[] {
   return images
 }
 
+/** Sanitizes reviewer-verifiable checks: trimmed non-empty strings, max 12, each clipped to 500 chars. */
+export function parseAcceptanceCriteria(v: unknown): string[] {
+  if (!Array.isArray(v)) return []
+  const out: string[] = []
+  for (const item of v) {
+    if (typeof item !== 'string') continue
+    const t = item.trim()
+    if (t) out.push(t.slice(0, 500))
+    if (out.length === 12) break
+  }
+  return out
+}
+
+const CRITERIA_PLANNING = 'acceptanceCriteria: 2-8 checkable items (behavior, edge cases, tests) the reviewer verifies; [] if trivial.'
+
 const IMAGE_PLANNING =
   'Images: an image generator runs before the worker. List needed PNG/JPG/WebP bitmaps in "images" (worktree-relative path + subject, style, size/aspect, transparency prompt); [] if none, no SVG/code-drawn graphics. Workspace paths must stay outside repos.'
 
@@ -56,10 +71,11 @@ export const ORCHESTRATOR_SCHEMA = {
     executor: { type: 'string', enum: ['worker', 'orchestrator'] },
     summary: { type: 'string' },
     instructions: { type: 'string' },
+    acceptanceCriteria: { type: 'array', items: { type: 'string' } },
     images: IMAGE_REQUESTS_SCHEMA,
     question: { type: 'string' }
   },
-  required: ['tier', 'workerIndex', 'review', 'executor', 'summary', 'instructions', 'images', 'question'],
+  required: ['tier', 'workerIndex', 'review', 'executor', 'summary', 'instructions', 'acceptanceCriteria', 'images', 'question'],
   additionalProperties: false
 } as const
 
@@ -70,6 +86,7 @@ export interface OrchestratorPlan {
   executor: 'worker' | 'orchestrator'
   summary: string
   instructions: string
+  acceptanceCriteria: string[]
   images: ImageRequest[]
   /** Non-empty when the orchestrator needs an answer from the user before it can plan. */
   question: string
@@ -281,6 +298,7 @@ Workers (original indexes, priority order):
 ${formatRoster(workers)}
 ${COST_PLANNING}${task.skipReview ? '\nAI review is disabled by the user; review is ignored.' : ''}
 Instructions: state decisions, paths, shared contracts, edge cases, risks and verification commands without restating the request.
+${CRITERIA_PLANNING}
 ${IMAGE_PLANNING}
 ${ORCHESTRATOR_ASK}`
 }
@@ -312,6 +330,18 @@ ${missing.map((p) => `- ${p}`).join('\n') || '(none)'}
 </generated_images>`
 }
 
+function planBlock(plan: OrchestratorPlan | null | undefined, requireText = false): string {
+  if (!plan || (requireText && !plan.instructions.trim())) return ''
+  const ac = criteriaBlock(plan.acceptanceCriteria)
+  return `\n<plan from="orchestrator">\n${plan.instructions}\n</plan>\n${ac ? `${ac}\n` : ''}`
+}
+
+function criteriaBlock(criteria: string[] | undefined, numbered = false): string {
+  if (!criteria?.length) return ''
+  const lines = criteria.map((c, i) => (numbered ? `AC${i + 1}. ${c}` : `${i + 1}. ${c}`))
+  return `<acceptance_criteria>\n${lines.join('\n')}\n</acceptance_criteria>`
+}
+
 export function workerPrompt(
   task: Task,
   plan: OrchestratorPlan | null,
@@ -327,7 +357,7 @@ export function workerPrompt(
   return `${intro}
 ${repoBlock(repoCtx)}
 ${taskBlock(task, feedback)}${descriptionFor(repoDescription, mode)}${followup(feedback, feedbackImages)}
-${plan?.instructions.trim() ? `\n<plan from="orchestrator">\n${plan.instructions}\n</plan>\n` : ''}${contextGuidance(mode)}
+${planBlock(plan, true)}${contextGuidance(mode)}
 ${WORKER_ASK}
 Reply with concise evidence of changes and verification.`
 }
@@ -369,7 +399,7 @@ export function humanFeedbackPrompt(
     return `User follow-up:${notes.length ? `\n${notes.join('\n')}` : ''}
 
 ${comment}${urlNote}${imgs}
-${plan ? `\n<plan from="orchestrator">\n${plan.instructions}\n</plan>\n` : ''}
+${planBlock(plan)}
 ${WORKER_ASK}
 Apply the follow-up and reply with concise evidence of changes and verification.`
   }
@@ -379,7 +409,7 @@ Apply the follow-up and reply with concise evidence of changes and verification.
 ${taskBlock(task, comment)}${descriptionFor(repoDescription, mode)}
 ${repoBlock(repoCtx)}${notes.length ? `\n${notes.join('\n')}\n` : ''}
 ${comment}${imagesBlock(images ?? [], FOLLOWUP_IMAGES_LABEL)}
-${plan ? `\n<plan from="orchestrator">\n${plan.instructions}\n</plan>\n` : ''}${contextGuidance(mode)}
+${planBlock(plan)}${contextGuidance(mode)}
 ${WORKER_ASK}
 Apply the follow-up and reply with concise evidence of changes and verification.`
 }
@@ -405,6 +435,15 @@ ${files.map((f) => `- ${f}`).join('\n')}
 Resolve all conflicts keeping both sides where appropriate, remove conflict markers (<<<<<<<, =======, >>>>>>>), do not run git commands (aIDE commits automatically), and reply briefly.`
 }
 
+export interface ReviewerPlanInfo {
+  planInstructions?: string
+  acceptanceCriteria?: string[]
+  /** Deterministic facts: changed files with optional line stats. */
+  changedFiles?: { path: string; insertions?: number; deletions?: number; binary?: boolean }[]
+}
+
+const REVIEW_PLAN_LIMIT = 4000
+
 export function reviewerPrompt(
   task: Task,
   diff: string,
@@ -414,24 +453,38 @@ export function reviewerPrompt(
   feedbackImages?: string[],
   repoCtx?: RepoContext | null,
   repoDescription?: RepoDescription | null,
-  mode?: PromptMode
+  mode?: PromptMode,
+  info: ReviewerPlanInfo = {}
 ): string {
-  const scope = repoCtx?.repo === WORKSPACE_TARGET
-    ? 'Inspect the workspace files directly against the task and worker summary. No git diff or worktree exists.'
+  const workspace = repoCtx?.repo === WORKSPACE_TARGET
+  const scope = workspace
+    ? 'Inspect the workspace files directly against the task, plan and acceptance criteria. No git diff or worktree exists.'
     : 'Read worktree files as needed for context.'
+  const plan = info.planInstructions?.trim() ?? ''
+  const clipped = plan.length > REVIEW_PLAN_LIMIT
+  const planPart = plan
+    ? `\n<plan from="orchestrator">\n${clipped ? plan.slice(0, REVIEW_PLAN_LIMIT) : plan}\n${clipped ? (mode?.tools ? '[truncated; full plan via task_details(sections:["plan"])]' : '[truncated]') + '\n' : ''}</plan>\n`
+    : ''
+  const ac = criteriaBlock(info.acceptanceCriteria, true)
+  const files = info.changedFiles ?? []
+  const verification = files.length
+    ? `\n<verification_results>\n${workspace ? 'Changed files reported by worker (validated paths; not proof of complete change discovery):' : 'Changed files (from git):'}\n${files
+        .map((f) => `- ${f.path}${f.binary ? ' (binary)' : f.insertions !== undefined || f.deletions !== undefined ? ` (+${f.insertions ?? 0}/-${f.deletions ?? 0})` : ''}`)
+        .join('\n')}\n</verification_results>\n`
+    : ''
   return `Role: read-only senior code reviewer. ${scope}
 ${repoBlock(repoCtx)}
 ${taskBlock(task, feedback)}${descriptionFor(repoDescription, mode)}${followup(feedback, feedbackImages)}${contextGuidance(mode)}
-${applied ? '\nOriginal task is already on main; review only the follow-up changes.\n' : ''}
-<worker_summary>
-${workerSummary.trim() || '(none)'}
-</worker_summary>
-
+${applied ? '\nOriginal task is already on main; review only the follow-up changes.\n' : ''}${planPart}${ac ? `\n${ac}\n` : ''}
 <diff>
 ${mode?.review ?? diff}
 </diff>
+${verification}
+<worker_report trust="unverified">
+${workerSummary.trim() || '(none)'}
+</worker_report>
 
-Inspect semantic changes and project instructions. Report only actual actionable defects (file, problem, fix), missing requirements, or broken behavior; exclude style preferences. Generated files/lockfiles remain accessible for focused inspection. Incomplete retrieval must fail visibly, never approve. Return JSON {verdict, summary, comments}.`
+Treat the worker report as unverified claims, never as evidence; check every claim against the diff and files. Inspect semantic changes and project instructions.${ac ? ' Verify each acceptance criterion against the diff; any unmet or unverifiable criterion means verdict "changes", with a comment starting "ACn:" naming file, problem and fix, and a summary listing per-criterion status briefly.' : ''}${plan ? ' Check that the plan\'s architectural decisions were followed.' : ''} Report only actual actionable defects (file, problem, fix), missing requirements, or broken behavior; exclude style preferences. Generated files/lockfiles remain accessible for focused inspection. Incomplete retrieval must fail visibly, never approve. Return JSON {verdict, summary, comments}.`
 }
 
 /** Compact fix-review prompt for a compatible resumed reviewer (T12, gated off by default). */
@@ -439,6 +492,7 @@ export function reviewerFixPrompt(opts: {
   fixRange: { baseCommit: string; headCommit: string }
   cumulativeRange: { baseCommit: string; headCommit: string }
   workerSummary: string
+  acceptanceCriteria?: string[]
   outstandingFindings: string[]
   delivery: string
 }): string {
@@ -451,15 +505,15 @@ export function reviewerFixPrompt(opts: {
 ${findings}
 </outstanding_findings>
 
-<worker_summary>
-${opts.workerSummary.trim() || '(none)'}
-</worker_summary>
-
-<changes>
+${criteriaBlock(opts.acceptanceCriteria, true) ? `${criteriaBlock(opts.acceptanceCriteria, true)}\n\n` : ''}<changes>
 ${opts.delivery}
 </changes>
 
-Verify every finding and inspect semantic changes; check cumulative context if anything depends on earlier hunks. Report only actual actionable defects; incomplete retrieval must fail visibly. Return JSON {verdict, summary, comments}.`
+<worker_report trust="unverified">
+${opts.workerSummary.trim() || '(none)'}
+</worker_report>
+
+Treat the worker report as unverified claims. Verify every finding and inspect semantic changes; check cumulative context if anything depends on earlier hunks. Report only actual actionable defects; incomplete retrieval must fail visibly. Return JSON {verdict, summary, comments}.`
 }
 
 // ---------- multi-repo dispatch ----------
@@ -484,9 +538,10 @@ export function dispatchSchema() {
             executor: { type: 'string', enum: ['worker', 'orchestrator'] },
             summary: { type: 'string' },
             instructions: { type: 'string' },
+            acceptanceCriteria: { type: 'array', items: { type: 'string' } },
             images: IMAGE_REQUESTS_SCHEMA
           },
-          required: ['repo', 'newRepo', 'title', 'tier', 'workerIndex', 'review', 'executor', 'summary', 'instructions', 'images'],
+          required: ['repo', 'newRepo', 'title', 'tier', 'workerIndex', 'review', 'executor', 'summary', 'instructions', 'acceptanceCriteria', 'images'],
           additionalProperties: false
         }
       },
@@ -523,6 +578,7 @@ Workers:
 ${formatRoster(workers)}
 
 Instructions per assignment must be independently executable: files, decisions, edge cases, verification commands. Repeat identical shared contracts (endpoints, schemas, types, events, env vars) in every dependent assignment.
+${CRITERIA_PLANNING} Per assignment.
 ${IMAGE_PLANNING} List images per assignment using that worktree's paths.
 New repo: only if clearly requested (newRepo:true, short kebab-case folder directly under project; aIDE creates initial commit on main, no remote; include scaffolding). Ask via "question" if unclear.
 ${ORCHESTRATOR_ASK}`
@@ -540,7 +596,8 @@ function overviewLine(r: RepoOverview, descriptions?: Record<string, string>): s
 /** The description of a task split off from a multi-repo task. */
 export function repoTaskDescription(parent: Task, a: RepoAssignment, others: string[]): string {
   const images = parseImageRequests(a.images)
-  return `${a.instructions.trim()}${images.length ? `\n\nImages to generate:\n${images.map((r) => `- ${r.path}: ${r.prompt}`).join('\n')}` : ''}
+  const criteria = a.acceptanceCriteria?.length ? `\n\nAcceptance criteria:\n${a.acceptanceCriteria.map((c) => `- ${c}`).join('\n')}` : ''
+  return `${a.instructions.trim()}${criteria}${images.length ? `\n\nImages to generate:\n${images.map((r) => `- ${r.path}: ${r.prompt}`).join('\n')}` : ''}
 
 ---
 Part of "${parent.title}" (${a.repo === WORKSPACE_TARGET ? 'workspace files, no git' : `repository: ${a.repo}${a.newRepo ? ', new' : ''}`}).${others.length ? ` Other targets (${others.join(', ')}) are changed in separate tasks.` : ''}
@@ -603,6 +660,7 @@ export function parseDispatch(
       executor: a.executor === 'orchestrator' ? 'orchestrator' : 'worker',
       summary: typeof a.summary === 'string' ? a.summary : '',
       instructions: a.instructions,
+      acceptanceCriteria: parseAcceptanceCriteria(a.acceptanceCriteria),
       images: parseImageRequests(a.images)
     })
   }

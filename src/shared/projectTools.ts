@@ -44,6 +44,7 @@ export interface ProjectToolsTask {
   parentTitle?: string
   parentDescription?: string
   planInstructions?: string
+  acceptanceCriteria?: string[]
   history: ProjectToolsHistoryEntry[]
   /** Total completed runs before applying the 10-entry snapshot retention cap, when known. */
   totalHistoryCount?: number

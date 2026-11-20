@@ -43,7 +43,7 @@ import {
   resolveLaunchPolicy,
   REVIEWER_REUSE_BY_PROVIDER
 } from './runContext'
-import { pickWorker } from './routing'
+import { pickWorker, reviewerFor } from './routing'
 import { prepareRepository, RepositoryPreparationError } from './repositories'
 import { isBlankTitle } from './titleText'
 import { ensureTitle, isTitlePending } from './titles'
@@ -67,6 +67,7 @@ import {
   reviewerFixPrompt,
   reviewerPrompt,
   steeringPrompt,
+  parseAcceptanceCriteria,
   repoTaskDescription,
   workerPrompt,
   type DispatchPlan,
@@ -168,6 +169,7 @@ type RunOpts = Omit<AgentRunOptions, 'model' | 'prompt'> & {
   repoDesc?: RepoDescription | null
   /** The orchestrator plan the run follows; served by the project tools' task_details. */
   planInstructions?: string
+  acceptanceCriteria?: string[]
 }
 
 /**
@@ -287,6 +289,7 @@ async function runOnce(
     repoCtx,
     repoDesc,
     planInstructions,
+    acceptanceCriteria,
     ...baseAgentOpts
   } = opts
   const agentOpts: Omit<AgentRunOptions, 'model' | 'prompt'> & { prompt?: string } = { ...baseAgentOpts }
@@ -356,7 +359,7 @@ async function runOnce(
       wantProjectTools,
       getScript: () => projectToolsScript(),
       createSnapshot: async () => {
-        const snapshot = await projectToolsSnapshot(task, opts.cwd, planInstructions, role, reviewContext)
+        const snapshot = await projectToolsSnapshot(task, opts.cwd, planInstructions, role, reviewContext, acceptanceCriteria)
         const written = writeProjectToolsContext(snapshot)
         return { snapshot, file: written.file, cleanup: written.cleanup }
       },
@@ -534,7 +537,8 @@ async function projectToolsSnapshot(
   cwd: string,
   planInstructions?: string,
   role?: AgentRole,
-  review?: ReviewContext
+  review?: ReviewContext,
+  acceptanceCriteria?: string[]
 ) {
   let fresh = task
   try { fresh = repo.getTask(task.id) } catch { /* keep the caller's copy */ }
@@ -542,7 +546,7 @@ async function projectToolsSnapshot(
   const target = fresh.repo || null
   // A run in the project folder (dispatch, planning) has no repository checkout of its own.
   const currentRepo = cwd === project.path && target !== '.' && target !== WORKSPACE_TARGET ? null : target
-  return buildProjectToolsContext(project, { cwd, currentRepo, task: fresh, planInstructions, role, review })
+  return buildProjectToolsContext(project, { cwd, currentRepo, task: fresh, planInstructions, acceptanceCriteria, role, review })
 }
 
 function roleTitle(role: AgentRole): string {
@@ -713,6 +717,7 @@ async function runPipeline(ctl: Control, taskId: string, opts: StartOptions): Pr
     let sessionId: string | null = null
     let imageRequests: ImageRequest[] = []
     let planInstructions: string | undefined
+    let planCriteria: string[] = []
     let reviewEnabled = !task.skipReview
 
     const previous = lastWorker(taskId, workers)
@@ -747,6 +752,7 @@ async function runPipeline(ctl: Control, taskId: string, opts: StartOptions): Pr
       workerTurnPromptFor = (m) => workerPrompt(task, dispatched, opts.feedback, opts.feedbackImages, repoCtx, repoDesc, m)
       imageRequests = dispatched.images
       planInstructions = dispatched.instructions
+      planCriteria = dispatched.acceptanceCriteria ?? []
     } else if (opts.workerIndex !== undefined && !isFollowUp && workers[opts.workerIndex]) {
       worker = workers[opts.workerIndex]
       workerTurnPromptFor = (m) => workerPrompt(task, null, opts.feedback, opts.feedbackImages, repoCtx, repoDesc, m)
@@ -796,6 +802,7 @@ async function runPipeline(ctl: Control, taskId: string, opts: StartOptions): Pr
       }
       imageRequests = plan.images
       planInstructions = plan.instructions
+      planCriteria = plan.acceptanceCriteria ?? []
     }
 
     let generatedSuffix = ''
@@ -823,7 +830,7 @@ async function runPipeline(ctl: Control, taskId: string, opts: StartOptions): Pr
     const bootstrapFor = (m: PromptMode) =>
       `${workerPrompt(
         task,
-        planInstructions ? { tier: 'standard', workerIndex: 0, review: true, executor: 'worker', summary: '', instructions: planInstructions, images: [], question: '' } : null,
+        planInstructions ? { tier: 'standard', workerIndex: 0, review: true, executor: 'worker', summary: '', instructions: planInstructions, acceptanceCriteria: planCriteria, images: [], question: '' } : null,
         opts.feedback,
         opts.feedbackImages,
         repoCtx,
@@ -894,15 +901,22 @@ async function runPipeline(ctl: Control, taskId: string, opts: StartOptions): Pr
         return
       }
       const changedFiles = isWorkspace ? workspaceChangedFiles(res.finalText, project.path, repoCtx?.others ?? []) : undefined
-      setStatus(taskId, `Reviewer · ${label(agents.reviewer)} is reviewing…`)
+      const reviewerAgent = reviewerFor(agents.reviewer, worker, workers, project.settings.crossFamilyReview !== false)
+      if (reviewerAgent !== agents.reviewer) {
+        repo.addRunEvent(repo.listRuns(taskId).at(-1)!.id, taskId, {
+          type: 'system',
+          text: `Reviewer: ${label(reviewerAgent)} (cross-family; worker is ${label(worker)})`
+        })
+      }
+      setStatus(taskId, `Reviewer · ${label(reviewerAgent)} is reviewing…`)
 
       // T12: Reviewer reuse stays disabled by default (REVIEWER_REUSE_BY_PROVIDER is all false).
-      const reuseEnabled = opts.reviewerReuse ?? REVIEWER_REUSE_BY_PROVIDER[agents.reviewer.provider]
+      const reuseEnabled = opts.reviewerReuse ?? REVIEWER_REUSE_BY_PROVIDER[reviewerAgent.provider]
       const tryReuseReviewer = !!captured && canReuseReviewer({
         enabled: reuseEnabled,
         reused: lastReviewer?.reusedCount ?? 0,
         previous: lastReviewer?.agent,
-        current: agents.reviewer,
+        current: reviewerAgent,
         sessionId: lastReviewer?.sessionId,
         workerSessionId: sessionId,
         compatible: true,
@@ -929,7 +943,14 @@ async function runPipeline(ctl: Control, taskId: string, opts: StartOptions): Pr
           opts.feedbackImages,
           repoCtx,
           repoDesc,
-          m
+          m,
+          {
+            planInstructions,
+            acceptanceCriteria: planCriteria,
+            changedFiles: isWorkspace
+              ? changedFiles?.map((path) => ({ path }))
+              : captured?.files.map((f) => ({ path: f.path, insertions: f.insertions, deletions: f.deletions, binary: f.binary }))
+          }
         )
       }
       const fixReviewFor = (m: PromptMode) =>
@@ -938,12 +959,13 @@ async function runPipeline(ctl: Control, taskId: string, opts: StartOptions): Pr
               fixRange: captured.fix,
               cumulativeRange: captured.cumulative,
               workerSummary: res.finalText,
+              acceptanceCriteria: planCriteria,
               outstandingFindings: findings,
               delivery: m.review ?? (fixInline?.inline ? fixInline.patch : '')
             })
           : freshReviewFor(m)
 
-      const reviewed = await runAgent(ctl, task, 'reviewer', agents.reviewer, {
+      const reviewed = await runAgent(ctl, task, 'reviewer', reviewerAgent, {
         cwd,
         promptKind: 'reviewer',
         launchProfile: 'read-only',
@@ -959,6 +981,7 @@ async function runPipeline(ctl: Control, taskId: string, opts: StartOptions): Pr
         resumeSessionId: tryReuseReviewer ? lastReviewer!.sessionId : null,
         images,
         planInstructions,
+        acceptanceCriteria: planCriteria,
         repoCtx,
         repoDesc,
         jsonSchema: REVIEW_SCHEMA as unknown as Record<string, unknown>,
@@ -1154,7 +1177,7 @@ async function dispatchTask(
     return {
       split: false,
       task: repo.updateTask(task.id, { repo: a.repo, dispatchPlan: null }),
-      plan: { tier: a.tier, workerIndex: a.workerIndex, review: a.review !== false, executor: a.executor === 'orchestrator' ? 'orchestrator' : 'worker', summary: a.summary, instructions: a.instructions, images: parseImageRequests(a.images), question: '' },
+      plan: { tier: a.tier, workerIndex: a.workerIndex, review: a.review !== false, executor: a.executor === 'orchestrator' ? 'orchestrator' : 'worker', summary: a.summary, instructions: a.instructions, acceptanceCriteria: parseAcceptanceCriteria(a.acceptanceCriteria), images: parseImageRequests(a.images), question: '' },
       created: a.newRepo
     }
   }
@@ -1299,13 +1322,13 @@ function finishNeedsInput(taskId: string, question: string): void {
 export function parsePlan(res: Pick<AgentResult, 'structured' | 'finalText'>): OrchestratorPlan {
   const s = (res.structured ?? tryJson(res.finalText)) as Partial<OrchestratorPlan> | null
   const question = typeof s?.question === 'string' ? s.question.trim() : ''
-  if (question) return { tier: 'standard', workerIndex: -1, review: true, executor: 'worker', summary: '', instructions: '', images: [], question }
+  if (question) return { tier: 'standard', workerIndex: -1, review: true, executor: 'worker', summary: '', instructions: '', acceptanceCriteria: [], images: [], question }
   if (!s || typeof s.instructions !== 'string') {
     // Fall back to a standard worker with the raw orchestrator answer as the plan.
-    return { tier: 'standard', workerIndex: -1, review: true, executor: 'worker', summary: 'Orchestrator returned no structured plan', instructions: res.finalText, images: [], question: '' }
+    return { tier: 'standard', workerIndex: -1, review: true, executor: 'worker', summary: 'Orchestrator returned no structured plan', instructions: res.finalText, acceptanceCriteria: [], images: [], question: '' }
   }
   const tier = TIERS.some((t) => t.id === s.tier) ? (s.tier as Tier) : 'standard'
-  return { tier, workerIndex: Number(s.workerIndex ?? -1), review: s.review !== false, executor: s.executor === 'orchestrator' ? 'orchestrator' : 'worker', summary: s.summary ?? '', instructions: s.instructions, images: parseImageRequests(s.images), question: '' }
+  return { tier, workerIndex: Number(s.workerIndex ?? -1), review: s.review !== false, executor: s.executor === 'orchestrator' ? 'orchestrator' : 'worker', summary: s.summary ?? '', instructions: s.instructions, acceptanceCriteria: parseAcceptanceCriteria(s.acceptanceCriteria), images: parseImageRequests(s.images), question: '' }
 }
 
 export function parseReview(res: Pick<AgentResult, 'structured' | 'finalText'>): ReviewResult {

@@ -82,6 +82,7 @@ export interface SnapshotOptions {
   currentRepo: string | null
   task?: Task | null
   planInstructions?: string
+  acceptanceCriteria?: string[]
   /** Trusted role assigned by the main process; required for conditional reviewer tools. */
   role?: AgentRole
   /** Trusted captured review context; only attached for reviewer runs. */
@@ -113,6 +114,7 @@ export async function buildProjectToolsContext(project: Project, opts: SnapshotO
       attachments: (t.attachments ?? []).map((a) => a.path),
       ...(parent ? { parentTitle: parent.title, parentDescription: parent.description } : {}),
       ...(opts.planInstructions?.trim() ? { planInstructions: opts.planInstructions } : {}),
+      ...(opts.acceptanceCriteria?.length ? { acceptanceCriteria: opts.acceptanceCriteria } : {}),
       history,
       ...(totalHistoryCount > 0 ? { totalHistoryCount } : {})
     }
