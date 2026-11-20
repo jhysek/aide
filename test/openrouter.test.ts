@@ -8,7 +8,7 @@ import { connection, credential, removeKey, saveKey, setting, testConnection, wr
 import { budget, pendingRequests, reconcile, rememberGeneration, requestFinished, reserve, setBudget, settle, weekStart } from '../src/main/openrouter/ledger'
 import { usdUnits, validateLimit } from '../src/main/openrouter/money'
 import { cachedModels, enabledModelIds, setEnabledModels, setModelTier, modelTiers, fallbackEnabled, setFallbackEnabled, openRouterFallbacks, modelMetadata, parseCatalog, refreshCatalog, validateCapabilities } from '../src/main/openrouter/catalog'
-import { boundRequest } from '../src/main/openrouter/bounds'
+import { boundRequest, flatToolName } from '../src/main/openrouter/bounds'
 import { OpenRouterGateway } from '../src/main/openrouter/gateway'
 import { SseDecoder } from '../src/main/openrouter/sse'
 import { createProject, removeProject } from '../src/main/repo'
@@ -181,7 +181,8 @@ describe('catalog and request capability bounds', () => {
     expect(bounded.units).toBe(1_200_000)
     expect(bounded.body).toMatchObject({ max_output_tokens: 100, store: false, prompt_cache_options: { mode: 'explicit' }, provider: { require_parameters: true, allow_fallbacks: false, max_price: { prompt: 1, completion: 2, request: 0, image: 0 } } })
     expect(bounded.body.service_tier).toBeUndefined()
-    expect(() => boundRequest(request({ tools: [{ type: 'web_search' }] }), model, metadata())).toThrow(/billed server tools/)
+    expect(boundRequest(request({ tools: [{ type: 'web_search' }], tool_choice: { type: 'web_search' } }), model, metadata()).body).not.toHaveProperty('tools')
+    expect(() => boundRequest(request({ tools: [{ type: 'mystery_tool' }] }), model, metadata())).toThrow(/Unsupported tool type\(s\): mystery_tool\..*billed server tools/)
     expect(() => boundRequest(request({ model: 'other' }), model, metadata())).toThrow(/selected model/)
     expect(() => boundRequest(request({ provider: { base_url: 'https://evil' } }), model, metadata())).toThrow(/routing options/)
     expect(() => boundRequest(request({ plugins: [{ id: 'web' }] }), model, metadata())).toThrow()
@@ -199,6 +200,21 @@ describe('catalog and request capability bounds', () => {
     const bounded = boundRequest(request(), model, { ...metadata(), reasoning: { supportsMaxTokens: true, mandatory: true } })
     expect(bounded.body.reasoning.max_tokens).toBe(99)
     expect(bounded.units).toBe(1_398_000)
+  })
+  it('bounds Gemini thinking models whose output limit includes reasoning and whose caching is implicit', () => {
+    // Pricing/parameter shape of google/gemini-4-neon in the live OpenRouter catalog.
+    const gemini = 'google/gemini-4-neon'
+    const meta = { ...metadata(), supportedParameters: ['tools', 'structured_outputs', 'max_tokens', 'reasoning', 'reasoning_effort'], reasoning: { supportsMaxTokens: false, mandatory: true },
+      pricing: { prompt: '0.000003', completion: '0.000015', image: '0.000003', internal_reasoning: '0.000015', input_cache_read: '0.00000015', input_cache_write: '0.0000000833333333333333' } }
+    const { body, units } = boundRequest(request({ model: gemini, reasoning: { effort: 'high', summary: 'auto' } }), gemini, meta)
+    expect(body.reasoning).toEqual({ effort: 'high', summary: 'auto' })
+    expect(body.max_output_tokens).toBe(100)
+    // OpenRouter omits zero prices; a missing request price is forwarded as a 0 ceiling.
+    expect(body.provider.max_price).toEqual({ prompt: 3, completion: 15, request: 0, image: 0.000003 })
+    expect(units).toBe(usdUnits('0.000003', 1000) + usdUnits('0.000015', 100))
+    // Reasoning billed above the completion ceiling, or by a model whose reasoning is unbounded, stays refused.
+    expect(() => boundRequest(request({ model: gemini }), gemini, { ...meta, pricing: { ...meta.pricing, internal_reasoning: '0.00002' } })).toThrow(/internal-reasoning/)
+    expect(() => boundRequest(request(), model, { ...metadata(), supportedParameters: ['tools', 'max_tokens'], pricing: { ...metadata().pricing, internal_reasoning: '0.000001' } })).toThrow(/internal-reasoning/)
   })
 })
 
@@ -462,6 +478,72 @@ describe('Codex 0.169 request compatibility', () => {
     expect(body.prompt_cache_key).toBeUndefined()
     expect(JSON.stringify(body)).not.toContain('local-install-id')
     expect(body.input).toHaveLength(5)
+  })
+  // Tool grouping captured from a real `codex exec` (0.169) with MCP servers configured.
+  const namespaced = (patch = {}) => codexRequest({
+    tools: [
+      { type: 'function', name: 'exec_command', strict: false, parameters: { type: 'object' } },
+      { type: 'custom', name: 'apply_patch', format: { type: 'grammar' } },
+      { type: 'local_shell' },
+      { type: 'namespace', name: 'mcp__eshop_cz', description: 'Shop catalog guidance.', tools: [
+        { type: 'function', name: 'get_product', description: 'Get a product.', strict: false, parameters: { type: 'object' }, cache_control: { type: 'ephemeral', ttl: '1h' } },
+        { type: 'function', name: 'search_catalog', description: 'Search.', strict: false, parameters: { type: 'object' } }
+      ] },
+      { type: 'namespace', name: 'mcp__sentinelboard', description: '', tools: [{ type: 'function', name: 'sentinelboard_remove_metric_from_dashboard', strict: false, parameters: { type: 'object' } }] },
+      { type: 'web_search', external_web_access: false }, { type: 'image_generation', output_format: 'png' }
+    ],
+    input: [
+      { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'prompt' }] },
+      { type: 'function_call', call_id: 'call_1', name: 'get_product', namespace: 'mcp__eshop_cz', arguments: '{}' },
+      { type: 'function_call_output', call_id: 'call_1', output: [{ type: 'input_text', text: 'Wall time: 0.0023 seconds' }] }
+    ],
+    ...patch
+  })
+  it('flattens Codex namespaced MCP tools, drops billed server tools, and refuses unknown types by name', () => {
+    const { body, toolNames } = boundRequest(namespaced(), model, metadata())
+    expect(body.tools.map((t: any) => `${t.type}:${t.name}`)).toEqual([
+      'function:exec_command', 'custom:apply_patch', 'local_shell:undefined', 'function:mcp__eshop_cz__get_product', 'function:mcp__eshop_cz__search_catalog',
+      `function:${flatToolName('mcp__sentinelboard', 'sentinelboard_remove_metric_from_dashboard')}`
+    ])
+    expect(body.tools.every((t: any) => t.name === undefined || /^[A-Za-z0-9_-]{1,64}$/.test(t.name))).toBe(true)
+    const long = flatToolName('mcp__codex_apps__a_rather_long_namespace', 'a_rather_long_tool_name_beyond_limits')
+    expect(long).toMatch(/^[A-Za-z0-9_-]{64}$/)
+    expect(long).toBe(flatToolName('mcp__codex_apps__a_rather_long_namespace', 'a_rather_long_tool_name_beyond_limits'))
+    expect(JSON.stringify(body.tools)).not.toMatch(/web_search|image_generation|namespace|cache_control/)
+    expect(body.tools[3].description).toBe('Shop catalog guidance.\n\nGet a product.')
+    expect(body.tools[4].description).toBe('Search.')
+    expect(body.input[1]).toEqual({ type: 'function_call', call_id: 'call_1', name: 'mcp__eshop_cz__get_product', arguments: '{}' })
+    expect(toolNames.get('mcp__eshop_cz__get_product')).toEqual({ namespace: 'mcp__eshop_cz', name: 'get_product' })
+    expect(toolNames.get(flatToolName('mcp__sentinelboard', 'sentinelboard_remove_metric_from_dashboard'))).toEqual({ namespace: 'mcp__sentinelboard', name: 'sentinelboard_remove_metric_from_dashboard' })
+    // tool_choice on a dropped server tool falls back to auto; a namespaced choice is flattened.
+    expect(boundRequest(namespaced({ tool_choice: { type: 'image_generation' } }), model, metadata()).body.tool_choice).toBe('auto')
+    expect(boundRequest(namespaced({ tool_choice: { type: 'function', namespace: 'mcp__eshop_cz', name: 'get_product' } }), model, metadata()).body.tool_choice).toEqual({ type: 'function', name: 'mcp__eshop_cz__get_product' })
+    for (const tools of [[{ type: 'tool_search' }, { type: 'web_search' }], [{ type: 'namespace', name: 'mcp__x', tools: [{ type: 'computer_use_preview' }, { type: 'mcp', server_label: 'remote' }, { type: 'file_search' }, { type: 'tool_search' }] }]]) {
+      let message = ''
+      try { boundRequest(codexRequest({ tools }), model, metadata()) } catch (error) { message = (error as Error).message }
+      expect(message).toMatch(/^Unsupported tool type\(s\): (namespace\/)?tool_search\. /)
+    }
+    expect(() => boundRequest(codexRequest({ tools: [{ type: 'function', name: 'mcp__x__a' }, { type: 'namespace', name: 'mcp__x', tools: [{ type: 'function', name: 'a' }] }] }), model, metadata())).toThrow(/Duplicate tool names/)
+    expect(() => boundRequest(codexRequest({ tools: Array.from({ length: 3 }, (_, i) => ({ type: 'namespace', name: `mcp__s${i}`, tools: Array.from({ length: 400 }, (_, j) => ({ type: 'function', name: `t${j}` })) })) }), model, metadata())).toThrow(/1024 tools/)
+  })
+  it('restores namespaces on streamed tool calls so Codex can dispatch them', async () => {
+    const call = { type: 'function_call', id: 'fc1', call_id: 'call_2', name: 'mcp__eshop_cz__search_catalog', arguments: '{"q":"coffee"}' }
+    const frames = [
+      `event: response.output_item.done\ndata: ${JSON.stringify({ type: 'response.output_item.done', output_index: 0, item: call })}\n\n`,
+      `event: response.completed\ndata: ${JSON.stringify({ type: 'response.completed', response: { id: 'gen-ns', output: [call], usage: { cost: 0.0001 } } })}\n\n`
+    ]
+    const upstream = vi.fn<typeof fetch>().mockResolvedValueOnce(new Response(frames.join(''), { headers: { 'Content-Type': 'text/event-stream' } }))
+    const { post } = await gateway(upstream)
+    const res = await post(namespaced())
+    expect(res.status).toBe(200)
+    const forwarded = JSON.parse(upstream.mock.calls[0][1]!.body as string)
+    expect(forwarded.tools.every((t: any) => ['function', 'custom', 'local_shell'].includes(t.type))).toBe(true)
+    const events: any[] = []
+    new SseDecoder((data) => { if (data) events.push(JSON.parse(data)) }).push(await res.text(), true)
+    const restored = { ...call, name: 'search_catalog', namespace: 'mcp__eshop_cz' }
+    expect(events[0]).toEqual({ type: 'response.output_item.done', output_index: 0, item: restored })
+    expect(events[1].response.output).toEqual([restored])
+    expect(budget().spentUsd).toBe(0.0001)
   })
   it('validates images in tool outputs and refuses remote URLs there too', () => {
     const bad = codexRequest({ input: [{ type: 'function_call_output', call_id: 'c', output: [{ type: 'input_image', image_url: 'https://example.com/x.png' }] }] })

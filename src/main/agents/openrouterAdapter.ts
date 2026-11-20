@@ -49,6 +49,9 @@ export const openrouterAdapter: AgentAdapter = {
             '-c', `model_providers.aide_openrouter={name="OpenRouter",base_url=${JSON.stringify(lease.baseUrl)},env_key="AIDE_OPENROUTER_GATEWAY_TOKEN",wire_api="responses",requires_openai_auth=false,supports_websockets=false,request_max_retries=0,stream_max_retries=0}`,
             '-c', `model_context_window=${meta.contextLength}`,
             '-c', 'web_search="disabled"', '--disable', 'image_generation',
+            // ChatGPT apps (codex_apps) run on the ChatGPT account, include web search, and add
+            // ~150 tool schemas to every paid prompt. The user's own MCP servers stay available.
+            '--disable', 'apps',
             '-c', 'features.multi_agent=false'
           ],
           env: { AIDE_OPENROUTER_GATEWAY_TOKEN: lease.token }

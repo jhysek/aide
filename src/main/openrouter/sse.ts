@@ -28,3 +28,9 @@ export class SseDecoder {
     this.lines = []
   }
 }
+
+/** Replaces the data field of a decoded SSE frame, keeping its other fields (event, id, ...). */
+export function withData(frame: string, data: string): string {
+  const fields = frame.split('\n').filter((l) => l && l !== 'data' && !l.startsWith('data:'))
+  return [...fields, ...data.split('\n').map((l) => `data: ${l}`)].join('\n') + '\n\n'
+}

@@ -3,10 +3,10 @@ import { randomBytes } from 'node:crypto'
 import { once } from 'node:events'
 import type { AgentEvent } from '@shared/types'
 import { modelMetadata } from './catalog'
-import { boundRequest } from './bounds'
+import { boundRequest, restoreToolNames } from './bounds'
 import { generationOwnedElsewhere, OpenRouterRefusal, releaseRejected, rememberGeneration, requestFinished, reserve, settle } from './ledger'
 import { credential, OPENROUTER_API, onOpenRouterChanged } from './settings'
-import { SseDecoder } from './sse'
+import { SseDecoder, withData } from './sse'
 
 /** Statuses OpenRouter returns before generating; never billed when no generation identity exists. */
 const REJECTED_BEFORE_GENERATION = new Set([400, 401, 402, 403, 404, 413, 422, 429])
@@ -142,7 +142,11 @@ export class OpenRouterGateway {
         res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-store' })
         const decoder = new TextDecoder()
         const sse = new SseDecoder((data, frame) => {
-          if (data && data !== '[DONE]') { try { account(JSON.parse(data)) } catch { /* Malformed usage never releases a reservation. */ } }
+          let event: unknown
+          if (data && data !== '[DONE]') { try { event = JSON.parse(data) } catch { /* Malformed events are forwarded as is. */ } }
+          try { if (event !== undefined) account(event) } catch { /* Malformed usage never releases a reservation. */ }
+          // Codex only dispatches namespaced MCP calls that carry their namespace again.
+          if (restoreToolNames(event, bounded.toolNames)) frame = withData(frame, JSON.stringify(event))
           if (!res.destroyed) res.write(redact(frame))
         })
         if (!upstream.body) throw Error('Missing response stream')
@@ -156,8 +160,10 @@ export class OpenRouterGateway {
         sse.push(decoder.decode(), true)
         res.end()
       } else {
-        const body = await upstream.text()
-        try { account(JSON.parse(body), true) } catch { /* Keep the reservation on missing usage. */ }
+        let body = await upstream.text()
+        let parsedBody: unknown
+        try { parsedBody = JSON.parse(body); account(parsedBody, true) } catch { /* Keep the reservation on missing usage. */ }
+        if (restoreToolNames(parsedBody, bounded.toolNames)) body = JSON.stringify(parsedBody)
         res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' })
         res.end(redact(body))
       }

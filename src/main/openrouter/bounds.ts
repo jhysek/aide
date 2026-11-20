@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import type { OpenRouterModelMetadata } from '@shared/openrouter'
 import { validateCapabilities } from './catalog'
 import { OpenRouterRefusal } from './ledger'
@@ -11,10 +12,92 @@ const ALLOWED = new Set(['model', 'input', 'instructions', 'tools', 'tool_choice
 const STRIPPED = ['client_metadata', 'user', 'safety_identifier']
 const INPUT_TYPES = new Set(['message', 'function_call', 'function_call_output', 'custom_tool_call', 'custom_tool_call_output', 'local_shell_call', 'reasoning'])
 const TOOL_TYPES = new Set(['function', 'custom', 'local_shell'])
+/** Server-executed (billed) upstream tools. Codex runs with them disabled, so they are dropped rather than failing the run. */
+const SERVER_TOOL = /^(web_search(_preview\w*)?|image_generation|file_search|code_interpreter|computer_use\w*|mcp)$/
+const FLAT_NAME = /^[A-Za-z0-9_-]{1,64}$/
 const IMAGE_URL = /^data:image\/(png|jpeg|gif|webp);base64,[A-Za-z0-9+/=]+$/
 
+/** Original Codex identity of a flattened namespaced tool, keyed by the flat upstream name. */
+export type ToolNames = Map<string, { namespace: string; name: string }>
+
+/**
+ * Codex groups MCP tools as `{ type: 'namespace', name: 'mcp__server', tools: [...] }` and expects
+ * calls back with a `namespace` field. OpenRouter only accepts flat function names, so namespaced
+ * tools are forwarded as `<namespace>__<name>` (hashed when longer than 64 chars) and restored on the way back.
+ */
+export function flatToolName(namespace: string, name: string): string {
+  const flat = `${namespace}__${name}`
+  if (FLAT_NAME.test(flat)) return flat
+  return `${flat.replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 55)}_${createHash('sha256').update(`${namespace}\0${name}`).digest('hex').slice(0, 8)}`
+}
+
+/** Restores Codex namespaces on tool calls in a Responses event or body. Returns whether anything changed. */
+export function restoreToolNames(value: unknown, names: ToolNames): boolean {
+  if (!names.size || !record(value)) return false
+  let changed = false
+  const restore = (item: unknown) => {
+    if (!record(item) || !['function_call', 'custom_tool_call'].includes(item.type) || item.namespace !== undefined) return
+    const original = names.get(item.name)
+    if (!original) return
+    item.name = original.name
+    item.namespace = original.namespace
+    changed = true
+  }
+  restore(value.item)
+  for (const output of [value.output, record(value.response) ? value.response.output : undefined]) {
+    if (Array.isArray(output)) output.forEach(restore)
+  }
+  return changed
+}
+
+/** Type label for diagnostics only: never includes names, descriptions or schemas. */
+const toolType = (t: unknown): string => record(t) && typeof t.type === 'string' ? t.type.slice(0, 40).replace(/[^\w.-]/g, '?') || '?' : 'invalid'
+const clientTool = (t: unknown, types: string[]): t is Record<string, any> => record(t) && types.includes(t.type) && (t.type === 'local_shell' || typeof t.name === 'string')
+
+/** Keeps client-executed tools (flattening namespaces), drops billed server tools, refuses anything else by type. */
+function normalizeTools(tools: unknown): { tools: Record<string, any>[]; names: ToolNames } {
+  if (!Array.isArray(tools)) refuse('Invalid tools.')
+  const out: Record<string, any>[] = []
+  const names: ToolNames = new Map()
+  const unsupported = new Set<string>(), seen = new Set<string>()
+  const keep = (tool: Record<string, any>) => {
+    // Explicit prompt-cache writes/long TTL cannot evade the price ceiling.
+    delete tool.cache_control
+    delete tool.prompt_cache_breakpoint
+    if (typeof tool.name === 'string') {
+      if (seen.has(tool.name)) refuse('Duplicate tool names after flattening namespaced Codex tools.')
+      seen.add(tool.name)
+    }
+    out.push(tool)
+  }
+  for (const tool of tools as unknown[]) {
+    const type = toolType(tool)
+    if (SERVER_TOOL.test(type)) continue
+    if (type === 'namespace' && record(tool) && typeof tool.name === 'string' && Array.isArray(tool.tools)) {
+      let first = true
+      for (const inner of tool.tools as unknown[]) {
+        const innerType = toolType(inner)
+        if (SERVER_TOOL.test(innerType)) continue
+        if (!clientTool(inner, ['function', 'custom'])) { unsupported.add(`namespace/${innerType}`); continue }
+        const flat = flatToolName(tool.name, inner.name)
+        names.set(flat, { namespace: tool.name, name: inner.name })
+        // Keep the namespace's usage guidance once, on its first tool.
+        const description = first && typeof tool.description === 'string' && tool.description ? [tool.description, inner.description].filter((d) => typeof d === 'string' && d).join('\n\n') : inner.description
+        first = false
+        keep({ ...inner, name: flat, ...(description !== undefined ? { description } : {}) })
+      }
+      continue
+    }
+    if (!clientTool(tool, [...TOOL_TYPES])) { unsupported.add(type); continue }
+    keep(tool)
+  }
+  if (unsupported.size) refuse(`Unsupported tool type(s): ${[...unsupported].join(', ')}. Only client-executed Codex/MCP tools are supported; native image generation, web search and other billed server tools are disabled.`)
+  if (out.length > 1024) refuse('At most 1024 tools are supported per request. Disable some MCP servers.')
+  return { tools: out, names }
+}
+
 /** No arbitrary extra_body, upstream tools, automatic model routing, or hidden previous_response context. */
-export function boundRequest(input: unknown, model: string, meta: OpenRouterModelMetadata): { body: Record<string, any>; units: number } {
+export function boundRequest(input: unknown, model: string, meta: OpenRouterModelMetadata): { body: Record<string, any>; units: number; toolNames: ToolNames } {
   if (!record(input) || input.model !== model || typeof input.stream !== 'boolean' || Object.keys(input).some((k) => !ALLOWED.has(k))) refuse('Unsupported OpenRouter request shape. Use Codex Responses requests with the selected model; paid server tools and extra routing options are disabled.')
   const body = structuredClone(input) as Record<string, any>
   if (body.instructions !== undefined && typeof body.instructions !== 'string') refuse('Invalid instructions.')
@@ -42,12 +125,29 @@ export function boundRequest(input: unknown, model: string, meta: OpenRouterMode
       // Codex returns text, or content items for local tools such as view_image.
       if (Array.isArray(item.output)) for (const part of item.output) content(part)
       else if (typeof item.output !== 'string') refuse('Tool results must be text or attached images.')
+    } else if (['function_call', 'custom_tool_call'].includes(item.type) && item.namespace !== undefined) {
+      // History of a namespaced Codex tool call; forwarded under the same flat name as its tool.
+      if (typeof item.namespace !== 'string' || typeof item.name !== 'string') refuse('Invalid tool call.')
+      item.name = flatToolName(item.namespace, item.name)
+      delete item.namespace
     }
     delete item.cache_control
     delete item.prompt_cache_breakpoint
   }
-  if (body.tools !== undefined && (!Array.isArray(body.tools) || body.tools.length > 1024 || body.tools.some((t: any) => !record(t) || !TOOL_TYPES.has(t.type) || (t.type !== 'local_shell' && typeof t.name !== 'string')))) refuse('Only client-executed Codex/MCP tools are supported. Native image generation, web search and other billed server tools are disabled.')
-  for (const tool of body.tools ?? []) { delete tool.cache_control; delete tool.prompt_cache_breakpoint }
+  let toolNames: ToolNames = new Map()
+  if (body.tools !== undefined) ({ tools: body.tools, names: toolNames } = normalizeTools(body.tools))
+  // A choice of a dropped server tool falls back to the model's choice among client tools.
+  if (record(body.tool_choice) && SERVER_TOOL.test(toolType(body.tool_choice))) body.tool_choice = 'auto'
+  if (record(body.tool_choice) && body.tool_choice.namespace !== undefined) {
+    if (typeof body.tool_choice.namespace !== 'string' || typeof body.tool_choice.name !== 'string') refuse('Unsupported tool choice.')
+    body.tool_choice = { ...body.tool_choice, name: flatToolName(body.tool_choice.namespace, body.tool_choice.name) }
+    delete body.tool_choice.namespace
+  }
+  if (Array.isArray(body.tools) && !body.tools.length) {
+    // Only stripped server tools were requested; nothing remains to choose from.
+    delete body.tools
+    delete body.tool_choice
+  }
   if (body.tool_choice !== undefined && !['auto', 'none', 'required'].includes(body.tool_choice) && !(record(body.tool_choice) && ['function', 'custom'].includes(body.tool_choice.type))) refuse('Unsupported tool choice.')
   const structured = record(body.text) && record(body.text.format) && body.text.format.type === 'json_schema'
   try { validateCapabilities(meta, { jsonSchema: structured ? body.text : undefined, images: images ? Array(images) : undefined }) }
@@ -58,28 +158,37 @@ export function boundRequest(input: unknown, model: string, meta: OpenRouterMode
     if (raw === undefined && !required) return '0'
     try { usdUnits(raw); return raw } catch { return unpriced(`missing or invalid ${key} price`) }
   }
-  const prompt = price('prompt', true), completion = price('completion', true), request = price('request', true)
+  // OpenRouter omits zero prices. A missing per-request price is forwarded as a 0 max_price
+  // ceiling, so providers that do charge per request are filtered out rather than billed.
+  const prompt = price('prompt', true), completion = price('completion', true), request = price('request')
   if (!meta.supportedParameters.includes('max_tokens')) unpriced('the provider cannot enforce an output token limit')
   if (body.max_output_tokens !== undefined && (!Number.isSafeInteger(body.max_output_tokens) || body.max_output_tokens <= 0)) refuse('Invalid output token limit.')
   const output = Math.min(body.max_output_tokens ?? 8192, meta.maxCompletionTokens ?? 8192, 8192)
   body.max_output_tokens = output
   // Reasoning is billed output. Budget separately where token-budget control is supported;
-  // otherwise allow only documented providers whose output limit includes reasoning.
+  // otherwise allow only documented providers whose output limit includes reasoning
+  // (Gemini counts thinking tokens toward maxOutputTokens, like OpenAI/Anthropic/xAI).
   let reasoning = 0
+  let reasoningBounded = false
   if (meta.supportedParameters.includes('reasoning') || meta.reasoning) {
     if (meta.reasoning?.supportsMaxTokens) {
       reasoning = Math.min(2048, Math.max(1, output - 1))
       body.reasoning = { max_tokens: reasoning, ...(body.reasoning?.summary ? { summary: body.reasoning.summary } : {}) }
-    } else if (!/^(openai|anthropic|x-ai)\//.test(model)) unpriced('reasoning charges cannot be bounded for this model')
+    } else if (!/^(openai|anthropic|x-ai|google)\//.test(model)) unpriced('reasoning charges cannot be bounded for this model (no reasoning token budget and its output limit is not known to include reasoning)')
+    reasoningBounded = true
   }
   else delete body.reasoning
   // OpenAI's explicit-with-no-breakpoints mode disables premium automatic cache writes.
-  // Anthropic/Qwen premium caching requires breakpoints, removed above. Unknown premium
-  // cache schemes cannot be bounded by max_price (which has no cache-write ceiling).
+  // Anthropic/Qwen/Gemini premium (explicit) caching requires breakpoints, removed above;
+  // Gemini's implicit caching has no write charge. Unknown premium cache schemes cannot be
+  // bounded by max_price (which has no cache-write ceiling).
   const cacheWrite = usdUnits(price('input_cache_write')) + usdUnits(price('input_cache_write_1h'))
-  if (cacheWrite && !/^(openai|anthropic|qwen)\//.test(model)) unpriced('premium cache writes cannot be disabled for this model')
+  if (cacheWrite && !/^(openai|anthropic|qwen|google)\//.test(model)) unpriced('premium cache writes cannot be disabled for this model')
   if (Number(price('input_cache_read')) > Number(prompt)) unpriced('cache-read pricing exceeds the prompt ceiling')
-  if (usdUnits(price('internal_reasoning'))) unpriced('separate internal-reasoning pricing has no enforceable ceiling')
+  // Reasoning tokens count within the bounded output above, so a reasoning price at or below the
+  // completion ceiling is covered by it. Anything else has no enforceable ceiling.
+  const internalReasoning = price('internal_reasoning')
+  if (usdUnits(internalReasoning) && (!reasoningBounded || Number(internalReasoning) > Number(completion))) unpriced('separate internal-reasoning pricing has no enforceable ceiling')
   const image = price('image', images > 0)
   // Full context, rather than a guessed tokenizer ratio, bounds input including tool schemas,
   // instructions and image tokens. OpenRouter enforces the selected model's context window.
@@ -94,5 +203,5 @@ export function boundRequest(input: unknown, model: string, meta: OpenRouterMode
   delete body.service_tier // Priority tiers can add a surcharge outside the token price ceiling.
   body.store = false
   for (const key of STRIPPED) delete body[key]
-  return { body, units }
+  return { body, units, toolNames }
 }

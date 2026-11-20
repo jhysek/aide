@@ -77,6 +77,7 @@ describe('Codex-backed OpenRouter adapter', () => {
     expect(args).toContain('web_search="disabled"')
     expect(args).not.toContain('web_search="live"')
     expect(args).toContain('--disable')
+    expect(args[args.indexOf('apps') - 1]).toBe('--disable')
     expect(args).not.toContain('--enable')
     expect(args.join(' ')).toContain('mcp_servers.read-tools=')
     expect(args.join(' ')).not.toContain('mcp-secret')
