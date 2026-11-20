@@ -4,7 +4,17 @@ export const PROJECT_TOOLS_SERVER = 'aide_project'
 /** Environment variable with the path of the run's JSON snapshot (see ProjectToolsContext). */
 export const PROJECT_TOOLS_CONTEXT_ENV = 'AIDE_PROJECT_TOOLS_CONTEXT'
 
-export const PROJECT_TOOL_NAMES = ['project_overview', 'project_instructions', 'repository_info', 'list_docs', 'read_file', 'task_details'] as const
+export const PROJECT_TOOL_NAMES = [
+  'project_overview',
+  'project_instructions',
+  'repository_info',
+  'list_docs',
+  'read_file',
+  'task_details'
+] as const
+
+/** Conditional reviewer-only tools advertised only when trusted review metadata is present. */
+export const REVIEW_TOOL_NAMES = ['review_changes'] as const
 
 export interface ProjectToolsRepo {
   /** Relative to the project folder ('.' = the project folder itself). */
@@ -35,6 +45,51 @@ export interface ProjectToolsTask {
   parentDescription?: string
   planInstructions?: string
   history: ProjectToolsHistoryEntry[]
+  /** Total completed runs before applying the 10-entry snapshot retention cap, when known. */
+  totalHistoryCount?: number
+}
+
+export interface ReviewRange {
+  baseCommit: string
+  headCommit: string
+}
+
+export type ReviewChangeKind =
+  | 'added'
+  | 'modified'
+  | 'deleted'
+  | 'renamed'
+  | 'copied'
+  | 'typechanged'
+  | 'submodule'
+  | 'other'
+
+export interface ReviewFile {
+  id: string
+  status: string
+  changeKind?: ReviewChangeKind
+  oldPath: string
+  path: string
+  oldMode: string
+  mode: string
+  oldObject: string
+  object: string
+  binary: boolean
+  insertions?: number
+  deletions?: number
+}
+
+export interface ReviewContext {
+  id: string
+  cwd: string
+  repo: string
+  cumulative: ReviewRange
+  files: ReviewFile[]
+  previousReviewedHead?: string
+  previousReviewedBase?: string
+  fix?: ReviewRange
+  fixFiles?: ReviewFile[]
+  outstandingFindings: string[]
 }
 
 /**
@@ -42,6 +97,8 @@ export interface ProjectToolsTask {
  * secrets: no MCP headers, OAuth tokens, subscription data or environment.
  */
 export interface ProjectToolsContext {
+  role?: string
+  review?: ReviewContext
   projectName: string
   /** Absolute path of the project folder. */
   projectPath: string

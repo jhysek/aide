@@ -1,4 +1,5 @@
 import type { AgentEvent } from '@shared/types'
+import { normalizeUsage } from '@shared/agentUsage'
 
 const MAX_OUTPUT = 4000
 
@@ -79,12 +80,7 @@ export function parseClaudeLine(obj: any, state: ClaudeParseState): AgentEvent[]
       state.finalText = typeof obj.result === 'string' ? obj.result : ''
       state.structured = obj.structured_output ?? null
       state.isError = !!obj.is_error
-      out.push({
-        type: 'usage',
-        inputTokens: obj.usage?.input_tokens,
-        outputTokens: obj.usage?.output_tokens,
-        costUsd: obj.total_cost_usd
-      })
+      out.push(normalizeUsage('claude', obj.usage, obj.total_cost_usd))
       out.push({ type: 'result', text: state.finalText, isError: state.isError })
       break
     }
@@ -173,11 +169,7 @@ export function parseCodexLine(obj: any, state: CodexParseState): AgentEvent[] {
         state.isError = false
         delete state.errorMessage
       }
-      out.push({
-        type: 'usage',
-        inputTokens: obj.usage?.input_tokens,
-        outputTokens: obj.usage?.output_tokens
-      })
+      out.push(normalizeUsage('codex', obj.usage))
       break
     case 'turn.failed':
       state.turnFailed = true
@@ -261,11 +253,7 @@ export function parseGeminiLine(obj: any, state: GeminiParseState): AgentEvent[]
       if (typeof r.response === 'string' && r.response) state.finalText = r.response
       state.structured = r.structured_output ?? null
       if (r.usage && typeof r.usage === 'object') {
-        out.push({
-          type: 'usage',
-          inputTokens: typeof r.usage.input_tokens === 'number' ? r.usage.input_tokens : undefined,
-          outputTokens: typeof r.usage.output_tokens === 'number' ? r.usage.output_tokens : undefined
-        })
+        out.push(normalizeUsage('gemini', r.usage))
       }
       if (r.status && r.status !== 'SUCCESS') {
         state.isError = true

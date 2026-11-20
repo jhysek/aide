@@ -1,7 +1,40 @@
 import type { ResolvedMcp } from '../mcp/inject'
 import type { AgentEvent, Provider } from '@shared/types'
 
+/** Compact logical launch profile; unsupported native restrictions remain explicit capability limitations. */
+export type LaunchProfile = 'worker' | 'read-only' | 'chat' | 'title' | 'image'
+
+export interface AdapterCapabilities {
+  provider: Provider
+  /** Supports injecting per-run MCP servers (including built-in aide_project). */
+  perRunMcp: boolean
+  /** Supports the built-in aide_project MCP server. */
+  projectTools: boolean
+  /** How read-only access is enforced by the adapter. */
+  readOnlyEnforcement: 'tools-dontAsk' | 'sandbox-read-only' | 'settings-and-seatbelt'
+  /** Whether the adapter can explicitly enable/disable native web research. */
+  webSearchControl: 'explicit' | 'forced-off' | 'unsupported'
+  /** Whether the adapter can suppress automatic native project-document loading (e.g. AGENTS.md). */
+  skipProjectDocs: boolean
+  /** Whether bundled Codex apps can be toggled or are always disabled. */
+  codexAppsControl: 'optional' | 'forced-off' | 'unsupported'
+  /** How private native reference files/directories are exposed for reading. */
+  referenceAccess: 'add-dir' | 'read-only-fs'
+  /** Whether a zero-tools launch mode is natively enforced for titles. */
+  noToolsMode: boolean
+  /** Whether throwaway turns (e.g. titles) can suppress CLI session persistence. */
+  ephemeralSession: boolean
+}
+
 export interface AgentRunOptions {
+  /** Logical launch profile; unsupported native restrictions remain capability limitations. */
+  profile?: LaunchProfile
+  /** false suppresses bundled subscription Codex apps; true/undefined preserves CLI behavior. OpenRouter always disables apps. */
+  codexApps?: boolean
+  /** Read access to previously delivered image files or reference dirs; never resent as new native image inputs. */
+  readablePaths?: string[]
+  /** Private native review reference files readable without being submitted as native image inputs. */
+  referenceFiles?: string[]
   mcpServers?: ResolvedMcp[]
   cwd: string
   model: string
@@ -16,13 +49,13 @@ export interface AgentRunOptions {
   jsonSchema?: Record<string, unknown>
   /** Read-only roles (orchestrator, reviewer) cannot edit files. */
   readOnly?: boolean
-  /** Enable web research (search + URL fetch) for this run. Used by project chat and by pipeline roles when the task links to URLs. */
+  /** Enable web research (search + URL fetch) for this run. Explicit false disables it where supported. */
   webSearch?: boolean
   /** Enable the provider's built-in bitmap generation tool for the image generator role. */
   imageGeneration?: boolean
-  /** Don't let the CLI auto-load project instruction files (Codex: AGENTS.md) into the prompt. Used by project chat, which reads them on demand. */
+  /** Don't let the CLI auto-load project instruction files (Codex: AGENTS.md) into the prompt where supported. */
   skipProjectDocs?: boolean
-  /** Absolute paths of images the agent should look at. */
+  /** Absolute paths of images newly submitted to the agent for this attempt. */
   images?: string[]
 }
 

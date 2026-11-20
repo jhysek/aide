@@ -94,16 +94,25 @@ The `.icns`/`.ico` files are for future packaging; the running app uses `icon.pn
 Each project can override its Orchestrator, Reviewer and Image generator in Project settings (`⌘,`), and copy current global defaults with **Use global defaults**. App-wide Orchestrator/Reviewer defaults (applied to new projects), complexity-tier worker rosters and OpenRouter fallback placement live in **Settings → Models & tiers**: when a primary model hits its usage limit (or its provider or model is unavailable or not logged in), aide skips it and falls back through any remaining models in the matching tier (`Hard` for Orchestrator, model-inferred tier or `Standard` for Reviewer, task tier for Workers), the same tier on the remaining subscription providers, a top-tier model from the first available subscription, and finally enabled OpenRouter fallback models.
 
 **Project context on demand.** Agent prompts stay short: they carry the task and the role's
-contract, not the project's instructions. Every role (and project chat) gets aIDE's built-in,
-read-only `aide_project` MCP server and web search, and loads what it needs when it needs it:
-`project_overview` (repos, branches, origins, manifests, your repository descriptions),
-`project_instructions` (`AGENTS.md` / `CLAUDE.md` of the repo and the project folder, read
-live from disk), `repository_info`, `list_docs`, `read_file` (text files in the project folder;
-`.git`, hidden repos and paths outside the project are refused) and `task_details` (task,
-parent request, plan, earlier run summaries and review comments). Each run gets a private
-snapshot file (no credentials) that is deleted when the run ends. Turn off **Project settings →
-Project context → Built-in project tools** to inline `CLAUDE.md` / `AGENTS.md` and the
-repository descriptions into every prompt instead, as before.
+contract, not the project's instructions. Claude Code and Codex runs (and project chat) receive
+aIDE's built-in, read-only `aide_project` MCP server and load only what they need on demand:
+`project_overview`, `project_instructions` (verbatim `AGENTS.md` / `CLAUDE.md`, paged losslessly if needed),
+`repository_info` (README omitted by default unless `includeReadme: true`), `list_docs`, `read_file`
+(default 120 lines with lossless cursor continuation), `task_details` (identity and available sections
+by default; history capped at the latest 10 retained runs, defaulting to 3 when requested), and—for
+git reviewers with a captured review context—`review_changes` (bounded manifest and patch paging for
+diffs above 12,000 characters). Each run gets a private snapshot file (no credentials) that is
+deleted when the run ends. Antigravity (`agy`) does not support per-run MCP injection and receives
+inline project instructions and repository descriptions (plus private temporary native review packets
+when needed) instead. Turn off **Project settings → Project context → Built-in project tools** to
+inline `CLAUDE.md` / `AGENTS.md` and repository descriptions into every prompt.
+
+**Codex app integrations and usage accounting.** New projects save `codexApps: false` so bundled
+subscription Codex app integrations stay suppressed unless enabled in **Project settings → Agents →
+Bundled Codex apps**; existing saved projects without the setting preserve prior behavior, and
+OpenRouter always disables bundled apps. Task timelines display normalized terminal usage (total
+input, uncached input, cache reads/writes, output, and reasoning detail) separately from billed USD
+and API-equivalent estimates. See [Agent context and token efficiency](docs/agent-token-efficiency.md).
 
 When you revise a plan you can ask the planner to create tasks or split the plan into several
 tasks; they appear in Backlog, linked to the plan.

@@ -37,7 +37,7 @@ describe('URL detection and prompt note', () => {
   const mk = (description: string) => ({ title: 'T', description, attachments: [] }) as unknown as Task
   const withUrl = mk('Implement https://example.com/spec')
   const plain = mk('Implement it')
-  const NOTE = 'The task links to URLs'
+  const NOTE = 'Read relevant linked reference material'
 
   it('hasUrl / taskHasUrl', () => {
     expect(hasUrl('see http://a.b')).toBe(true)

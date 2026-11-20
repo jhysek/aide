@@ -76,6 +76,7 @@ export function createProject(name: string, path: string): Project {
     path,
     settings: {
       ...base,
+      codexApps: false,
       agents: {
         ...base.agents,
         orchestrator: defaults.orchestrator,
@@ -295,6 +296,64 @@ export function addRunEvent(runId: string, taskId: string, event: AgentEvent): R
 
 export function listRunEvents(runId: string): RunEvent[] {
   return getDb().select().from(runEvents).where(eq(runEvents.runId, runId)).orderBy(asc(runEvents.id)).all()
+}
+
+/**
+ * Focused lookup of the latest persisted attempt metrics for a specific task/role/provider/model/session.
+ * Survives app restarts via existing `runs` and `run_events.event` JSON without a new table.
+ */
+export function latestSessionAttempt(
+  taskId: string,
+  role: Run['role'],
+  provider: Run['provider'],
+  model: string,
+  cliSessionId: string,
+  excludeRunId?: string
+): { run: Run; accountId: string | null; metrics: Extract<AgentEvent, { type: 'attempt_metrics' }> | undefined } | null {
+  const row = getDb().$client
+    .prepare(
+      `SELECT id, task_id, role, provider, model, cli_session_id, status, started_at, ended_at, exit_code, account_id
+       FROM runs
+       WHERE task_id = ? AND role = ? AND provider = ? AND model = ? AND cli_session_id = ? AND (? IS NULL OR id != ?)
+       ORDER BY started_at DESC, rowid DESC
+       LIMIT 1`
+    )
+    .get(taskId, role, provider, model, cliSessionId, excludeRunId ?? null, excludeRunId ?? null) as
+    | {
+        id: string
+        task_id: string
+        role: Run['role']
+        provider: Run['provider']
+        model: string
+        cli_session_id: string | null
+        status: Run['status']
+        started_at: number
+        ended_at: number | null
+        exit_code: number | null
+        account_id: string | null
+      }
+    | undefined
+  if (!row) return null
+  const events = listRunEvents(row.id)
+  const metrics = events
+    .map((e) => e.event)
+    .findLast((e): e is Extract<AgentEvent, { type: 'attempt_metrics' }> => e.type === 'attempt_metrics')
+  return {
+    run: {
+      id: row.id,
+      taskId: row.task_id,
+      role: row.role,
+      provider: row.provider,
+      model: row.model,
+      cliSessionId: row.cli_session_id,
+      status: row.status,
+      startedAt: row.started_at,
+      endedAt: row.ended_at,
+      exitCode: row.exit_code
+    },
+    accountId: row.account_id,
+    metrics
+  }
 }
 
 // ---------- project chat ----------

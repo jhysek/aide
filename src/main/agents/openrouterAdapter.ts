@@ -40,7 +40,9 @@ export const openrouterAdapter: AgentAdapter = {
         if (cancelled) return failed('Stopped by you.', true)
         // Every pipeline role asks for web search; the notice matters only when the task links a URL.
         if (opts.webSearch && /https?:\/\/\S/i.test(opts.prompt)) onEvent({ type: 'system', text: 'OpenRouter runs have no native web search or URL fetching. Workers can still use curl; read-only roles cannot open URLs.' })
-        proc = runCodex({ ...opts, resumeSessionId, webSearch: false, imageGeneration: false }, (event) => {
+        // Mandatory OpenRouter restrictions always override project settings: no bundled apps,
+        // no paid native web search, and no native image generation. Configured MCP servers remain available.
+        proc = runCodex({ ...opts, resumeSessionId, webSearch: false, imageGeneration: false, codexApps: false }, (event) => {
           // Codex has no bundled metadata for OpenRouter IDs; aide supplies the context window itself.
           if (event.type === 'stderr' && /^Model metadata for `[^`]+` not found/.test(event.text)) return
           onEvent(event.type === 'session' ? { ...event, sessionId: saveSession(event.sessionId) } : event)
@@ -49,10 +51,7 @@ export const openrouterAdapter: AgentAdapter = {
             '-c', 'model_provider="aide_openrouter"',
             '-c', `model_providers.aide_openrouter={name="OpenRouter",base_url=${JSON.stringify(lease.baseUrl)},env_key="AIDE_OPENROUTER_GATEWAY_TOKEN",wire_api="responses",requires_openai_auth=false,supports_websockets=false,request_max_retries=0,stream_max_retries=0}`,
             '-c', `model_context_window=${meta.contextLength}`,
-            '-c', 'web_search="disabled"', '--disable', 'image_generation',
-            // ChatGPT apps (codex_apps) run on the ChatGPT account, include web search, and add
-            // ~150 tool schemas to every paid prompt. The user's own MCP servers stay available.
-            '--disable', 'apps',
+            '--disable', 'image_generation',
             '-c', 'features.multi_agent=false'
           ],
           env: { AIDE_OPENROUTER_GATEWAY_TOKEN: lease.token }

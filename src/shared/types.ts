@@ -44,6 +44,8 @@ export interface RoleDefaults {
 export interface ProjectSettings {
   /** Folder for plan documents, relative to the project folder. Undefined = DEFAULT_DOCS_DIR. */
   docsDir?: string
+  /** false disables bundled subscription Codex apps; absent preserves existing behavior. */
+  codexApps?: boolean
   /** Overrides the global MCP server defaults for this project. */
   mcpOverrides?: Record<string, boolean>
   /** Chat model override; defaults to the orchestrator when unset. */
@@ -310,7 +312,8 @@ export type AgentEvent =
   | { type: 'thinking'; text: string }
   | { type: 'tool'; name: string; input: string }
   | { type: 'tool_result'; output: string; isError?: boolean }
-  | { type: 'usage'; inputTokens?: number; outputTokens?: number; costUsd?: number; costKind?: 'billed' | 'estimate' }
+  | { type: 'usage'; inputTokens?: number; outputTokens?: number; costUsd?: number; costKind?: 'billed' | 'estimate'; totalInputTokens?: number; uncachedInputTokens?: number; cacheReadTokens?: number; cacheWriteTokens?: number; reasoningTokens?: number }
+  | AttemptMetrics
   | { type: 'result'; text: string; isError: boolean }
   | { type: 'stderr'; text: string }
   | { type: 'system'; text: string }
@@ -320,6 +323,28 @@ export interface RunEvent {
   runId: string
   ts: number
   event: AgentEvent
+}
+
+/** Counts at the adapter boundary, in JavaScript characters, never estimated tokens. */
+export interface AttemptMetrics {
+  type: 'attempt_metrics'
+  version: 1
+  promptVersion: string
+  promptKind: string
+  contextMode: string
+  toolProfile: string
+  resumed: boolean
+  promptChars: number
+  systemAppendChars: number
+  outputSchemaChars: number
+  projectToolSchemaChars?: number
+  imageCount: number
+  toolEventCount: number
+  outcome: 'succeeded' | 'failed' | 'cancelled' | 'preparation_failed' | 'process_failed'
+  contextDigest?: string
+  stateDigest?: string
+  deliveryConfirmed?: boolean
+  confirmedImages?: { id: string; fingerprint: string }[]
 }
 
 export interface ProjectContextFiles {

@@ -103,9 +103,12 @@ export const geminiAdapter: AgentAdapter = {
     if (opts.readOnly) {
       args.push('--settings', READ_ONLY_SETTINGS)
     }
+    if (opts.profile === 'title') {
+      args.push('--disable-slash-commands')
+    }
     if (opts.resumeSessionId) args.push('--conversation', opts.resumeSessionId)
     if (opts.jsonSchema) args.push('--json-schema', JSON.stringify(opts.jsonSchema))
-    for (const dir of new Set((opts.images ?? []).map((p) => dirname(p)))) {
+    for (const dir of new Set([...(opts.images ?? []), ...(opts.readablePaths ?? []), ...(opts.referenceFiles ?? [])].map((p) => dirname(p)))) {
       args.push('--add-dir', dir)
     }
 

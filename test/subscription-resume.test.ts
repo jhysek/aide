@@ -85,10 +85,15 @@ describe('subscription accounts and session resume', () => {
     await run(task.id, 'more')
     expect(workers[1]).toMatchObject({ resume: 'sess-1', accountId: work.id })
 
-    // When that account is removed, the follow-up starts a fresh session on the active account.
+    // When that account is removed, the follow-up starts a fresh session on the active account
+    // with complete task, request, plan, and existing-work context.
     deleteAccount(work.id)
     await run(task.id, 'again')
     expect(workers[2].resume ?? null).toBeNull()
     expect(workers[2].accountId).toBe(DEFAULT_ACCOUNT_ID[provider])
-  })
+    expect(workers[2].prompt).toContain('<task>')
+    expect(workers[2].prompt).toContain('again')
+    expect(workers[2].prompt).toContain('do it')
+    expect(workers[2].prompt).toContain('Starting fresh without earlier conversation')
+  }, 15_000)
 })

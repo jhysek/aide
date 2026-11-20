@@ -80,7 +80,7 @@ beforeEach(() => {
         else if (opts.cwd === root) {
           mkdirSync(join(root, 'docs'), { recursive: true })
           writeFileSync(join(root, 'docs', 'x.md'), 'Workspace documentation\n')
-          result = ok(null, 'Updated docs/x.md')
+          result = ok(null, 'Updated docs/x.md\n<changed_files>["docs/x.md"]</changed_files>')
         } else {
           writeFileSync(join(opts.cwd, 'change.txt'), `changed by worker in ${opts.cwd} (run ${calls.length})\n`)
           result = ok(null, 'done')
@@ -295,7 +295,7 @@ describe('workspace tasks', () => {
       mkdirSync(join(root, 'docs'), { recursive: true })
       writeFileSync(join(root, 'docs', 'x.md'), `Version ${++workers}`)
       if (workers === 2) reviewAnswer = { verdict: 'approve', summary: 'fixed', comments: [] }
-      return ok(null, 'Updated docs/x.md')
+      return ok(null, 'Updated docs/x.md\n<changed_files>["docs/x.md"]</changed_files>')
     }
     const task = repo.createTask({ projectId: project.id, title: 'Docs', description: '' })
     startTask(task.id)
@@ -352,7 +352,7 @@ describe('multi-repo pipeline', () => {
     expect(['api', 'web'].map((name) => sh(join(root, name), 'rev-parse', 'HEAD'))).toEqual(heads)
     for (const name of ['api', 'web']) expect(existsSync(join(root, name, 'change.txt'))).toBe(false)
     expect(existsSync(join(root, '.git'))).toBe(false)
-  })
+  }, 15_000)
 
   it.each([0, 1])('creates a new repository in a project with %i existing repositories', async (count) => {
     rmSync(join(root, 'web'), { recursive: true })

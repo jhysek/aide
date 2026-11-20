@@ -172,7 +172,7 @@ describe('parseGeminiLine', () => {
   })
 
   it('reports usage and final result', () => {
-    expect(events).toContainEqual({ type: 'usage', inputTokens: 120, outputTokens: 30 })
+    expect(events).toContainEqual({ type: 'usage', inputTokens: 120, outputTokens: 30, cacheReadTokens: 0, reasoningTokens: 0 })
     expect(state.isError).toBe(false)
     expect(state.resultEmitted).toBe(true)
     expect(events.at(-1)).toEqual({ type: 'result', text: 'DONE', isError: false })

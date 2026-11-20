@@ -2,17 +2,17 @@ import { resolveMcpForRun, mcpRunMessage } from '../mcp/inject'
 import { existsSync, statSync } from 'node:fs'
 import { dirname, join, relative } from 'node:path'
 import { getRepoDescription } from '@shared/repoDescriptions'
-import { TIERS, WORKSPACE_TARGET, repoScanDepth, type AgentConfig, type AgentEvent, type AgentRole, type ImageRequest, type Project, type Provider, type Task, type Tier } from '@shared/types'
+import { TIERS, WORKSPACE_TARGET, repoScanDepth, type AgentConfig, type AgentEvent, type AgentRole, type AttemptMetrics, type ImageRequest, type Project, type Provider, type Task, type Tier } from '@shared/types'
 import { classifyFallbackFailure, exhaustionKey, fallbackChain, isExhausted, modelExhaustionKey } from '../agents/fallback'
 import { cachedQuotaExhausted } from '../agents/quota'
 import { resolveWorkers } from '../agents/workers'
 import { canUseOpenRouterModel, openRouterFallbacks } from '../openrouter/catalog'
 import { getAdapter } from '../agents/registry'
-import type { AgentProcess, AgentResult, AgentRunOptions } from '../agents/types'
+import type { AgentProcess, AgentResult, AgentRunOptions, LaunchProfile } from '../agents/types'
 import { copyAttachments } from '../attachments'
 import { planMarkdown, readDocument, savePlan } from '../documents'
 import { describeRepos, repoRoot, scanRepos, taskTargets } from '../git/repos'
-import { assertWorktree, commitAll, createWorktree, diffSummary, fullDiff, git, isRepositoryRoot, mergeMainIntoWorktree, validateWorktree } from '../git/worktrees'
+import { assertWorktree, commitAll, createWorktree, git, isRepositoryRoot, mergeMainIntoWorktree, validateWorktree } from '../git/worktrees'
 import { canonicalPath, projectPath } from '../git/paths'
 import * as repo from '../repo'
 import { DEFAULT_ACCOUNT_ID } from '@shared/subscriptions'
@@ -21,6 +21,28 @@ import { setKeepAwake } from '../sleepGuard'
 import { loadProjectContext, projectInstructions, toolsInstructions } from './context'
 import { buildProjectToolsContext, projectToolsEnabled, writeProjectToolsContext } from '../projectTools/snapshot'
 import { projectToolsScript } from '../projectTools/script'
+import { listTools } from '../projectTools/handlers'
+import type { ReviewContext } from '@shared/projectTools'
+import {
+  captureReviewContext,
+  INLINE_DIFF_THRESHOLD,
+  NATIVE_REVIEW_VERIFIED,
+  nativeReviewPacket,
+  reviewInlinePatch,
+  validateReviewContext,
+  workspaceChangedFiles
+} from './reviewContext'
+import {
+  canReuseReviewer,
+  compatibleDelivery,
+  digest,
+  imageFingerprints,
+  newImages,
+  prepareEffectiveContext,
+  PROMPT_VERSION,
+  resolveLaunchPolicy,
+  REVIEWER_REUSE_BY_PROVIDER
+} from './runContext'
 import { pickWorker } from './routing'
 import { prepareRepository, RepositoryPreparationError } from './repositories'
 import { isBlankTitle } from './titleText'
@@ -42,9 +64,9 @@ import {
   ORCHESTRATOR_SCHEMA,
   orchestratorPrompt,
   REVIEW_SCHEMA,
+  reviewerFixPrompt,
   reviewerPrompt,
   steeringPrompt,
-  switchedProviderPrompt,
   repoTaskDescription,
   workerPrompt,
   type DispatchPlan,
@@ -117,27 +139,35 @@ export function cancelAll(): void {
 
 const agentKey = (a: AgentConfig) => `${a.provider}:${a.model}`
 const label = (a: AgentConfig) => a.label ?? a.model
-/** Antigravity CLI (`agy`) does not support per-run MCP injection, so Gemini falls back to inline project context. */
-const supportsProjectTools = (provider: Provider) => provider !== 'gemini'
 
 function setStatus(taskId: string, statusText: string, extra: Partial<Task> = {}): Task {
   return repo.updateTask(taskId, { statusText, ...extra })
 }
 
+type PromptKind = 'orchestrator' | 'dispatcher' | 'planner' | 'worker' | 'reviewer' | 'imageGenerator'
+
 /** Pipeline-only run options; stripped before the adapter sees them. */
-type RunOpts = Omit<AgentRunOptions, 'model'> & {
+type RunOpts = Omit<AgentRunOptions, 'model' | 'prompt'> & {
+  prompt?: string
   note?: string
-  /** Rebuilds the role prompt when fallback switches between project-tools and inline modes. */
-  promptFor?: (mode: PromptMode) => string
-  systemAppendFor?: (a: AgentConfig) => string
-  /** Whether the project's built-in `aide_project` tools setting is enabled for this run. */
-  projectTools?: boolean
+  promptKind: PromptKind
+  launchProfile: LaunchProfile
+  /** Whether the project setting wants built-in `aide_project` tools (re-evaluated per attempt/fallback). */
+  wantProjectTools: boolean
+  /** Renders the role prompt after capabilities, snapshot and MCP servers are resolved. */
+  promptFor: (mode: PromptMode) => string
+  /** Role-correct fresh-session builder used on cold starts, incompatibility, or fallback. */
+  freshPromptFor?: (mode: PromptMode) => string
+  /** Renders systemAppend using the effective provider and context mode. */
+  systemAppendFor: (a: AgentConfig, mode: PromptMode) => string
+  reviewContext?: ReviewContext
+  reviewInline?: { inline: true; patch: string } | { inline: false; totalChars: number }
+  reviewFixInline?: { inline: true; patch: string } | { inline: false; totalChars: number }
+  reviewRange?: 'cumulative' | 'fix'
   repoCtx?: RepoContext | null
   repoDesc?: RepoDescription | null
   /** The orchestrator plan the run follows; served by the project tools' task_details. */
   planInstructions?: string
-  /** `tools`: attach the built-in aide_project MCP server (the prompt was built for it). */
-  promptMode?: PromptMode
 }
 
 /**
@@ -150,20 +180,9 @@ async function runAgent(
   role: AgentRole,
   agent: AgentConfig,
   opts: RunOpts
-): Promise<{ res: AgentResult; agent: AgentConfig; interrupted?: boolean }> {
+): Promise<{ res: AgentResult; agent: AgentConfig; interrupted?: boolean; resumed?: boolean }> {
   const switchTo = (to: AgentConfig, note: string): AgentConfig => {
-    const projectTools = opts.projectTools ?? !!opts.promptMode?.tools
-    const toTools = projectTools && supportsProjectTools(to.provider)
-    const toMode = opts.promptMode ? { ...opts.promptMode, tools: toTools } : opts.promptMode
-    const basePrompt = opts.promptFor ? opts.promptFor(toMode ?? {}) : opts.prompt
-    const prompt = opts.resumeSessionId ? switchedProviderPrompt(task, basePrompt, opts.repoCtx, opts.repoDesc, toMode) : basePrompt
-    opts = {
-      ...opts,
-      prompt,
-      promptMode: toMode,
-      skipProjectDocs: toTools ? true : undefined,
-      systemAppend: opts.systemAppendFor ? opts.systemAppendFor(to) : opts.systemAppend,
-      resumeSessionId: null, accountId: undefined, note: [opts.note, note].filter(Boolean).join('\n') }
+    opts = { ...opts, resumeSessionId: null, accountId: undefined, note: [opts.note, note].filter(Boolean).join('\n') }
     return to
   }
   // CLI sessions live in the subscription account's config dir: resume with the account that created it.
@@ -200,12 +219,18 @@ async function runAgent(
   }
   for (;;) {
     const r = await runOnce(ctl, task, role, agent, opts)
-    if (r.interrupted) return { res: r.res, agent, interrupted: true }
+    if (r.interrupted) return { res: r.res, agent, interrupted: true, resumed: r.resumed }
     const failure = r.res.isError ? classifyFallbackFailure(r.res) : null
-    if (!failure) return finish(r, role, agent, agent === original ? undefined : original)
+    if (!failure) {
+      const done = finish(r, role, agent, agent === original ? undefined : original)
+      return { ...done, resumed: r.resumed }
+    }
     ctl.exhausted.add(failure.scope === 'model' ? modelExhaustionKey(agent) : exhaustionKey(agent))
     const n = nextIndex(idx + 1)
-    if (n >= chain.length) return finish(r, role, agent, agent === original ? undefined : original)
+    if (n >= chain.length) {
+      const done = finish(r, role, agent, agent === original ? undefined : original)
+      return { ...done, resumed: r.resumed }
+    }
     const alt = chain[n]
     const reason = failure.reason
     const msg = `${label(agent)} ${reason} — switching to ${describe(alt)}`
@@ -232,20 +257,49 @@ function finish(
   return { res: r.res, agent }
 }
 
-/** Runs one agent once, records its run and events, and throws when it is cancelled. */
+/**
+ * Runs one agent once using the strict preparation order:
+ * provider/model/account/session -> capabilities -> project-tools snapshot -> injectable MCP ->
+ * effective context strategy -> prompt/instructions/schema/attachments -> launch and measure.
+ */
 async function runOnce(
   ctl: Control,
   task: Task,
   role: AgentRole,
   agent: AgentConfig,
   opts: RunOpts
-): Promise<{ res: AgentResult; runId: string; interrupted?: boolean }> {
+): Promise<{ res: AgentResult; runId: string; interrupted?: boolean; resumed: boolean }> {
   if (ctl.cancelled) throw new CancelledError()
   const run = repo.createRun({ taskId: task.id, role, provider: agent.provider, model: agent.model })
-  const { note, promptFor: _p, systemAppendFor: _unused, projectTools: _pt, repoCtx: _ctx, repoDesc: _desc, planInstructions, promptMode, ...agentOpts } = opts
+  const {
+    note,
+    prompt: _rawPrompt,
+    promptKind,
+    launchProfile,
+    wantProjectTools,
+    promptFor,
+    freshPromptFor,
+    systemAppendFor,
+    reviewContext,
+    reviewInline,
+    reviewFixInline,
+    reviewRange,
+    repoCtx,
+    repoDesc,
+    planInstructions,
+    ...baseAgentOpts
+  } = opts
+  const agentOpts: Omit<AgentRunOptions, 'model' | 'prompt'> & { prompt?: string } = { ...baseAgentOpts }
+
   // New sessions use the active account; resumed ones keep the account runAgent resolved.
-  const accountId = agent.provider === 'openrouter' ? null : (agentOpts.resumeSessionId && agentOpts.accountId) || activeAccountId(agent.provider)
+  const accountId = agent.provider === 'openrouter'
+    ? null
+    : (agentOpts.resumeSessionId && agentOpts.accountId) || activeAccountId(agent.provider)
   repo.setRunAccount(run.id, accountId)
+  if (agentOpts.resumeSessionId) {
+    // Record attempted session immediately so an abrupt crash/cancellation invalidates prior confirmation.
+    repo.updateRun(run.id, { cliSessionId: agentOpts.resumeSessionId })
+  }
   if (note) repo.addRunEvent(run.id, task.id, { type: 'system', text: note })
   if (role === 'imageGenerator' && agent.provider === 'claude') {
     repo.addRunEvent(run.id, task.id, { type: 'system', text: `${label(agent)} uses Claude Code, which has no native bitmap generation. If no image generation tool is available, images will be reported as missing.` })
@@ -253,17 +307,36 @@ async function runOnce(
   if (role === 'imageGenerator' && agent.provider === 'openrouter') {
     repo.addRunEvent(run.id, task.id, { type: 'system', text: `${label(agent)} runs on OpenRouter through Codex, which does not support native image generation. Requested images will be reported as missing.` })
   }
-  const planning = task.mode === 'plan' && role === 'orchestrator'
+  const planning = promptKind === 'planner'
   const who = `${planning ? 'Planner' : roleTitle(role)} · ${label(agent)}`
   let lastStatusAt = 0
+  let launched = false
+  const metrics: AttemptMetrics = {
+    type: 'attempt_metrics',
+    version: 1,
+    promptVersion: PROMPT_VERSION,
+    promptKind,
+    contextMode: 'inline',
+    toolProfile: launchProfile,
+    resumed: !!agentOpts.resumeSessionId,
+    promptChars: 0,
+    systemAppendChars: 0,
+    outputSchemaChars: 0,
+    imageCount: 0,
+    toolEventCount: 0,
+    outcome: 'preparation_failed'
+  }
   let capturedSession: string | null = null
   const prefixes = [opts.cwd + '/', opts.cwd.replace(/^\/private\//, '/') + '/']
-  const relative = (s: string) => prefixes.reduce((acc, p) => acc.split(p).join(''), s)
+  const relativePath = (s: string) => prefixes.reduce((acc, p) => acc.split(p).join(''), s)
   const onEvent = (raw: AgentEvent) => {
-    const ev: AgentEvent = raw.type === 'tool' ? { ...raw, input: relative(raw.input) } : raw
+    if (raw.type === 'tool') metrics.toolEventCount++
+    const ev: AgentEvent = raw.type === 'tool' ? { ...raw, input: relativePath(raw.input) } : raw
     repo.addRunEvent(run.id, task.id, ev)
-    if (ev.type === 'session') capturedSession = ev.sessionId
-    if (ev.type === 'session') repo.updateRun(run.id, { cliSessionId: ev.sessionId })
+    if (ev.type === 'session') {
+      capturedSession = ev.sessionId
+      repo.updateRun(run.id, { cliSessionId: ev.sessionId })
+    }
     const now = Date.now()
     if (ev.type === 'tool' && now - lastStatusAt > 800) {
       lastStatusAt = now
@@ -271,46 +344,183 @@ async function runOnce(
     }
   }
   setStatus(task.id, `${who} is ${planning ? 'writing the plan' : role === 'imageGenerator' ? 'generating images' : role === 'reviewer' ? 'reviewing' : role === 'orchestrator' ? 'planning' : 'working'}…`)
-  const root = repo.getProject(task.projectId).path
-  const checkWorkspaceGit = opts.cwd === root ? watchWorkspaceGit(root) : () => null
-  let toolsContext: { file: string; cleanup: () => void } | null = null
+
+  const project = repo.getProject(task.projectId)
+  const checkWorkspaceGit = opts.cwd === project.path ? watchWorkspaceGit(project.path) : () => null
+  let cleanupTools: (() => void) | null = null
+  let reference: Awaited<ReturnType<typeof nativeReviewPacket>> | null = null
   try {
-    // Resumed sessions get the server too, always from a fresh snapshot.
-    const script = promptMode?.tools && supportsProjectTools(agent.provider) ? projectToolsScript() : null
-    if (script) {
-      try {
-        toolsContext = writeProjectToolsContext(await projectToolsSnapshot(task, opts.cwd, planInstructions))
-      } catch (error) {
-        onEvent({ type: 'system', text: `Built-in project tools unavailable for this run: ${error instanceof Error ? error.message : String(error)}` })
+    // 1-5: capabilities -> project-tools snapshot -> injectable MCP -> effective context strategy.
+    const prepared = await prepareEffectiveContext({
+      provider: agent.provider,
+      wantProjectTools,
+      getScript: () => projectToolsScript(),
+      createSnapshot: async () => {
+        const snapshot = await projectToolsSnapshot(task, opts.cwd, planInstructions, role, reviewContext)
+        const written = writeProjectToolsContext(snapshot)
+        return { snapshot, file: written.file, cleanup: written.cleanup }
+      },
+      resolveMcp: (projectTools) =>
+        resolveMcpForRun({ projectId: task.projectId, readOnly: !!opts.readOnly, provider: agent.provider, ...(projectTools ? { projectTools } : {}) })
+    })
+    cleanupTools = prepared.cleanup
+    if (prepared.snapshotFailed && prepared.snapshotError) {
+      onEvent({ type: 'system', text: `Built-in project tools unavailable for this run: ${prepared.snapshotError}` })
+    }
+    if (ctl.cancelled) throw new CancelledError()
+    const mcpMessage = mcpRunMessage({ servers: prepared.mcpServers, skipped: prepared.mcpSkipped })
+    if (mcpMessage) onEvent({ type: 'system', text: mcpMessage })
+
+    const useTools = prepared.useTools
+    const policy = resolveLaunchPolicy(agent.provider, launchProfile, {
+      useTools,
+      codexApps: project.settings.codexApps,
+      webSearch: opts.webSearch
+    })
+    agentOpts.profile = policy.profile
+    agentOpts.codexApps = policy.codexApps
+    if (policy.skipProjectDocs) agentOpts.skipProjectDocs = true
+    else delete agentOpts.skipProjectDocs
+
+    // Stable context digest includes source instructions so disk edits invalidate continuation safely.
+    const rootContext = await loadProjectContext(project.path)
+    const localContext = opts.cwd === project.path ? rootContext : await loadProjectContext(opts.cwd)
+    metrics.contextMode = prepared.contextMode
+    metrics.contextDigest = digest({
+      task: task.id,
+      title: task.title,
+      original: task.description,
+      cwd: canonicalPath(opts.cwd),
+      repo: task.repo,
+      branch: task.branch,
+      others: repoCtx?.others ?? [],
+      role,
+      promptKind,
+      provider: agent.provider,
+      model: agent.model,
+      accountId: accountId ?? null,
+      version: PROMPT_VERSION,
+      mode: metrics.contextMode,
+      rootContext,
+      localContext,
+      repoDesc: repoDesc ?? null,
+      codexApps: policy.codexApps ?? null
+    })
+
+    const prevAttempt = agentOpts.resumeSessionId
+      ? repo.latestSessionAttempt(task.id, role, agent.provider, agent.model, agentOpts.resumeSessionId, run.id)
+      : null
+    const accountMatches = !prevAttempt || (prevAttempt.accountId ?? null) === (accountId ?? null)
+    const compatible = !!agentOpts.resumeSessionId && accountMatches && compatibleDelivery(prevAttempt?.metrics, metrics.contextDigest)
+
+    const mode: PromptMode = { tools: useTools }
+    // Review delivery: resolve compatibility first so fresh/fallback reviewers always get cumulative access.
+    if (reviewContext) {
+      const effectiveRange: 'cumulative' | 'fix' =
+        role === 'reviewer' && compatible && reviewRange === 'fix' && reviewContext.fix ? 'fix' : 'cumulative'
+      const effectiveInline = effectiveRange === 'fix' && reviewFixInline ? reviewFixInline : reviewInline
+      if (effectiveRange === 'fix' && effectiveInline?.inline) {
+        if (!useTools && reviewInline && !reviewInline.inline) {
+          if (!NATIVE_REVIEW_VERIFIED[agent.provider]) {
+            throw Error(`Complete native review references are not runtime-verified for ${agent.provider}. Enable built-in project tools or verify native read access for ${agent.provider}; worker changes were kept.`)
+          }
+          reference = await nativeReviewPacket(reviewContext, 'cumulative')
+          agentOpts.referenceFiles = [reference.file]
+          mode.review = `${effectiveInline.patch}\n\nCumulative patch exceeds inline threshold; full cumulative review packet is at ${reference.file} (read via native file tools if needed).`
+        }
+      } else if (effectiveInline && !effectiveInline.inline) {
+        const commits = effectiveRange === 'fix' && reviewContext.fix ? reviewContext.fix : reviewContext.cumulative
+        const fileCount = effectiveRange === 'fix' && reviewContext.fixFiles ? reviewContext.fixFiles.length : reviewContext.files.length
+        if (useTools) {
+          mode.review = `Captured review ${reviewContext.id}: ${fileCount} files in ${effectiveRange} range (${commits.baseCommit}..${commits.headCommit}; cumulative ${reviewContext.cumulative.baseCommit}..${reviewContext.cumulative.headCommit} always available). Call review_changes with kind="manifest" (range="${effectiveRange}") and page until complete, then retrieve every semantic change via kind="patch" using captured fileId values until complete. Generated/lockfiles and binary/mode/rename entries remain discoverable and accessible. Any retrieval failure must fail review visibly, never approve.`
+        } else {
+          if (!NATIVE_REVIEW_VERIFIED[agent.provider]) {
+            throw Error(`Complete native review references are not runtime-verified for ${agent.provider}. Enable built-in project tools or verify native read access for ${agent.provider}; worker changes were kept.`)
+          }
+          reference = await nativeReviewPacket(reviewContext, effectiveRange)
+          agentOpts.referenceFiles = [reference.file]
+          mode.review = `Read the complete private review packet at ${reference.file} using native file tools, paging through to EOF. It contains the captured immutable ranges, full manifest, all textual patches, and nontextual metadata. Fail visibly if unreadable or incomplete.`
+        }
       }
     }
-    const mcp = await resolveMcpForRun({ projectId: task.projectId, readOnly: !!opts.readOnly, provider: agent.provider, ...(toolsContext && script ? { projectTools: { file: toolsContext.file, script } } : {}) })
-    if (ctl.cancelled) throw new CancelledError()
-    const mcpMessage = mcpRunMessage(mcp)
-    if (mcpMessage) onEvent({ type: 'system', text: mcpMessage })
-    const proc = getAdapter(agent.provider).run({ ...agentOpts, ...(accountId ? { accountId } : {}), model: agent.model, ...(mcp.servers.length ? { mcpServers: mcp.servers } : {}) }, onEvent)
+
+    const allImages = agentOpts.images ?? []
+    const fingerprints = imageFingerprints(allImages, task.attachments)
+
+    if (role === 'worker') {
+      if (compatible) {
+        const deltaImages = newImages(allImages, fingerprints, prevAttempt?.metrics?.confirmedImages, task.attachments)
+        agentOpts.readablePaths = allImages.length ? [...allImages] : undefined
+        agentOpts.images = deltaImages
+        agentOpts.prompt = promptFor({ ...mode, continuation: true, images: deltaImages })
+      } else {
+        agentOpts.images = allImages
+        agentOpts.prompt = (freshPromptFor ?? promptFor)({ ...mode, fresh: true, images: allImages })
+      }
+    } else if (role === 'reviewer') {
+      if (compatible) {
+        agentOpts.prompt = promptFor({ ...mode, continuation: true })
+      } else {
+        // Never resume an incompatible reviewer session; drop resumeSessionId and render full fresh review.
+        agentOpts.resumeSessionId = null
+        agentOpts.prompt = (freshPromptFor ?? promptFor)({ ...mode, fresh: true })
+      }
+    } else {
+      agentOpts.prompt = promptFor(mode)
+    }
+
+    agentOpts.systemAppend = systemAppendFor(agent, mode) || undefined
+    metrics.resumed = !!agentOpts.resumeSessionId
+    metrics.stateDigest = digest({ prompt: agentOpts.prompt, fingerprints })
+    metrics.promptChars = agentOpts.prompt.length
+    metrics.systemAppendChars = agentOpts.systemAppend?.length ?? 0
+    metrics.outputSchemaChars = agentOpts.jsonSchema ? JSON.stringify(agentOpts.jsonSchema).length : 0
+    metrics.projectToolSchemaChars = useTools ? JSON.stringify(listTools(prepared.snapshot)).length : undefined
+    metrics.imageCount = agentOpts.images?.length ?? 0
+
+    launched = true
+    const proc = getAdapter(agent.provider).run(
+      {
+        ...agentOpts,
+        prompt: agentOpts.prompt,
+        ...(accountId ? { accountId } : {}),
+        model: agent.model,
+        ...(prepared.mcpServers.length ? { mcpServers: prepared.mcpServers } : {})
+      },
+      onEvent
+    )
     ctl.current = proc
     ctl.currentRole = role
     const res = await proc.result
+    const interrupted = res.cancelled && ctl.interrupted && !ctl.cancelled
+    metrics.outcome = res.cancelled || ctl.cancelled ? 'cancelled' : res.isError ? 'failed' : 'succeeded'
+    metrics.deliveryConfirmed = metrics.outcome === 'succeeded'
+    if (metrics.deliveryConfirmed && fingerprints.length) metrics.confirmedImages = fingerprints
     ctl.current = null
     ctl.currentRole = null
-    const interrupted = res.cancelled && ctl.interrupted && !ctl.cancelled
     ctl.interrupted = false
+    const finalSession = res.sessionId ?? capturedSession ?? agentOpts.resumeSessionId ?? null
     repo.updateRun(run.id, {
       status: res.cancelled || ctl.cancelled ? 'cancelled' : res.isError ? 'failed' : 'succeeded',
       endedAt: Date.now(),
       exitCode: res.exitCode,
-      cliSessionId: res.sessionId ?? capturedSession
+      cliSessionId: finalSession
     })
-    if (interrupted) return { res: { ...res, sessionId: res.sessionId ?? capturedSession }, runId: run.id, interrupted: true }
+    if (interrupted) {
+      return { res: { ...res, sessionId: finalSession }, runId: run.id, interrupted: true, resumed: metrics.resumed }
+    }
     if (res.cancelled || ctl.cancelled) throw new CancelledError()
-    return { res, runId: run.id }
+    return { res, runId: run.id, resumed: metrics.resumed }
   } catch (error) {
-    // A rejected CLI process must not leave a running image phase behind as the worker continues.
+    metrics.outcome = ctl.cancelled || error instanceof CancelledError ? 'cancelled' : launched ? 'process_failed' : 'preparation_failed'
+    metrics.deliveryConfirmed = false
+    // A rejected CLI process must not leave a running phase behind.
     repo.updateRun(run.id, { status: ctl.cancelled || error instanceof CancelledError ? 'cancelled' : 'failed', endedAt: Date.now() })
     throw error
   } finally {
-    toolsContext?.cleanup()
+    repo.addRunEvent(run.id, task.id, metrics)
+    cleanupTools?.()
+    reference?.cleanup()
     ctl.current = null
     ctl.currentRole = null
     const warning = checkWorkspaceGit()
@@ -319,14 +529,20 @@ async function runOnce(
 }
 
 /** The project tools' view of one run. The task is re-read so a just-chosen repository is current. */
-async function projectToolsSnapshot(task: Task, cwd: string, planInstructions?: string) {
+async function projectToolsSnapshot(
+  task: Task,
+  cwd: string,
+  planInstructions?: string,
+  role?: AgentRole,
+  review?: ReviewContext
+) {
   let fresh = task
   try { fresh = repo.getTask(task.id) } catch { /* keep the caller's copy */ }
   const project = repo.getProject(task.projectId)
   const target = fresh.repo || null
   // A run in the project folder (dispatch, planning) has no repository checkout of its own.
   const currentRepo = cwd === project.path && target !== '.' && target !== WORKSPACE_TARGET ? null : target
-  return buildProjectToolsContext(project, { cwd, currentRepo, task: fresh, planInstructions })
+  return buildProjectToolsContext(project, { cwd, currentRepo, task: fresh, planInstructions, role, review })
 }
 
 function roleTitle(role: AgentRole): string {
@@ -358,6 +574,8 @@ export interface StartOptions {
   feedbackImages?: string[]
   /** Merge main into the worktree and resolve conflicts with the last worker. */
   resolveConflicts?: boolean
+  /** Evaluation/test override for T12 bounded reviewer reuse (production defaults to REVIEWER_REUSE_BY_PROVIDER, all false). */
+  reviewerReuse?: boolean
 }
 
 export function startTask(taskId: string, opts: StartOptions = {}): void {
@@ -477,35 +695,21 @@ async function runPipeline(ctl: Control, taskId: string, opts: StartOptions): Pr
     const repoCtx: RepoContext | null = isWorkspace
       ? { repo: WORKSPACE_TARGET, branch: null, others: [...new Set([...scanRepos(project.path, repoScanDepth(project.settings)), ...(project.settings.hiddenRepos ?? [])])] }
       : task.repo && task.repo !== '.'
-      ? { repo: task.repo, branch: task.branch, others: visibleRepos.filter((r) => r !== task.repo), isNew: createdRepo || (await isFreshRepo(repoPath)) }
-      : null
+        ? { repo: task.repo, branch: task.branch, others: visibleRepos.filter((r) => r !== task.repo), isNew: createdRepo || (await isFreshRepo(repoPath)) }
+        : null
     const repoDesc = { repo: task.repo || '.', text: getRepoDescription(project.settings.repoDescriptions, task.repo || '.') }
     const ctx = await loadProjectContext(repoPath)
     const workspace = repoPath !== project.path ? await loadProjectContext(project.path) : null
-    // With the built-in project tools, instruction files are read on demand, never inlined.
-    const tools = projectToolsEnabled(project)
-    const instructionsFor = (a: AgentConfig) =>
-      tools && supportsProjectTools(a.provider)
-        ? toolsInstructions((workspace ?? ctx).isGitRepo)
+    // Effective strategy is resolved per attempt inside runOnce; systemAppend agrees with it.
+    const wantTools = projectToolsEnabled(project)
+    const instructionsFor = (a: AgentConfig, mode: PromptMode, includeContract = false) =>
+      mode.tools
+        ? toolsInstructions((workspace ?? ctx).isGitRepo, { includeContract })
         : projectInstructions(a.provider, ctx, cwd, workspace)
-    const toolOptsFor = (a: AgentConfig, promptOrFor: string | ((m: PromptMode) => string)) => {
-      const t = tools && supportsProjectTools(a.provider)
-      const m: PromptMode = { tools: t }
-      return {
-        prompt: typeof promptOrFor === 'function' ? promptOrFor(m) : promptOrFor,
-        ...(typeof promptOrFor === 'function' ? { promptFor: promptOrFor } : {}),
-        projectTools: tools,
-        promptMode: m,
-        webSearch: true,
-        ...(t ? { skipProjectDocs: true } : {}),
-        systemAppend: instructionsFor(a),
-        systemAppendFor: instructionsFor
-      }
-    }
 
     let worker: AgentConfig
-    let promptFor: ((m: PromptMode) => string) | undefined
-    let prompt = ''
+    let workerTurnPromptFor: (m: PromptMode) => string
+    let workerIsBootstrap = true
     let sessionId: string | null = null
     let imageRequests: ImageRequest[] = []
     let planInstructions: string | undefined
@@ -530,27 +734,36 @@ async function runPipeline(ctl: Control, taskId: string, opts: StartOptions): Pr
       const pick = previous ?? { worker: pickWorker(workers, 'standard').worker, sessionId: null }
       worker = pick.worker
       sessionId = pick.sessionId
-      prompt = conflictPrompt(conflicts)
+      workerIsBootstrap = false
+      workerTurnPromptFor = () => conflictPrompt(conflicts)
     } else if (answersWorker && previous && !dispatched) {
       worker = previous.worker
       sessionId = previous.sessionId
-      promptFor = (m) => humanFeedbackPrompt(task, opts.feedback ?? '', { applied: wasApplied, resumed: !!previous.sessionId }, opts.feedbackImages, repoCtx, repoDesc, null, m)
+      workerTurnPromptFor = (m) => humanFeedbackPrompt(task, opts.feedback ?? '', { applied: wasApplied, resumed: !!previous.sessionId && !m.fresh }, opts.feedbackImages, repoCtx, repoDesc, null, m)
     } else if (dispatched) {
       worker = pickWorker(workers, dispatched.tier, dispatched.workerIndex).worker
-      promptFor = (m) => workerPrompt(task, dispatched, opts.feedback, opts.feedbackImages, repoCtx, repoDesc, m)
+      workerTurnPromptFor = (m) => workerPrompt(task, dispatched, opts.feedback, opts.feedbackImages, repoCtx, repoDesc, m)
       imageRequests = dispatched.images
       planInstructions = dispatched.instructions
     } else if (opts.workerIndex !== undefined && !isFollowUp && workers[opts.workerIndex]) {
       worker = workers[opts.workerIndex]
-      promptFor = (m) => workerPrompt(task, null, opts.feedback, opts.feedbackImages, repoCtx, repoDesc, m)
+      workerTurnPromptFor = (m) => workerPrompt(task, null, opts.feedback, opts.feedbackImages, repoCtx, repoDesc, m)
       imageRequests = parseImageRequests(opts.imageRequests)
     } else {
       const orchPromptFor = (m: PromptMode) =>
         orchestratorPrompt(task, workers, opts.feedback, opts.feedbackImages, repoDesc, isFollowUp && hasEarlierWork ? { applied: wasApplied } : undefined, m)
       const { res } = await runAgent(ctl, task, 'orchestrator', agents.orchestrator, {
         cwd,
-        ...toolOptsFor(agents.orchestrator, orchPromptFor),
+        promptKind: 'orchestrator',
+        launchProfile: 'read-only',
+        wantProjectTools: wantTools,
+        promptFor: orchPromptFor,
+        freshPromptFor: orchPromptFor,
+        systemAppendFor: (a, m) => instructionsFor(a, m, false),
+        webSearch: true,
         images,
+        repoCtx,
+        repoDesc,
         note: isFollowUp ? feedbackNote : undefined,
         jsonSchema: ORCHESTRATOR_SCHEMA as unknown as Record<string, unknown>,
         readOnly: true
@@ -573,9 +786,9 @@ async function runPipeline(ctl: Control, taskId: string, opts: StartOptions): Pr
       if (isFollowUp && previous) {
         if (previous.sessionId && agentKey(previous.worker) === agentKey(worker)) sessionId = previous.sessionId
         const resumed = !!sessionId
-        promptFor = (m) => humanFeedbackPrompt(task, opts.feedback ?? '', { applied: wasApplied, resumed }, opts.feedbackImages, repoCtx, repoDesc, plan, m)
+        workerTurnPromptFor = (m) => humanFeedbackPrompt(task, opts.feedback ?? '', { applied: wasApplied, resumed: resumed && !m.fresh }, opts.feedbackImages, repoCtx, repoDesc, plan, m)
       } else {
-        promptFor = (m) => workerPrompt(task, plan, opts.feedback, opts.feedbackImages, repoCtx, repoDesc, m)
+        workerTurnPromptFor = (m) => workerPrompt(task, plan, opts.feedback, opts.feedbackImages, repoCtx, repoDesc, m)
       }
       imageRequests = plan.images
       planInstructions = plan.instructions
@@ -583,29 +796,56 @@ async function runPipeline(ctl: Control, taskId: string, opts: StartOptions): Pr
 
     let generatedSuffix = ''
     if (imageRequests.length && !opts.resolveConflicts) {
-      const imgTools = tools && supportsProjectTools(agents.imageGenerator.provider)
-      generatedSuffix = await generateImages(ctl, task, agents.imageGenerator, cwd, imageRequests, repoCtx, instructionsFor, { tools: imgTools }, tools)
+      generatedSuffix = await generateImages(ctl, task, agents.imageGenerator, cwd, imageRequests, repoCtx, (a, m) => instructionsFor(a, m, true), wantTools)
     }
 
-    const takeSteering = (): string => {
+    const takeSteering = (): SteeringMessage[] => {
       const msgs = ctl.steering.splice(0)
       images.push(...msgs.flatMap((m) => m.images).filter((p) => existsSync(p)))
-      return steeringPrompt(msgs)
+      return msgs
     }
     // Guidance sent during planning or image generation goes into the first worker prompt.
-    const initialSteering = ctl.steering.length ? `\n\n${takeSteering()}` : ''
-    const basePromptFor = promptFor
-    let workerPromptFor = basePromptFor
-      ? (m: PromptMode) => `${basePromptFor(m)}${generatedSuffix}${initialSteering}`
-      : undefined
-    if (!workerPromptFor) prompt = `${prompt}${generatedSuffix}${initialSteering}`
+    const initialSteeringMsgs = ctl.steering.length ? takeSteering() : []
+    const initialSteering = initialSteeringMsgs.length ? `\n\n${steeringPrompt(initialSteeringMsgs)}` : ''
+    const firstTurnFor = workerTurnPromptFor
+    workerTurnPromptFor = (m) => `${firstTurnFor(m)}${generatedSuffix}${initialSteering}`
 
+    const existingWorkNote = isWorkspace
+      ? 'Note: earlier changes may already exist in the workspace; inspect the files before continuing.'
+      : wasApplied
+        ? 'Note: earlier changes were already applied to main; this worktree is a fresh branch from main containing them.'
+        : 'Note: earlier work is committed in this worktree; inspect `git log` and `git diff` before continuing.'
+
+    const bootstrapFor = (m: PromptMode) =>
+      `${workerPrompt(
+        task,
+        planInstructions ? { tier: 'standard', workerIndex: 0, summary: '', instructions: planInstructions, images: [], question: '' } : null,
+        opts.feedback,
+        opts.feedbackImages,
+        repoCtx,
+        repoDesc,
+        m
+      )}${generatedSuffix}${initialSteering}`
+
+    let previousReview: ReviewContext | undefined
+    let lastReviewer: { agent: AgentConfig; sessionId: string; reusedCount: number } | null = null
+    let findings: string[] = []
     let fixes = 0
     for (;;) {
       if (!isWorkspace) await assertWorktree(repoPath, cwd, task.branch)
+      const currentTurnFor = workerTurnPromptFor
+      const isBootstrapTurn = workerIsBootstrap
       const ran = await runAgent(ctl, task, 'worker', worker, {
         cwd,
-        ...toolOptsFor(worker, workerPromptFor ?? prompt),
+        promptKind: 'worker',
+        launchProfile: 'worker',
+        wantProjectTools: wantTools,
+        promptFor: currentTurnFor,
+        freshPromptFor: (m) => isBootstrapTurn
+          ? currentTurnFor({ ...m, fresh: true, continuation: false })
+          : `${bootstrapFor({ ...m, fresh: true, continuation: false })}\n\n${existingWorkNote}\n\n${currentTurnFor({ ...m, fresh: true, continuation: false })}`,
+        systemAppendFor: (a, m) => instructionsFor(a, m, false),
+        webSearch: true,
         images,
         planInstructions,
         resumeSessionId: sessionId,
@@ -623,8 +863,9 @@ async function runPipeline(ctl: Control, taskId: string, opts: StartOptions): Pr
       }
 
       if (ran.interrupted || ctl.steering.length) {
-        workerPromptFor = undefined
-        prompt = takeSteering()
+        const msgs = takeSteering()
+        workerIsBootstrap = false
+        workerTurnPromptFor = (m) => steeringPrompt(msgs, m.continuation ? m.images : undefined)
         continue
       }
 
@@ -634,31 +875,102 @@ async function runPipeline(ctl: Control, taskId: string, opts: StartOptions): Pr
         return
       }
 
-      const summary = isWorkspace ? null : await diffSummary(repoPath, cwd)
-      if (summary && !summary.hasChanges) {
+      const captured = isWorkspace ? undefined : await captureReviewContext(repoPath, cwd, previousReview, findings)
+      if (captured && !captured.files.length) {
         finishWaiting(taskId, 'Worker finished without changing any files.')
         return
       }
-
+      const changedFiles = isWorkspace ? workspaceChangedFiles(res.finalText, project.path, repoCtx?.others ?? []) : undefined
       setStatus(taskId, `Reviewer · ${label(agents.reviewer)} is reviewing…`)
-      const diff = isWorkspace ? 'Workspace changes are already in place. Read the files directly; no git diff is available.' : await fullDiff(repoPath, cwd)
-      const revPromptFor = (m: PromptMode) =>
-        reviewerPrompt(task, diff, res.finalText, opts.feedback, wasApplied, opts.feedbackImages, repoCtx, repoDesc, m)
-      const review = parseReview(
-        (await runAgent(ctl, task, 'reviewer', agents.reviewer, {
-          cwd,
-          ...toolOptsFor(agents.reviewer, revPromptFor),
-          images,
-          planInstructions,
-          jsonSchema: REVIEW_SCHEMA as unknown as Record<string, unknown>,
-          readOnly: true
-        })).res
-      )
+
+      // T12: Reviewer reuse stays disabled by default (REVIEWER_REUSE_BY_PROVIDER is all false).
+      const reuseEnabled = opts.reviewerReuse ?? REVIEWER_REUSE_BY_PROVIDER[agents.reviewer.provider]
+      const tryReuseReviewer = !!captured && canReuseReviewer({
+        enabled: reuseEnabled,
+        reused: lastReviewer?.reusedCount ?? 0,
+        previous: lastReviewer?.agent,
+        current: agents.reviewer,
+        sessionId: lastReviewer?.sessionId,
+        workerSessionId: sessionId,
+        compatible: true,
+        validFixRange: !!captured.fix
+      })
+
+      const selectedRange: 'cumulative' | 'fix' = tryReuseReviewer ? 'fix' : 'cumulative'
+      const cumulativeInline = captured ? await reviewInlinePatch(captured, 'cumulative', INLINE_DIFF_THRESHOLD) : undefined
+      const fixInline = captured?.fix && tryReuseReviewer
+        ? await reviewInlinePatch(captured, 'fix', INLINE_DIFF_THRESHOLD)
+        : undefined
+
+      const workspaceDiffNote = `Workspace files reported by worker (validated paths; not proof of complete change discovery): ${JSON.stringify(changedFiles)}. Read them directly against request and worker report; no Git baseline exists.`
+      const freshReviewFor = (m: PromptMode) => {
+        if (!isWorkspace && !cumulativeInline?.inline && !m.review) {
+          throw new Error('Review context could not be delivered: neither inline patch nor review retrieval was prepared.')
+        }
+        return reviewerPrompt(
+          task,
+          isWorkspace ? workspaceDiffNote : (cumulativeInline?.inline ? cumulativeInline.patch : ''),
+          res.finalText,
+          opts.feedback,
+          wasApplied,
+          opts.feedbackImages,
+          repoCtx,
+          repoDesc,
+          m
+        )
+      }
+      const fixReviewFor = (m: PromptMode) =>
+        m.continuation && captured?.fix
+          ? reviewerFixPrompt({
+              fixRange: captured.fix,
+              cumulativeRange: captured.cumulative,
+              workerSummary: res.finalText,
+              outstandingFindings: findings,
+              delivery: m.review ?? (fixInline?.inline ? fixInline.patch : '')
+            })
+          : freshReviewFor(m)
+
+      const reviewed = await runAgent(ctl, task, 'reviewer', agents.reviewer, {
+        cwd,
+        promptKind: 'reviewer',
+        launchProfile: 'read-only',
+        wantProjectTools: wantTools,
+        promptFor: tryReuseReviewer ? fixReviewFor : freshReviewFor,
+        freshPromptFor: freshReviewFor,
+        systemAppendFor: (a, m) => instructionsFor(a, m, false),
+        webSearch: true,
+        reviewContext: captured,
+        reviewInline: cumulativeInline,
+        reviewFixInline: fixInline,
+        reviewRange: selectedRange,
+        resumeSessionId: tryReuseReviewer ? lastReviewer!.sessionId : null,
+        images,
+        planInstructions,
+        repoCtx,
+        repoDesc,
+        jsonSchema: REVIEW_SCHEMA as unknown as Record<string, unknown>,
+        readOnly: true
+      })
+      const review = parseReview(reviewed.res)
+      if (captured) await validateReviewContext(captured)
+      previousReview = captured
+      if (reviewed.res.sessionId && reviewed.res.sessionId !== sessionId) {
+        if (reviewed.resumed && lastReviewer && lastReviewer.sessionId === reviewed.res.sessionId) {
+          lastReviewer = { agent: reviewed.agent, sessionId: reviewed.res.sessionId, reusedCount: lastReviewer.reusedCount + 1 }
+        } else {
+          lastReviewer = { agent: reviewed.agent, sessionId: reviewed.res.sessionId, reusedCount: 0 }
+        }
+      } else {
+        lastReviewer = null
+      }
+      findings = review.comments
       if (ctl.steering.length) {
         const changes = review.verdict === 'changes' && fixes < maxReviewRounds
         if (changes) fixes++
-        workerPromptFor = undefined
-        prompt = `${changes ? `${fixPrompt(review)}\n\n` : ''}${takeSteering()}`
+        const msgs = takeSteering()
+        workerIsBootstrap = false
+        workerTurnPromptFor = (m) =>
+          `${changes ? `${fixPrompt(review)}\n\n` : ''}${steeringPrompt(msgs, m.continuation ? m.images : undefined)}`
         continue
       }
       if (review.verdict === 'approve') {
@@ -672,8 +984,8 @@ async function runPipeline(ctl: Control, taskId: string, opts: StartOptions): Pr
         return
       }
       fixes++
-      workerPromptFor = undefined
-      prompt = fixPrompt(review)
+      workerIsBootstrap = false
+      workerTurnPromptFor = (m) => fixPrompt(review, m.continuation ? (m.images ?? []) : [])
     }
   } catch (e) {
     if (e instanceof CancelledError || ctl.cancelled) {
@@ -689,9 +1001,9 @@ async function runPipeline(ctl: Control, taskId: string, opts: StartOptions): Pr
 async function runPlanPipeline(ctl: Control, task: Task, project: Project, opts: StartOptions, images: string[]): Promise<void> {
   const ctx = await loadProjectContext(project.path, { withRepos: true, scanDepth: repoScanDepth(project.settings) })
   const repos = (ctx.repos ?? []).filter((path) => !(project.settings.hiddenRepos ?? []).includes(path))
-  const tools = projectToolsEnabled(project)
-  const instructionsFor = (a: AgentConfig) =>
-    tools && supportsProjectTools(a.provider) ? toolsInstructions(ctx.isGitRepo) : projectInstructions(a.provider, ctx, project.path)
+  const wantTools = projectToolsEnabled(project)
+  const instructionsFor = (a: AgentConfig, mode: PromptMode) =>
+    mode.tools ? toolsInstructions(ctx.isGitRepo, { includeContract: false }) : projectInstructions(a.provider, ctx, project.path)
   let existingPlan: string | undefined
   if (task.documentPath) {
     try { existingPlan = readDocument(project, task.documentPath, [task]) } catch (error) {
@@ -709,21 +1021,19 @@ async function runPlanPipeline(ctl: Control, task: Task, project: Project, opts:
       feedbackImages = [...feedbackImages, ...steering.flatMap((m) => m.images)]
       images.push(...steering.flatMap((m) => m.images).filter((p) => existsSync(p)))
     }
-    const planTools = tools && supportsProjectTools(planner.provider)
     const planPromptFor = (m: PromptMode) =>
       planPrompt(task, { repos, repoDescriptions: project.settings.repoDescriptions, existingPlan, documentPath: task.documentPath, revising, createdTasks: repo.listTasks(task.projectId).filter((t) => t.parentId === task.id).map((t) => t.title), feedback, feedbackImages, tools: !!m.tools })
     const ran = await runAgent(ctl, task, 'orchestrator', planner, {
       cwd: project.path,
-      prompt: planPromptFor({ tools: planTools }),
+      promptKind: 'planner',
+      launchProfile: 'read-only',
+      wantProjectTools: wantTools,
       promptFor: planPromptFor,
+      freshPromptFor: planPromptFor,
+      systemAppendFor: instructionsFor,
       images,
       readOnly: true,
       webSearch: true,
-      projectTools: tools,
-      promptMode: { tools: planTools },
-      ...(planTools ? { skipProjectDocs: true } : {}),
-      systemAppend: instructionsFor(planner),
-      systemAppendFor: instructionsFor,
       note: feedback ? `You: ${feedback}` : undefined
     })
     planner = ran.agent
@@ -779,25 +1089,23 @@ async function dispatchTask(
   }
   if (!plan) {
     const rootCtx = await loadProjectContext(project.path)
-    const tools = projectToolsEnabled(project)
-    const dispatchTools = tools && supportsProjectTools(agents.orchestrator.provider)
-    const instructionsFor = (a: AgentConfig) =>
-      tools && supportsProjectTools(a.provider) ? toolsInstructions(rootCtx.isGitRepo) : projectInstructions(a.provider, rootCtx, project.path)
+    const wantTools = projectToolsEnabled(project)
+    const instructionsFor = (a: AgentConfig, mode: PromptMode) =>
+      mode.tools ? toolsInstructions(rootCtx.isGitRepo, { includeContract: false }) : projectInstructions(a.provider, rootCtx, project.path)
     const overviews = await describeRepos(project.path, repos)
     const dispatchPromptFor = (m: PromptMode) =>
       dispatchPrompt(task, overviews, workers, [previousFailure, opts.feedback].filter(Boolean).join('\n\n'), opts.feedbackImages, project.settings.repoDescriptions, m)
     setStatus(task.id, `Orchestrator · ${label(agents.orchestrator)} is choosing repositories…`)
     const { res } = await runAgent(ctl, task, 'orchestrator', agents.orchestrator, {
       cwd: project.path,
-      prompt: dispatchPromptFor({ tools: dispatchTools }),
+      promptKind: 'dispatcher',
+      launchProfile: 'read-only',
+      wantProjectTools: wantTools,
       promptFor: dispatchPromptFor,
+      freshPromptFor: dispatchPromptFor,
+      systemAppendFor: instructionsFor,
       images,
       webSearch: true,
-      projectTools: tools,
-      promptMode: { tools: dispatchTools },
-      ...(dispatchTools ? { skipProjectDocs: true } : {}),
-      systemAppend: instructionsFor(agents.orchestrator),
-      systemAppendFor: instructionsFor,
       jsonSchema: dispatchSchema(),
       readOnly: true
     })
@@ -888,9 +1196,8 @@ async function generateImages(
   cwd: string,
   requests: ImageRequest[],
   ctx: RepoContext | null,
-  instructionsFor: (a: AgentConfig) => string,
-  mode: PromptMode = {},
-  projectTools = !!mode.tools
+  instructionsFor: (a: AgentConfig, mode: PromptMode) => string,
+  wantProjectTools: boolean
 ): Promise<string> {
   const note = (text: string) => {
     const run = repo.listRuns(task.id).at(-1)
@@ -912,16 +1219,18 @@ async function generateImages(
         const project = repo.getProject(task.projectId)
         await assertWorktree(repoRoot(project.path, task.repo), cwd, task.branch)
       }
+      const imgPromptFor = () => imageGeneratorPrompt(task, pending, ctx)
       await runAgent(ctl, task, 'imageGenerator', agent, {
         cwd,
-        prompt: imageGeneratorPrompt(task, pending, ctx),
-        systemAppend: instructionsFor(agent),
+        promptKind: 'imageGenerator',
+        launchProfile: 'image',
+        wantProjectTools,
+        promptFor: imgPromptFor,
+        freshPromptFor: imgPromptFor,
         systemAppendFor: instructionsFor,
         readOnly: false,
         imageGeneration: true,
-        projectTools,
-        promptMode: mode,
-        ...(mode.tools ? { skipProjectDocs: true } : {})
+        repoCtx: ctx
       })
     } catch (error) {
       if (error instanceof CancelledError || ctl.cancelled) throw error
@@ -984,12 +1293,25 @@ export function parsePlan(res: Pick<AgentResult, 'structured' | 'finalText'>): O
   return { tier, workerIndex: Number(s.workerIndex ?? -1), summary: s.summary ?? '', instructions: s.instructions, images: parseImageRequests(s.images), question: '' }
 }
 
-function parseReview(res: AgentResult): ReviewResult {
-  const s = (res.structured ?? tryJson(res.finalText)) as Partial<ReviewResult> | null
-  if (!s || (s.verdict !== 'approve' && s.verdict !== 'changes')) {
-    return { verdict: 'approve', summary: res.finalText.slice(0, 300) || 'No structured review', comments: [] }
+export function parseReview(res: Pick<AgentResult, 'structured' | 'finalText'>): ReviewResult {
+  let value = res.structured
+  if (value == null) {
+    try { value = JSON.parse(res.finalText) } catch { /* report contract below */ }
   }
-  return { verdict: s.verdict, summary: s.summary ?? '', comments: Array.isArray(s.comments) ? s.comments.map(String) : [] }
+  const s = value as Partial<ReviewResult> | null
+  if (
+    !s ||
+    typeof s !== 'object' ||
+    Array.isArray(s) ||
+    (s.verdict !== 'approve' && s.verdict !== 'changes') ||
+    typeof s.summary !== 'string' ||
+    !Array.isArray(s.comments) ||
+    s.comments.some((c) => typeof c !== 'string') ||
+    (s.verdict === 'changes' && (!s.comments.length || s.comments.some((c) => !c.trim())))
+  ) {
+    throw new Error('Invalid review: expected verdict (approve|changes), string summary and string[] comments; changes requires actionable nonempty comments. Worker files and commits were kept. Retry review after correcting the reviewer output.')
+  }
+  return { verdict: s.verdict, summary: s.summary, comments: s.comments }
 }
 
 function tryJson(text: string): unknown {

@@ -1,5 +1,5 @@
-import { execFile } from 'node:child_process'
-import { appendFileSync, existsSync, mkdirSync, readFileSync, realpathSync, statSync } from 'node:fs'
+import { execFile, spawn } from 'node:child_process'
+import { appendFileSync, createWriteStream, existsSync, mkdirSync, readFileSync, realpathSync, statSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { promisify } from 'node:util'
 import type { ApplyResult, CopyResult, DiffSummary } from '@shared/types'
@@ -413,4 +413,152 @@ export async function removeWorktree(repo: string, worktree: string | null, bran
   }
   await git(repo, ['worktree', 'prune']).catch(() => {})
   if (deleteBranch && branch) await git(repo, ['branch', '-D', branch]).catch(() => {})
+}
+
+const REVIEW_COMMIT_RE = /^[a-f0-9]{40,64}$/
+
+/** Read-only Git output without execFile's 64 MiB maxBuffer. Nonzero exits or signals reject visibly. */
+export async function reviewGit(cwd: string, args: string[]): Promise<string> {
+  return new Promise((resolveOutput, reject) => {
+    const proc = spawn('git', ['--literal-pathspecs', '-c', 'core.quotePath=false', ...args], {
+      cwd,
+      env: { ...process.env, GIT_TERMINAL_PROMPT: '0', GIT_OPTIONAL_LOCKS: '0' },
+      stdio: ['ignore', 'pipe', 'pipe']
+    })
+    const chunks: Buffer[] = []
+    const errors: Buffer[] = []
+    let settled = false
+    const fail = (err: Error) => {
+      if (settled) return
+      settled = true
+      reject(err)
+    }
+    proc.stdout.on('data', (chunk: Buffer) => chunks.push(chunk))
+    proc.stderr.on('data', (chunk: Buffer) => errors.push(chunk))
+    proc.on('error', fail)
+    proc.stdout.on('error', fail)
+    proc.stderr.on('error', fail)
+    proc.on('close', (code, signal) => {
+      if (settled) return
+      settled = true
+      if (code === 0 && !signal) {
+        resolveOutput(Buffer.concat(chunks).toString('utf8'))
+      } else {
+        const stderr = Buffer.concat(errors).toString('utf8').trim()
+        reject(new GitError(`Read-only review Git failed (${code ?? signal}): ${stderr}`, '', stderr))
+      }
+    })
+  })
+}
+
+/**
+ * Streams read-only Git stdout up to `maxChars`; returns the complete string when within budget,
+ * or `{ exceeds: true }` without retaining the full output in memory when it surpasses the bound.
+ * Always waits for Git to exit cleanly so incomplete/failed Git execution fails visibly.
+ */
+export async function reviewGitUpTo(
+  cwd: string,
+  args: string[],
+  maxChars: number
+): Promise<{ exceeds: false; output: string } | { exceeds: true; totalChars: number }> {
+  return new Promise((resolveOutput, reject) => {
+    const proc = spawn('git', ['--literal-pathspecs', '-c', 'core.quotePath=false', ...args], {
+      cwd,
+      env: { ...process.env, GIT_TERMINAL_PROMPT: '0', GIT_OPTIONAL_LOCKS: '0' },
+      stdio: ['ignore', 'pipe', 'pipe']
+    })
+    const errors: Buffer[] = []
+    let output = ''
+    let totalChars = 0
+    let exceeds = false
+    let settled = false
+    const fail = (err: Error) => {
+      if (settled) return
+      settled = true
+      reject(err)
+    }
+    proc.stdout.setEncoding('utf8')
+    proc.stdout.on('data', (chunk: string) => {
+      totalChars += chunk.length
+      if (!exceeds) {
+        if (totalChars > maxChars) {
+          exceeds = true
+          output = ''
+        } else {
+          output += chunk
+        }
+      }
+    })
+    proc.stderr.on('data', (chunk: Buffer) => errors.push(chunk))
+    proc.on('error', fail)
+    proc.stdout.on('error', fail)
+    proc.stderr.on('error', fail)
+    proc.on('close', (code, signal) => {
+      if (settled) return
+      settled = true
+      if (code === 0 && !signal) {
+        resolveOutput(exceeds ? { exceeds: true, totalChars } : { exceeds: false, output })
+      } else {
+        const stderr = Buffer.concat(errors).toString('utf8').trim()
+        reject(new GitError(`Read-only review Git failed (${code ?? signal}): ${stderr}`, '', stderr))
+      }
+    })
+  })
+}
+
+/** Streams read-only Git stdout directly onto disk (appending to a private file) without loading huge patches in memory. */
+export async function reviewGitToFile(cwd: string, args: string[], filePath: string, flags: 'a' | 'w' = 'a'): Promise<void> {
+  return new Promise((resolveDone, reject) => {
+    const proc = spawn('git', ['--literal-pathspecs', '-c', 'core.quotePath=false', ...args], {
+      cwd,
+      env: { ...process.env, GIT_TERMINAL_PROMPT: '0', GIT_OPTIONAL_LOCKS: '0' },
+      stdio: ['ignore', 'pipe', 'pipe']
+    })
+    const out = createWriteStream(filePath, { flags, mode: 0o600 })
+    const errors: Buffer[] = []
+    let gitDone = false
+    let streamDone = false
+    let gitCode: number | null = null
+    let gitSignal: NodeJS.Signals | null = null
+    let settled = false
+    const fail = (err: Error) => {
+      if (settled) return
+      settled = true
+      try { proc.kill() } catch { /* ignore */ }
+      out.destroy()
+      reject(err)
+    }
+    const maybeFinish = () => {
+      if (settled || !gitDone || !streamDone) return
+      settled = true
+      if (gitCode === 0 && !gitSignal) resolveDone()
+      else {
+        const stderr = Buffer.concat(errors).toString('utf8').trim()
+        reject(new GitError(`Read-only review Git failed (${gitCode ?? gitSignal}): ${stderr}`, '', stderr))
+      }
+    }
+    proc.stdout.pipe(out)
+    proc.stderr.on('data', (chunk: Buffer) => errors.push(chunk))
+    proc.on('error', fail)
+    proc.stdout.on('error', fail)
+    proc.stderr.on('error', fail)
+    out.on('error', fail)
+    out.on('finish', () => { streamDone = true; maybeFinish() })
+    proc.on('close', (code, signal) => { gitDone = true; gitCode = code; gitSignal = signal; maybeFinish() })
+  })
+}
+
+/**
+ * Resolves immutable commit IDs for review using the merge base between the worktree HEAD and
+ * the main checkout's current branch (preserving existing semantics without assuming branch name "main").
+ * Strictly read-only: never stages or mutates the index or worktree.
+ */
+export async function reviewRange(repo: string, cwd: string): Promise<{ baseCommit: string; headCommit: string }> {
+  const headCommit = (await reviewGit(cwd, ['rev-parse', '--verify', 'HEAD^{commit}'])).trim()
+  const mainCommit = (await reviewGit(repo, ['rev-parse', '--verify', 'HEAD^{commit}'])).trim()
+  const baseCommit = (await reviewGit(cwd, ['merge-base', headCommit, mainCommit])).trim()
+  if (!REVIEW_COMMIT_RE.test(headCommit) || !REVIEW_COMMIT_RE.test(baseCommit)) {
+    throw new GitError(`Could not resolve immutable review commits in ${cwd}`)
+  }
+  return { baseCommit, headCommit }
 }

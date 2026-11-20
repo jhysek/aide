@@ -15,9 +15,11 @@ export const claudeAdapter: AgentAdapter = {
     const mcp = claudeMcpConfig(opts.mcpServers ?? [])
     if (mcp.file) args.push('--mcp-config', mcp.file)
     if (opts.readOnly) {
-      const tools = opts.webSearch ? 'Read,Grep,Glob,WebSearch,WebFetch' : 'Read,Grep,Glob'
+      const isTitle = opts.profile === 'title'
+      const tools = isTitle ? '' : opts.webSearch ? 'Read,Grep,Glob,WebSearch,WebFetch' : 'Read,Grep,Glob'
       args.push('--tools', tools, '--permission-mode', 'dontAsk')
-      const allowed = [...(opts.webSearch ? [tools] : []), ...(opts.mcpServers ?? []).map((s) => `mcp__${s.name}`)]
+      if (isTitle) args.push('--disable-slash-commands', '--no-session-persistence')
+      const allowed = [...(!isTitle && opts.webSearch ? [tools] : []), ...(opts.mcpServers ?? []).map((s) => `mcp__${s.name}`)]
       if (allowed.length) args.push('--allowedTools', allowed.join(','))
     } else {
       // Workers edit a task worktree or workspace files. Auto mode lets them edit and run commands
@@ -29,8 +31,11 @@ export const claudeAdapter: AgentAdapter = {
     }
     if (opts.systemAppend) args.push('--append-system-prompt', opts.systemAppend)
     if (opts.jsonSchema) args.push('--json-schema', JSON.stringify(opts.jsonSchema))
-    // Let the Read tool open the attached images, which live outside the worktree.
-    for (const dir of new Set((opts.images ?? []).map((p) => dirname(p)))) args.push('--add-dir', dir)
+    // Let the Read tool open attached images, previously delivered image paths, and private reference packets.
+    const readableDirs = new Set(
+      [...(opts.images ?? []), ...(opts.readablePaths ?? []), ...(opts.referenceFiles ?? [])].map((p) => dirname(p))
+    )
+    for (const dir of readableDirs) args.push('--add-dir', dir)
     if (opts.resumeSessionId?.startsWith('openrouter:')) throw Error('Cannot resume an OpenRouter session with a subscription adapter.')
     if (opts.resumeSessionId) args.push('--resume', opts.resumeSessionId)
 

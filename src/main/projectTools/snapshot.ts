@@ -1,8 +1,8 @@
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import type { AgentEvent, Project, Task } from '@shared/types'
-import type { ProjectToolsContext, ProjectToolsHistoryEntry, ProjectToolsTask } from '@shared/projectTools'
+import type { AgentEvent, AgentRole, Project, Task } from '@shared/types'
+import type { ProjectToolsContext, ProjectToolsHistoryEntry, ProjectToolsTask, ReviewContext } from '@shared/projectTools'
 import { getRepoDescription } from '@shared/repoDescriptions'
 import { repoScanDepth } from '@shared/types'
 import { describeRepos, taskTargets } from '../git/repos'
@@ -42,8 +42,13 @@ function parseJson(text: string): Record<string, unknown> | null {
 
 /** One short entry per earlier run: its final answer, or the reviewer's verdict and comments. */
 export function runHistory(taskId: string): ProjectToolsHistoryEntry[] {
-  const runs = repo.listRuns(taskId).filter((r) => r.status !== 'running').slice(-HISTORY_ENTRIES)
-  return runs.flatMap((run): ProjectToolsHistoryEntry[] => {
+  return runHistorySummary(taskId).entries
+}
+
+export function runHistorySummary(taskId: string): { entries: ProjectToolsHistoryEntry[]; totalCompleted: number } {
+  const completed = repo.listRuns(taskId).filter((r) => r.status !== 'running')
+  const runs = completed.slice(-HISTORY_ENTRIES)
+  const entries = runs.flatMap((run): ProjectToolsHistoryEntry[] => {
     const events = repo.listRunEvents(run.id).map((e) => e.event as AgentEvent)
     const find = (pick: (e: AgentEvent) => string | null) => {
       for (let i = events.length - 1; i >= 0; i--) { const v = pick(events[i]); if (v?.trim()) return v }
@@ -68,6 +73,7 @@ export function runHistory(taskId: string): ProjectToolsHistoryEntry[] {
     }
     return entry.summary || entry.comments?.length ? [entry] : []
   })
+  return { entries, totalCompleted: completed.length }
 }
 
 export interface SnapshotOptions {
@@ -76,6 +82,10 @@ export interface SnapshotOptions {
   currentRepo: string | null
   task?: Task | null
   planInstructions?: string
+  /** Trusted role assigned by the main process; required for conditional reviewer tools. */
+  role?: AgentRole
+  /** Trusted captured review context; only attached for reviewer runs. */
+  review?: ReviewContext
 }
 
 /** Collects what the tools may serve for one run. No secrets: settings are copied field by field. */
@@ -83,7 +93,7 @@ export async function buildProjectToolsContext(project: Project, opts: SnapshotO
   const settings = project.settings
   const hidden = settings.hiddenRepos ?? []
   const isGitRepo = await isRepositoryRoot(project.path)
-  const targets = await taskTargets(project.path, { hidden, depth: repoScanDepth(settings) }).catch(() => null)
+  const targets = isGitRepo ? null : await taskTargets(project.path, { hidden, depth: repoScanDepth(settings) }).catch(() => null)
   const paths = isGitRepo ? ['.'] : targets?.kind === 'multi' ? targets.repos : []
   const overviews = await describeRepos(project.path, paths).catch(() => [])
   let task: ProjectToolsTask | undefined
@@ -92,16 +102,24 @@ export async function buildProjectToolsContext(project: Project, opts: SnapshotO
     let parent: Task | null = null
     if (t.parentId) { try { parent = repo.getTask(t.parentId) } catch { parent = null } }
     let history: ProjectToolsHistoryEntry[] = []
-    try { history = runHistory(t.id) } catch { history = [] }
+    let totalHistoryCount = 0
+    try {
+      const summary = runHistorySummary(t.id)
+      history = summary.entries
+      totalHistoryCount = summary.totalCompleted
+    } catch { history = []; totalHistoryCount = 0 }
     task = {
       id: t.id, title: t.title, description: t.description,
       attachments: (t.attachments ?? []).map((a) => a.path),
       ...(parent ? { parentTitle: parent.title, parentDescription: parent.description } : {}),
       ...(opts.planInstructions?.trim() ? { planInstructions: opts.planInstructions } : {}),
-      history
+      history,
+      ...(totalHistoryCount > 0 ? { totalHistoryCount } : {})
     }
   }
   return {
+    ...(opts.role ? { role: opts.role } : {}),
+    ...(opts.role === 'reviewer' && opts.review ? { review: opts.review } : {}),
     projectName: project.name,
     projectPath: project.path,
     isGitRepo,

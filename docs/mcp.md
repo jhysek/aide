@@ -21,8 +21,8 @@ servers that return SSE response bodies. Local stdio servers are configured with
 command, one argument per line, and an optional JSON environment object. These
 arguments and environment values are configuration, so use only non-secret values.
 Stdio servers are launched by the agent CLI; test them in an agent run. Legacy SSE
-servers work with Claude Code. Codex and Antigravity CLI (`agy`) support Streamable HTTP and stdio;
-legacy SSE is skipped with a message suggesting the server's HTTP endpoint.
+servers work with Claude Code. Codex supports Streamable HTTP and stdio;
+legacy SSE is skipped with a message suggesting the server's HTTP endpoint. Antigravity CLI (`agy`) does not support per-run MCP injection and uses its own configured MCP servers instead (see below).
 
 Servers can be enabled for all projects by default. **Project settings → MCP
 servers** overrides those defaults for that project; **Use global defaults** removes

@@ -8,6 +8,24 @@ import type { AgentResult, AgentRunOptions } from '../src/main/agents/types'
 vi.mock('../src/main/events', () => ({ emit: { taskChanged: vi.fn(), chatChanged: vi.fn() } }))
 vi.mock('../src/main/orchestration/context', () => ({ loadProjectContext: vi.fn(), projectInstructions: vi.fn(() => 'Project instructions') }))
 vi.mock('../src/main/agents/registry', () => ({ getAdapter: vi.fn() }))
+vi.mock('../src/main/projectTools/script', () => ({ projectToolsScript: vi.fn(() => '/app/out/main/projectTools.js') }))
+vi.mock('../src/main/projectTools/snapshot', async (orig) => {
+  const actual = await orig<typeof import('../src/main/projectTools/snapshot')>()
+  return {
+    ...actual,
+    buildProjectToolsContext: vi.fn(async (proj: Project, opts: { cwd: string; currentRepo: string | null }) => ({
+      projectName: proj.name,
+      projectPath: proj.path,
+      isGitRepo: opts.currentRepo === '.',
+      kind: 'single' as const,
+      repos: [],
+      hiddenRepos: [],
+      currentRepo: opts.currentRepo,
+      cwd: opts.cwd
+    })),
+    writeProjectToolsContext: vi.fn(actual.writeProjectToolsContext)
+  }
+})
 
 import { saveServer } from '../src/main/mcp/registry'
 import { setGlobalRoleDefaults } from '../src/main/agents/workers'
@@ -16,6 +34,7 @@ import * as repo from '../src/main/repo'
 import { emit } from '../src/main/events'
 import { getAdapter } from '../src/main/agents/registry'
 import { loadProjectContext } from '../src/main/orchestration/context'
+import { writeProjectToolsContext } from '../src/main/projectTools/snapshot'
 import { cancelAllChats, cancelChat, chatHistory, sendChat } from '../src/main/chat/service'
 import { buildChatPrompt, CHAT_REPLY_LIMIT, chatHistoryForPrompt, validateChatResponse } from '../src/main/chat/prompt'
 import { WORKSPACE_GIT_WARNING, WORKSPACE_RULE } from '../src/main/orchestration/workspace'
@@ -26,7 +45,7 @@ function deferred<T>() {
   const promise = new Promise<T>((yes, no) => { resolve = yes; reject = no })
   return { promise, resolve, reject }
 }
-const tick = () => new Promise<void>((resolve) => setImmediate(resolve))
+const tick = () => new Promise<void>((resolve) => setTimeout(resolve, 10))
 const success = (structured: unknown): AgentResult => ({ exitCode: 0, sessionId: 'session', finalText: '', structured, isError: false, cancelled: false })
 let dir: string
 let project: Project
@@ -57,8 +76,9 @@ describe('project chat lifecycle and persistence', () => {
     saveServer({ id: '', name: 'workers', transport: 'http', url: 'https://workers.example/mcp', auth: { kind: 'none' }, enabledByDefault: true, allowReadOnlyRoles: false })
     sendChat(project.id, 'Look up the docs')
     await tick()
-    expect(calls[0].opts.mcpServers?.map((server) => server.name)).toEqual(['docs'])
-    expect(chatHistory(project.id).messages.at(-1)?.activity).toContainEqual(expect.objectContaining({ text: 'MCP servers: docs.' }))
+    expect(calls[0].opts.mcpServers?.map((server) => server.name)).toContain('docs')
+    expect(calls[0].opts.mcpServers?.map((server) => server.name)).not.toContain('workers')
+    expect(chatHistory(project.id).messages.at(-1)?.activity).toContainEqual(expect.objectContaining({ text: expect.stringContaining('docs') }))
     calls[0].result.resolve(success({ reply: 'Found them', tasks: [] }))
     await tick()
   })
@@ -185,6 +205,24 @@ describe('project chat lifecycle and persistence', () => {
     expect(skipProjectDocs).toBe(true)
     calls[0].result.resolve(success({ reply: 'Like this', tasks: [] }))
     await tick()
+  })
+
+  it('restores inline/native project context when snapshot creation fails without altering task authorization', async () => {
+    vi.mocked(writeProjectToolsContext).mockImplementationOnce(() => {
+      throw new Error('snapshot write failed')
+    })
+    vi.mocked(loadProjectContext).mockResolvedValue({ claudeMd: 'CLAUDE BODY', agentsMd: 'AGENTS BODY', isGitRepo: true })
+    sendChat(project.id, 'Explain repo layout')
+    await tick()
+    expect(calls[0].opts.skipProjectDocs).toBeUndefined()
+    expect(calls[0].opts.systemAppend).toBe('Project instructions')
+    expect(calls[0].opts.prompt).not.toContain('aide_project')
+    expect(chatHistory(project.id).messages.at(-1)?.activity).toContainEqual(
+      expect.objectContaining({ text: expect.stringContaining('Built-in project tools unavailable') })
+    )
+    calls[0].result.resolve(success({ reply: 'Explained', tasks: [] }))
+    await tick()
+    expect(repo.listTasks(project.id)).toEqual([])
   })
 
   it('creates normal Backlog tasks once, only from the validated final result', async () => {

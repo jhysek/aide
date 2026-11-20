@@ -12,6 +12,10 @@ import {
   diffSummary,
   mergeMainIntoWorktree,
   removeWorktree,
+  reviewGit,
+  reviewGitToFile,
+  reviewGitUpTo,
+  reviewRange,
   validateWorktree
 } from '../src/main/git/worktrees'
 
@@ -229,5 +233,36 @@ describe('worktrees', () => {
     sh(plain, 'init', '-q')
     await expect(createWorktree(plain, 't', 'x')).rejects.toThrow(/no commits/)
     rmSync(plain, { recursive: true, force: true })
+  })
+
+  it('read-only review helpers leave index and untracked files untouched while diffSummary keeps working', async () => {
+    const wt = await createWorktree(repo, 'task-ro', 'Read only helpers')
+    writeFileSync(join(wt.path, 'committed.txt'), 'line\n'.repeat(100))
+    await commitAll(wt.path, 'worker commit')
+    writeFileSync(join(wt.path, 'untracked.txt'), 'untracked\n')
+
+    const statusBefore = sh(wt.path, 'status', '--porcelain=v1', '--untracked-files=all')
+    const range = await reviewRange(repo, wt.path)
+    expect(range.baseCommit).toBe(sh(repo, 'rev-parse', 'HEAD'))
+    expect(range.headCommit).toBe(sh(wt.path, 'rev-parse', 'HEAD'))
+    const raw = await reviewGit(wt.path, ['diff', '--raw', '-z', range.baseCommit, range.headCommit, '--'])
+    expect(raw).toContain('committed.txt')
+    expect(raw).not.toContain('untracked.txt')
+    const bounded = await reviewGitUpTo(wt.path, ['diff', '--patch', range.baseCommit, range.headCommit, '--'], 120)
+    expect(bounded.exceeds).toBe(true)
+    const outFile = join(wt.path, '.git-packet-tmp')
+    const outDir = mkdtempSync(join(tmpdir(), 'aide-wt-pkt-'))
+    try {
+      await reviewGitToFile(wt.path, ['diff', '--patch', range.baseCommit, range.headCommit, '--'], join(outDir, 'p.txt'))
+      expect(readFileSync(join(outDir, 'p.txt'), 'utf8')).toContain('committed.txt')
+    } finally {
+      rmSync(outDir, { recursive: true, force: true })
+    }
+    expect(existsSync(outFile)).toBe(false)
+    expect(sh(wt.path, 'status', '--porcelain=v1', '--untracked-files=all')).toBe(statusBefore)
+
+    // Existing diffSummary continues staging for UI diff view.
+    const summary = await diffSummary(repo, wt.path)
+    expect(summary.files.map((f) => f.path)).toContain('untracked.txt')
   })
 })

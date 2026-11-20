@@ -1,5 +1,17 @@
-import { describe, expect, it } from 'vitest'
-import { fallbackTitle, isBlankTitle, sanitizeTitle } from '../src/main/orchestration/titleText'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+
+vi.mock('../src/main/agents/registry', () => ({ getAdapter: vi.fn() }))
+vi.mock('../src/main/events', () => ({ emit: { taskChanged: vi.fn(), taskRemoved: vi.fn(), runChanged: vi.fn(), runEvent: vi.fn(), chatChanged: vi.fn() } }))
+
+import { getDb, initDb } from '../src/main/db'
+import * as repo from '../src/main/repo'
+import { getAdapter } from '../src/main/agents/registry'
+import { awaitTitle, fallbackTitle, generateTitle } from '../src/main/orchestration/titles'
+import { isBlankTitle, sanitizeTitle } from '../src/main/orchestration/titleText'
+import type { AgentRunOptions } from '../src/main/agents/types'
 
 describe('isBlankTitle', () => {
   it('recognizes empty and whitespace-only titles', () => {
@@ -34,5 +46,70 @@ describe('fallbackTitle', () => {
 describe('sanitizeTitle', () => {
   it('strips quotes and trailing period', () => {
     expect(sanitizeTitle('  "Add   dark mode."  ')).toBe('Add dark mode')
+  })
+})
+
+describe('title launch profile and lifecycle', () => {
+  let dir: string
+  afterEach(() => {
+    try { getDb().$client.close() } catch { /* ignore */ }
+    if (dir) rmSync(dir, { recursive: true, force: true })
+  })
+
+  it('launches with minimal title profile, supports fallback, and preserves user-edited titles', async () => {
+    dir = mkdtempSync(join(tmpdir(), 'aide-titles-'))
+    initDb(dir)
+    const project = repo.createProject('P', dir)
+    const desc = 'Add audit logging for user sign-in events'
+    const task = repo.createTask({ projectId: project.id, title: fallbackTitle(desc), description: desc })
+    const userTask = repo.createTask({ projectId: project.id, title: fallbackTitle(desc), description: desc })
+
+    const calls: { provider: string; opts: AgentRunOptions }[] = []
+    vi.mocked(getAdapter).mockImplementation((provider) => ({
+      provider,
+      run(opts) {
+        calls.push({ provider, opts })
+        if (calls.length === 1) {
+          return {
+            cancel: vi.fn(),
+            result: Promise.resolve({ isError: true, cancelled: false, exitCode: 1, finalText: '', structured: null, sessionId: null, errorMessage: 'usage limit reached' })
+          }
+        }
+        return {
+          cancel: vi.fn(),
+          result: Promise.resolve({ isError: false, cancelled: false, exitCode: 0, finalText: '', structured: { title: 'Add sign-in audit logging' }, sessionId: null })
+        }
+      }
+    }))
+
+    generateTitle(task.id)
+    await awaitTitle(task.id)
+    expect(calls.length).toBe(2)
+    for (const c of calls) {
+      expect(c.opts).toMatchObject({
+        profile: 'title',
+        readOnly: true,
+        webSearch: false,
+        skipProjectDocs: true,
+        codexApps: false
+      })
+      expect(c.opts.mcpServers).toBeUndefined()
+    }
+    expect(repo.getTask(task.id).title).toBe('Add sign-in audit logging')
+
+    // User edits title while generation is in flight -> generated title must not overwrite it.
+    vi.mocked(getAdapter).mockImplementation((provider) => ({
+      provider,
+      run() {
+        repo.updateTask(userTask.id, { title: 'Custom user title' })
+        return {
+          cancel: vi.fn(),
+          result: Promise.resolve({ isError: false, cancelled: false, exitCode: 0, finalText: '', structured: { title: 'Generated title' }, sessionId: null })
+        }
+      }
+    }))
+    generateTitle(userTask.id)
+    await awaitTitle(userTask.id)
+    expect(repo.getTask(userTask.id).title).toBe('Custom user title')
   })
 })

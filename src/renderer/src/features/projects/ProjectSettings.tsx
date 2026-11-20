@@ -247,6 +247,18 @@ function SettingsBody({ project, onClose }: { project: Project; onClose: () => v
           </p>
         </Section>
 
+        <Section title="Codex integrations" description="Bundled apps for subscription Codex. Configured MCP servers remain available; OpenRouter always disables bundled apps.">
+          <label className="flex items-center gap-2 text-[12.5px] text-muted">
+            <input
+              type="checkbox"
+              className="accent-[#8b7bff]"
+              checked={draft.settings.codexApps !== false}
+              onChange={(e) => setSetting('codexApps', e.target.checked)}
+            />
+            Enable bundled Codex apps
+          </label>
+        </Section>
+
         {SHOW_MCP_SETTINGS && <Section title="MCP servers" description="Choose the connections available to agents in this project. Manage servers in Settings.">
           <Button size="sm" variant="ghost" onClick={() => useStore.getState().set({ globalSettingsOpen: true, globalSettingsTab: 'mcp' })}>Open MCP server settings</Button>
           {mcpServers.length === 0 && <p className="text-[12px] text-muted">No MCP servers configured.</p>}
@@ -368,6 +380,7 @@ function SettingsBody({ project, onClose }: { project: Project; onClose: () => v
                 ...d,
                 settings: {
                   ...structuredClone(DEFAULT_SETTINGS),
+                  codexApps: d.settings.codexApps,
                   agents: {
                     ...structuredClone(DEFAULT_SETTINGS.agents),
                     orchestrator: structuredClone(roleDefaults.orchestrator),

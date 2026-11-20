@@ -8,7 +8,7 @@ const agent = z.object({
 const paths = z.array(z.string())
 const strings = z.record(z.string(), z.string())
 const settings = z.object({
-  docsDir: z.string().optional(), mcpOverrides: z.record(z.string(), z.boolean()).optional(), chatAgent: agent.optional(),
+  codexApps: z.boolean().optional(), docsDir: z.string().optional(), mcpOverrides: z.record(z.string(), z.boolean()).optional(), chatAgent: agent.optional(),
   agents: z.object({ orchestrator: agent, workers: z.array(agent), reviewer: agent, imageGenerator: agent }).strict(),
   maxReviewRounds: z.number().int().nonnegative(), applyStrategy: z.enum(['squash', 'merge']), autoStart: z.boolean(),
   repos: paths.optional(), hiddenRepos: paths.optional(), deployCommands: strings.optional(), repoDescriptions: strings.optional(), repoScanDepth: z.number().int().optional(), projectTools: z.boolean().optional()

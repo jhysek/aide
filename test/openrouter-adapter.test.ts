@@ -166,4 +166,12 @@ describe('Codex-backed OpenRouter adapter', () => {
     expect(result.errorMessage).toMatch(/weekly budget/)
     expect(budget()).toMatchObject(cost === undefined ? { reservedUsd: 0.006, spentUsd: 0 } : { reservedUsd: 0, spentUsd: 0.006 })
   })
+
+  it('enforces --disable apps, web_search="disabled", and --disable image_generation even when codexApps is true', async () => {
+    await openrouterAdapter.run({ ...opts, codexApps: true }, () => {}).result
+    const args = vi.mocked(spawnLines).mock.calls[0][1]
+    expect(args[args.indexOf('apps') - 1]).toBe('--disable')
+    expect(args).toContain('web_search="disabled"')
+    expect(args[args.indexOf('image_generation') - 1]).toBe('--disable')
+  })
 })

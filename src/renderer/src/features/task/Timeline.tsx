@@ -1,3 +1,4 @@
+import { usageText } from '@shared/agentUsage'
 import { useEffect, useRef, useState } from 'react'
 import { AlertCircle, Brain, ChevronRight, CircleCheck, CircleX, Info, Loader2, MessageSquare, Wrench } from 'lucide-react'
 import { cn } from '@/lib/cn'
@@ -200,15 +201,15 @@ function EventRow({ event }: { event: AgentEvent }) {
           <div className="min-w-0">{event.text}</div>
         </div>
       )
-    case 'usage':
-      if (!event.outputTokens && !event.costUsd) return null
+    case 'usage': {
+      const text = usageText(event)
+      if (!text) return null
       return (
         <div className="pl-5 font-mono text-[10px] text-faint">
-          {event.inputTokens != null && `${event.inputTokens.toLocaleString()} in · `}
-          {event.outputTokens != null && `${event.outputTokens.toLocaleString()} out`}
-          {event.costUsd != null && (event.costKind === 'billed' ? ` · $${event.costUsd.toFixed(6)} billed USD` : ` · ≈ $${event.costUsd.toFixed(3)} API-equivalent`)}
+          {text}
         </div>
       )
+    }
     default:
       return null
   }

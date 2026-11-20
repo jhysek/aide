@@ -122,4 +122,43 @@ describe('read-only chat CLI arguments', () => {
     expect(writeArgs).not.toContain('--mode')
     expect(() => geminiAdapter.run({ ...options, resumeSessionId: 'openrouter:abc' }, () => {})).toThrow(/OpenRouter/)
   })
+
+  it('applies codexApps, title profile flags, and readablePaths/referenceFiles consistently across exec and resume', async () => {
+    await codexAdapter.run({ ...options, codexApps: false }, () => {}).result
+    let args = vi.mocked(spawnLines).mock.calls[0][1]
+    expect(args).toContain('--disable')
+    expect(args[args.indexOf('apps') - 1]).toBe('--disable')
+
+    vi.mocked(spawnLines).mockClear()
+    await codexAdapter.run({ ...options, codexApps: false, resumeSessionId: 's-1' }, () => {}).result
+    args = vi.mocked(spawnLines).mock.calls[0][1]
+    expect(args).toContain('resume')
+    expect(args[args.indexOf('apps') - 1]).toBe('--disable')
+
+    vi.mocked(spawnLines).mockClear()
+    await codexAdapter.run({ ...options, codexApps: true }, () => {}).result
+    expect(vi.mocked(spawnLines).mock.calls[0][1]).not.toContain('apps')
+
+    vi.mocked(spawnLines).mockClear()
+    await codexAdapter.run({ ...options, profile: 'title', webSearch: false, skipProjectDocs: true, codexApps: false }, () => {}).result
+    args = vi.mocked(spawnLines).mock.calls[0][1]
+    expect(args).toContain('apps')
+    expect(args).toContain('web_search="disabled"')
+    expect(args).toContain('project_doc_max_bytes=0')
+    expect(args).toContain('--ephemeral')
+
+    vi.mocked(spawnLines).mockClear()
+    await claudeAdapter.run({ ...options, profile: 'title', webSearch: false }, () => {}).result
+    args = vi.mocked(spawnLines).mock.calls[0][1]
+    expect(args[args.indexOf('--tools') + 1]).toBe('')
+    expect(args).toContain('--disable-slash-commands')
+    expect(args).toContain('--no-session-persistence')
+    expect(args).not.toContain('--allowedTools')
+
+    vi.mocked(spawnLines).mockClear()
+    await claudeAdapter.run({ ...options, readablePaths: ['/tmp/r/a.png'], referenceFiles: ['/tmp/ref/pkt.txt'] }, () => {}).result
+    args = vi.mocked(spawnLines).mock.calls[0][1]
+    expect(args).toContain('/tmp/r')
+    expect(args).toContain('/tmp/ref')
+  })
 })

@@ -10,7 +10,8 @@ import { resolveWorkers } from '../agents/workers'
 import { canUseOpenRouterModel, openRouterFallbacks } from '../openrouter/catalog'
 import { existsSync, statSync } from 'node:fs'
 import { join } from 'node:path'
-import { loadProjectContext } from '../orchestration/context'
+import { loadProjectContext, projectInstructions } from '../orchestration/context'
+import { prepareEffectiveContext, resolveLaunchPolicy } from '../orchestration/runContext'
 import * as repo from '../repo'
 import { emit } from '../events'
 import { buildChatPrompt, CHAT_RESPONSE_SCHEMA, validateChatResponse } from './prompt'
@@ -67,7 +68,7 @@ async function execute(project: Project, turn: ActiveTurn): Promise<void> {
   const current = () => active.get(project.id) === turn
   let lastActivity = ''
   let checkWorkspaceGit = () => null as string | null
-  let toolsContext: { file: string; cleanup: () => void } | null = null
+  let cleanupTools: (() => void) | null = null
   try {
     if (!current()) return
     const context = await loadProjectContext(project.path)
@@ -85,28 +86,54 @@ async function execute(project: Project, turn: ActiveTurn): Promise<void> {
     let result: AgentResult
     for (;;) {
       const agent = chain[idx]
-      toolsContext?.cleanup()
-      toolsContext = null
-      const script = agent.provider !== 'gemini' && projectToolsEnabled(project) ? projectToolsScript() : null
-      if (script) {
-        try {
-          toolsContext = writeProjectToolsContext(await buildProjectToolsContext(project, { cwd: project.path, currentRepo: context.isGitRepo ? '.' : null }))
-        } catch { toolsContext = null }
-        if (!current()) return
-      }
-      const prompt = buildChatPrompt(project, repo.listTasks(project.id), repo.listChatMessages(project.id), guidance, { tools: !!toolsContext })
-      const mcp = await resolveMcpForRun({ projectId: project.id, readOnly: true, provider: agent.provider, ...(toolsContext && script ? { projectTools: { file: toolsContext.file, script } } : {}) })
+      cleanupTools?.()
+      cleanupTools = null
+      const prepared = await prepareEffectiveContext({
+        provider: agent.provider,
+        wantProjectTools: projectToolsEnabled(project),
+        getScript: () => projectToolsScript(),
+        createSnapshot: async () => {
+          const snapshot = await buildProjectToolsContext(project, { cwd: project.path, currentRepo: context.isGitRepo ? '.' : null })
+          const written = writeProjectToolsContext(snapshot)
+          return { snapshot, file: written.file, cleanup: written.cleanup }
+        },
+        resolveMcp: (projectTools) =>
+          resolveMcpForRun({ projectId: project.id, readOnly: true, provider: agent.provider, ...(projectTools ? { projectTools } : {}) })
+      })
+      cleanupTools = prepared.cleanup
       if (!current()) return
-      const mcpMessage = mcpRunMessage(mcp)
+      if (prepared.snapshotFailed && prepared.snapshotError) {
+        publish(repo.addChatActivity(turn.messageId, { kind: 'progress', text: `Built-in project tools unavailable for this chat turn: ${prepared.snapshotError}`, ts: Date.now() }))
+      }
+      const mcpMessage = mcpRunMessage({ servers: prepared.mcpServers, skipped: prepared.mcpSkipped })
       if (mcpMessage) publish(repo.addChatActivity(turn.messageId, { kind: 'progress', text: mcpMessage, ts: Date.now() }))
+
+      const policy = resolveLaunchPolicy(agent.provider, 'chat', {
+        useTools: prepared.useTools,
+        codexApps: project.settings.codexApps,
+        webSearch: true
+      })
+      // When built-in project tools are unavailable (snapshot failure, missing script, gemini, or projectTools=false),
+      // restore usable inline/native project context instead of suppressing project docs.
+      const skipProjectDocs = policy.skipProjectDocs
+      const systemAppend = prepared.useTools
+        ? (context.isGitRepo ? undefined : WORKSPACE_RULE)
+        : (projectInstructions(agent.provider, context, project.path) || undefined)
+      const prompt = buildChatPrompt(project, repo.listTasks(project.id), repo.listChatMessages(project.id), guidance, { tools: prepared.useTools })
+
       if (idx === 0) checkWorkspaceGit = watchWorkspaceGit(project.path)
       turn.process = getAdapter(agent.provider).run({
-        ...(mcp.servers.length ? { mcpServers: mcp.servers } : {}),
-        cwd: project.path, model: agent.model, prompt,
-        // Guidance files are named in the prompt and read on demand, never inlined. Only the short
-        // workspace safety rule is appended.
-        ...(context.isGitRepo ? {} : { systemAppend: WORKSPACE_RULE }),
-        skipProjectDocs: true, readOnly: true, webSearch: true, jsonSchema: CHAT_RESPONSE_SCHEMA
+        ...(prepared.mcpServers.length ? { mcpServers: prepared.mcpServers } : {}),
+        cwd: project.path,
+        model: agent.model,
+        prompt,
+        profile: policy.profile,
+        codexApps: policy.codexApps,
+        ...(systemAppend ? { systemAppend } : {}),
+        ...(skipProjectDocs ? { skipProjectDocs } : {}),
+        readOnly: true,
+        webSearch: true,
+        jsonSchema: CHAT_RESPONSE_SCHEMA
       }, (event) => {
         if (!current()) return
         const activity = activityForEvent(event)
@@ -140,7 +167,7 @@ async function execute(project: Project, turn: ActiveTurn): Promise<void> {
   } catch (error) {
     if (current()) publish(repo.endChatTurn(turn.messageId, 'failed', String(error instanceof Error ? error.message : error).slice(0, 4000)))
   } finally {
-    toolsContext?.cleanup()
+    cleanupTools?.()
     const warning = checkWorkspaceGit()
     if (warning) publish(repo.addChatActivity(turn.messageId, { kind: 'error', text: warning, ts: Date.now() }, true))
     if (current()) active.delete(project.id)

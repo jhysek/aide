@@ -146,4 +146,118 @@ describe('steering', () => {
   it('returns false for a task that is not running', () => {
     expect(steerTask('nope', 'hi', [])).toBe(false)
   })
+
+  it('deduplicates unchanged images across compatible fix rounds, redelivers changed/steering images, keeps reviewer independent, and does not confirm cancelled delivery', async () => {
+    const imgA = join(dir, 'img-a.png')
+    const imgB = join(dir, 'img-b.png')
+    writeFileSync(imgA, 'png-v1')
+    writeFileSync(imgB, 'png-b-v1')
+
+    let revCount = 0
+    let workerAttempt = 0
+    vi.mocked(getAdapter).mockImplementation(() => ({
+      provider: 'codex',
+      run(opts: AgentRunOptions, event: (e: AgentEvent) => void) {
+        const props = (opts.jsonSchema as any)?.properties ?? {}
+        if (props.verdict) {
+          calls.push({ role: 'reviewer', opts })
+          revCount++
+          const verdict = revCount === 1
+            ? { verdict: 'changes', summary: 'need fix', comments: ['fix img usage'] }
+            : { verdict: 'approve', summary: 'good', comments: [] }
+          return { result: Promise.resolve(res({ structured: verdict })), cancel: vi.fn() }
+        }
+        if (props.tier) {
+          calls.push({ role: 'orchestrator', opts })
+          return { result: Promise.resolve(res({ structured: { tier: 'light', workerIndex: 0, summary: 'plan', instructions: 'do it', question: '' } })), cancel: vi.fn() }
+        }
+        calls.push({ role: 'worker', opts })
+        const n = ++workerAttempt
+        writeFileSync(join(opts.cwd, `w${n}.txt`), `v${n}\n`)
+        event({ type: 'session', sessionId: 'sess-1' } as AgentEvent)
+        if (n === 1) {
+          // Mutate imgA before fix round 2? First test unchanged fix round 2, so wait for reviewer.
+        }
+        return { result: Promise.resolve(res()), cancel: vi.fn() }
+      }
+    }))
+
+    const created = repo.createTask({
+      projectId: project.id,
+      title: 'Images',
+      description: 'Use attached image',
+      column: 'in_progress'
+    })
+    const task = repo.updateTask(created.id, {
+      attachments: [{ id: 'att-a', name: 'img-a.png', path: imgA, mimeType: 'image/png', size: 6, createdAt: 0 }]
+    })
+    startTask(task.id)
+    const done = await settle(task.id)
+    expect(done.runState).toBe('waiting')
+    expect(workers()).toHaveLength(2)
+    expect(workers()[0].opts.images).toEqual([imgA])
+    // Fix round 2: compatible resumed worker omits unchanged imgA from images but retains readablePaths.
+    expect(workers()[1].opts.resumeSessionId).toBe('sess-1')
+    expect(workers()[1].opts.images).toEqual([])
+    expect(workers()[1].opts.readablePaths).toEqual([imgA])
+    // Fresh reviewers independently receive full relevant images on every round.
+    const reviewers = calls.filter((c) => c.role === 'reviewer')
+    expect(reviewers).toHaveLength(2)
+    expect(reviewers[0].opts.images).toEqual([imgA])
+    expect(reviewers[1].opts.images).toEqual([imgA])
+
+    // Metrics privacy: confirmedImages contains only { id, fingerprint }, never paths or image bytes.
+    const metricEvents = repo.listRuns(task.id)
+      .flatMap((r) => repo.listRunEvents(r.id))
+      .map((e) => e.event)
+      .filter((e) => e.type === 'attempt_metrics')
+    expect(JSON.stringify(metricEvents)).not.toContain(imgA)
+    expect(JSON.stringify(metricEvents)).not.toContain('png-v1')
+
+    // Modify imgA on disk and send a follow-up with imgB: both changed imgA and new imgB are delivered.
+    calls = []
+    revCount = 1 // approve immediately
+    writeFileSync(imgA, 'png-v2')
+    startTask(task.id, { feedback: 'update using new images', feedbackImages: [imgB] })
+    await settle(task.id)
+    expect(workers()[0].opts.resumeSessionId).toBe('sess-1')
+    expect(workers()[0].opts.images).toEqual([imgA, imgB])
+
+    // Cancelled attempt does not confirm delivery.
+    calls = []
+    hangFirstWorker = false
+    let cancelResolve!: (r: AgentResult) => void
+    vi.mocked(getAdapter).mockImplementation(() => ({
+      provider: 'codex',
+      run(opts: AgentRunOptions) {
+        const props = (opts.jsonSchema as any)?.properties ?? {}
+        if (props.tier) return { result: Promise.resolve(res({ structured: { tier: 'light', workerIndex: 0, summary: 'p', instructions: 'i', question: '' } })), cancel: vi.fn() }
+        if (props.verdict) return { result: Promise.resolve(res({ structured: { verdict: 'approve', summary: 'ok', comments: [] } })), cancel: vi.fn() }
+        calls.push({ role: 'worker', opts })
+        return {
+          result: new Promise<AgentResult>((r) => { cancelResolve = r }),
+          cancel: () => cancelResolve(res({ cancelled: true, sessionId: null, finalText: '' }))
+        }
+      }
+    }))
+    const cancelledCreated = repo.createTask({
+      projectId: project.id,
+      title: 'Cancel img',
+      description: 'Cancel test',
+      column: 'in_progress'
+    })
+    const cancelledTask = repo.updateTask(cancelledCreated.id, {
+      attachments: [{ id: 'att-c', name: 'img-a.png', path: imgA, mimeType: 'image/png', size: 6, createdAt: 0 }]
+    })
+    startTask(cancelledTask.id)
+    await until(() => workers().length === 1)
+    cancelTask(cancelledTask.id)
+    await settle(cancelledTask.id)
+    const cancelledMetrics = repo.listRuns(cancelledTask.id)
+      .flatMap((r) => repo.listRunEvents(r.id))
+      .map((e) => e.event)
+      .find((e) => e.type === 'attempt_metrics' && e.promptKind === 'worker') as any
+    expect(cancelledMetrics).toMatchObject({ outcome: 'cancelled', deliveryConfirmed: false })
+    expect(cancelledMetrics.confirmedImages).toBeUndefined()
+  }, 15_000)
 })

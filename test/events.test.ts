@@ -194,4 +194,49 @@ describe('transport-neutral event stream', () => {
     repo.removeProject(project.id)
     expect(events.map((e) => e.type)).toEqual(['projectChanged', 'projectRemoved'])
   })
+
+  it('synchronizes additive attempt_metrics, normalized usage, and codexApps via snapshot and resume without credentials', () => {
+    const events: AideEvent[] = []
+    disposers.push(subscribeRemote('phone', (event) => { events.push(event) }))
+    const initial = snapshot(requireDevice('phone', 'read'))
+    expect(initial.projects[0].settings.codexApps).toBe(false)
+
+    const updated = repo.updateProject(project.id, { settings: { ...project.settings, codexApps: true } })
+    const task = repo.createTask({ projectId: project.id, title: 'Sync metrics', description: 'Check sync' })
+    const run = repo.createRun({ taskId: task.id, role: 'worker', provider: 'codex', model: 'gpt-6.1-sol' })
+    const usageEv = repo.addRunEvent(run.id, task.id, {
+      type: 'usage',
+      inputTokens: 100,
+      totalInputTokens: 100,
+      uncachedInputTokens: 20,
+      cacheReadTokens: 80,
+      outputTokens: 15,
+      reasoningTokens: 5
+    })
+    const metricsEv = repo.addRunEvent(run.id, task.id, {
+      type: 'attempt_metrics',
+      version: 1,
+      promptVersion: 'context-2',
+      promptKind: 'worker',
+      contextMode: 'project-tools',
+      toolProfile: 'worker',
+      resumed: false,
+      promptChars: 420,
+      systemAppendChars: 110,
+      outputSchemaChars: 0,
+      projectToolSchemaChars: 800,
+      imageCount: 0,
+      toolEventCount: 2,
+      outcome: 'succeeded',
+      deliveryConfirmed: true
+    })
+
+    const replayed = resume(requireDevice('phone', 'read'), initial.epoch, initial.seq)
+    expect(replayed.gap).toBe(false)
+    expect(replayed.events).toEqual(events)
+    expect(events).toContainEqual(expect.objectContaining({ type: 'projectChanged', projectId: project.id, payload: updated }))
+    expect(events).toContainEqual(expect.objectContaining({ type: 'runEvent', projectId: project.id, payload: { ...usageEv, taskId: task.id } }))
+    expect(events).toContainEqual(expect.objectContaining({ type: 'runEvent', projectId: project.id, payload: { ...metricsEv, taskId: task.id } }))
+    expect(JSON.stringify(snapshot(requireDevice('phone', 'read')))).not.toMatch(/sk-or-|mcpSecrets|openrouterKey/)
+  })
 })

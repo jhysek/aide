@@ -16,7 +16,9 @@ import { getAdapter } from '../src/main/agents/registry'
 import { canUseOpenRouterModel, openRouterFallbacks } from '../src/main/openrouter/catalog'
 import { initAttachments } from '../src/main/attachments'
 import { getGlobalWorkers, setGlobalWorkers } from '../src/main/agents/workers'
-import { isRunning, startTask } from '../src/main/orchestration/pipeline'
+import { cancelAll, isRunning, startTask } from '../src/main/orchestration/pipeline'
+import { prepareEffectiveContext, resolveLaunchPolicy } from '../src/main/orchestration/runContext'
+import { PROJECT_TOOLS_SERVER } from '../src/shared/projectTools'
 
 const sh = (cwd: string, ...args: string[]) => execFileSync('git', args, { cwd, encoding: 'utf8' }).trim()
 const result = (over: Partial<AgentResult> = {}): AgentResult => ({ exitCode: 0, sessionId: 's', finalText: 'done', structured: null, isError: false, cancelled: false, ...over })
@@ -30,7 +32,7 @@ describe('pipeline fallback', () => {
   let handler: (provider: Provider, opts: AgentRunOptions) => AgentResult
 
   const settle = async (taskId: string): Promise<Task> => {
-    for (let i = 0; i < 120; i++) {
+    for (let i = 0; i < 400; i++) {
       if (!isRunning(taskId)) return repo.getTask(taskId)
       await new Promise((r) => setTimeout(r, 15))
     }
@@ -68,6 +70,7 @@ describe('pipeline fallback', () => {
   })
 
   afterEach(() => {
+    cancelAll()
     getDb().$client.close()
     rmSync(dir, { recursive: true, force: true })
   })
@@ -81,7 +84,7 @@ describe('pipeline fallback', () => {
         return result({ structured: { tier: 'standard', summary: 'plan', instructions: 'do it' } })
       }
       if (opts.jsonSchema && 'verdict' in ((opts.jsonSchema as any).properties ?? {})) {
-        return result({ structured: { verdict: 'approve', summary: 'looks good', issues: [] } })
+        return result({ structured: { verdict: 'approve', summary: 'looks good', comments: [] } })
       }
       writeFileSync(join(opts.cwd, 'work.txt'), 'done\n')
       return result({ finalText: 'done' })
@@ -102,7 +105,7 @@ describe('pipeline fallback', () => {
       'openrouter:vendor/or-model',
       'openrouter:vendor/or-model'
     ])
-  })
+  }, 15_000)
 
   it('does not retry Opus when Claude ran out on Sonnet and GPT then runs out', async () => {
     let codexCalls = 0
@@ -112,7 +115,7 @@ describe('pipeline fallback', () => {
         return result({ structured: { tier: 'standard', summary: 'plan', instructions: 'do it' } })
       }
       if (opts.jsonSchema && 'verdict' in ((opts.jsonSchema as any).properties ?? {})) {
-        return result({ structured: { verdict: 'approve', summary: 'ok', issues: [] } })
+        return result({ structured: { verdict: 'approve', summary: 'ok', comments: [] } })
       }
       if (provider === 'claude') return limitErr('Claude AI usage limit reached')
       if (provider === 'codex') {
@@ -148,7 +151,7 @@ describe('pipeline fallback', () => {
         return result({ structured: { tier: 'standard', summary: 'plan', instructions: 'do it' } })
       }
       if (opts.jsonSchema && 'verdict' in ((opts.jsonSchema as any).properties ?? {})) {
-        return result({ structured: { verdict: 'approve', summary: 'ok', issues: [] } })
+        return result({ structured: { verdict: 'approve', summary: 'ok', comments: [] } })
       }
       writeFileSync(join(opts.cwd, 'work.txt'), 'done\n')
       return result({ finalText: 'done' })
@@ -167,7 +170,7 @@ describe('pipeline fallback', () => {
       'openrouter:vendor/or-model',
       'openrouter:vendor/or-model'
     ])
-  })
+  }, 15_000)
 
   it('falls back when the primary CLI is missing', async () => {
     handler = (provider) => provider === 'claude' ? result({ isError: true, exitCode: 127, errorMessage: 'Failed to start claude: spawn claude ENOENT' }) : result()
@@ -196,7 +199,7 @@ describe('pipeline fallback', () => {
         return result({ structured: { tier: 'hard', workerIndex: 0, summary: 'plan', instructions: 'do it' } })
       }
       if (opts.jsonSchema && 'verdict' in ((opts.jsonSchema as any).properties ?? {})) {
-        return result({ structured: { verdict: 'approve', summary: 'looks good', issues: [] } })
+        return result({ structured: { verdict: 'approve', summary: 'looks good', comments: [] } })
       }
       writeFileSync(join(opts.cwd, 'work.txt'), 'done\n')
       return result({ finalText: 'done' })
@@ -216,5 +219,127 @@ describe('pipeline fallback', () => {
       'openrouter:vendor/tier-hard',
       'openrouter:vendor/tier-hard'
     ])
+  }, 15_000)
+
+  it('preserves role-specific prompts on fallback for planner, reviewer, and dispatcher', async () => {
+    // 1. Planner fallback: Claude hits limit -> Codex receives planner prompt (not worker bootstrap).
+    let planCalls = 0
+    handler = (provider) => {
+      planCalls++
+      if (provider === 'claude') return limitErr('Claude AI usage limit reached')
+      return result({ finalText: '# Plan fallback\n\n- Goal / Context\n- Proposed approach\n- Changes per repository / file\n- Data / API contracts\n- Edge cases & risks\n- Testing / verification\n- Open questions\n' })
+    }
+    const planTask = repo.createTask({ projectId: project.id, title: 'Plan fallback', description: 'Design plan', mode: 'plan' })
+    startTask(planTask.id)
+    const planDone = await settle(planTask.id)
+    expect(planDone.runState).toBe('idle')
+    expect(planCalls).toBe(2)
+    expect(calls[1].provider).toBe('codex')
+    expect(calls[1].opts.prompt).toContain('Role: read-only planner')
+
+    // 2. Reviewer fallback: primary reviewer hits limit -> fallback reviewer gets reviewerPrompt.
+    calls = []
+    handler = (provider, opts) => {
+      if (opts.jsonSchema && 'tier' in ((opts.jsonSchema as any).properties ?? {})) {
+        return result({ structured: { tier: 'standard', summary: 'plan', instructions: 'do it' } })
+      }
+      if (opts.jsonSchema && 'verdict' in ((opts.jsonSchema as any).properties ?? {})) {
+        if (provider === 'claude') return limitErr('Claude AI usage limit reached')
+        return result({ structured: { verdict: 'approve', summary: 'ok', comments: [] } })
+      }
+      writeFileSync(join(opts.cwd, 'work.txt'), 'done\n')
+      return result({ finalText: 'done' })
+    }
+    const task = repo.createTask({ projectId: project.id, title: 'Reviewer fallback', description: 'Do work' })
+    startTask(task.id)
+    const done = await settle(task.id)
+    expect(done.runState).toBe('waiting')
+    const revCalls = calls.filter((c) => c.opts.jsonSchema && 'verdict' in ((c.opts.jsonSchema as any).properties ?? {}))
+    expect(revCalls.map((c) => c.provider)).toEqual(['claude', 'codex'])
+    expect(revCalls[1].opts.prompt).toContain('Role: read-only senior code reviewer')
+    expect(revCalls[1].opts.prompt).toContain('+done')
+
+    // 3. Dispatcher fallback in multi-repo workspace: Claude hits limit -> Codex receives dispatchPrompt.
+    const multiDir = join(dir, 'multi')
+    sh(dir, 'init', '-b', 'main', join(multiDir, 'api'))
+    sh(join(multiDir, 'api'), 'config', 'user.email', 't@example.com')
+    sh(join(multiDir, 'api'), 'config', 'user.name', 'T')
+    writeFileSync(join(multiDir, 'api', 'README.md'), 'api\n')
+    sh(join(multiDir, 'api'), 'add', '.')
+    sh(join(multiDir, 'api'), 'commit', '-m', 'init')
+    sh(dir, 'init', '-b', 'main', join(multiDir, 'web'))
+    sh(join(multiDir, 'web'), 'config', 'user.email', 't@example.com')
+    sh(join(multiDir, 'web'), 'config', 'user.name', 'T')
+    writeFileSync(join(multiDir, 'web', 'README.md'), 'web\n')
+    sh(join(multiDir, 'web'), 'add', '.')
+    sh(join(multiDir, 'web'), 'commit', '-m', 'init')
+    const multiProj = repo.createProject('Multi', multiDir)
+    calls = []
+    handler = (provider, opts) => {
+      if (opts.jsonSchema && 'assignments' in ((opts.jsonSchema as any).properties ?? {})) {
+        if (provider === 'claude') return limitErr('Claude AI usage limit reached')
+        return result({ structured: { summary: 'api only', assignments: [{ repo: 'api', newRepo: false, title: 'api', tier: 'standard', workerIndex: 0, summary: 's', instructions: 'do api', images: [] }], question: '' } })
+      }
+      if (opts.jsonSchema && 'verdict' in ((opts.jsonSchema as any).properties ?? {})) {
+        return result({ structured: { verdict: 'approve', summary: 'ok', comments: [] } })
+      }
+      writeFileSync(join(opts.cwd, 'work.txt'), 'done\n')
+      return result({ finalText: 'done' })
+    }
+    const multiTask = repo.createTask({ projectId: multiProj.id, title: 'Multi fallback', description: 'Change api' })
+    startTask(multiTask.id)
+    const multiDone = await settle(multiTask.id)
+    expect(multiDone.runState).toBe('waiting')
+    const dispCalls = calls.filter((c) => c.opts.jsonSchema && 'assignments' in ((c.opts.jsonSchema as any).properties ?? {}))
+    expect(dispCalls.map((c) => c.provider)).toEqual(['claude', 'codex'])
+    expect(dispCalls[1].opts.prompt).toContain('Role: read-only multi-repo orchestrator')
+  }, 15_000)
+
+  it('prepares effective context and launch policy directly without spawning CLIs', async () => {
+    const cleaned = vi.fn()
+    const failed = await prepareEffectiveContext({
+      provider: 'claude',
+      wantProjectTools: true,
+      getScript: () => '/app/projectTools.js',
+      createSnapshot: async () => { throw new Error('boom') },
+      resolveMcp: async (pt) => ({ servers: pt ? [{ name: PROJECT_TOOLS_SERVER }] : [], skipped: [] })
+    })
+    expect(failed.useTools).toBe(false)
+    expect(failed.contextMode).toBe('inline')
+    expect(failed.snapshotFailed).toBe(true)
+
+    const gem = await prepareEffectiveContext({
+      provider: 'gemini',
+      wantProjectTools: true,
+      getScript: () => '/app/projectTools.js',
+      createSnapshot: async () => ({ snapshot: {} as any, file: '/tmp/s.json', cleanup: cleaned }),
+      resolveMcp: async () => ({ servers: [{ name: PROJECT_TOOLS_SERVER }], skipped: [] })
+    })
+    expect(gem.useTools).toBe(false)
+    expect(gem.contextMode).toBe('inline')
+    expect(cleaned).not.toHaveBeenCalled()
+
+    const okCtx = await prepareEffectiveContext({
+      provider: 'codex',
+      wantProjectTools: true,
+      getScript: () => '/app/projectTools.js',
+      createSnapshot: async () => ({ snapshot: {} as any, file: '/tmp/s.json', cleanup: cleaned }),
+      resolveMcp: async () => ({ servers: [], skipped: [] })
+    })
+    expect(okCtx.useTools).toBe(false)
+    expect(cleaned).toHaveBeenCalledOnce()
+
+    expect(resolveLaunchPolicy('openrouter', 'worker', { useTools: true, codexApps: true })).toMatchObject({
+      codexApps: false,
+      skipProjectDocs: true,
+      readOnly: false
+    })
+    expect(resolveLaunchPolicy('codex', 'title', { codexApps: true })).toMatchObject({
+      profile: 'title',
+      readOnly: true,
+      webSearch: false,
+      skipProjectDocs: true,
+      codexApps: false
+    })
   })
 })

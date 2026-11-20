@@ -12,11 +12,17 @@ vi.mock('../src/main/agents/registry', () => ({ getAdapter: vi.fn() }))
 vi.mock('../src/main/terminal/ptyManager', () => ({ killTerminal: vi.fn() }))
 // Pretend the server was built (out/main/projectTools.js); the agent CLIs are faked anyway.
 vi.mock('../src/main/projectTools/script', () => ({ projectToolsScript: vi.fn(() => '/app/out/main/projectTools.js') }))
+vi.mock('../src/main/projectTools/snapshot', async (orig) => {
+  const actual = await orig<typeof import('../src/main/projectTools/snapshot')>()
+  return { ...actual, writeProjectToolsContext: vi.fn(actual.writeProjectToolsContext) }
+})
 
 import { initDb, getDb } from '../src/main/db'
 import * as repo from '../src/main/repo'
 import { getAdapter } from '../src/main/agents/registry'
 import { initAttachments } from '../src/main/attachments'
+import { projectToolsScript } from '../src/main/projectTools/script'
+import { writeProjectToolsContext } from '../src/main/projectTools/snapshot'
 import { isRunning, startTask } from '../src/main/orchestration/pipeline'
 import { PROJECT_TOOLS_NOTE } from '../src/main/orchestration/prompts'
 import { WORKSPACE_RULE } from '../src/main/orchestration/workspace'
@@ -248,5 +254,41 @@ describe('pipeline with built-in project tools', () => {
     expect(codexWorker.opts.prompt).toContain(PROJECT_TOOLS_NOTE)
     expect(codexWorker.opts.prompt).not.toContain('API DESCRIPTION')
     expect(codexWorker.opts.systemAppend).not.toContain('WORKSPACE AGENTS BODY')
+  })
+
+  it('falls back to inline context and restores document loading when snapshot creation throws or script is unavailable', async () => {
+    vi.mocked(writeProjectToolsContext).mockImplementationOnce(() => {
+      throw new Error('disk full')
+    })
+    vi.mocked(projectToolsScript).mockImplementation((() => {
+      let n = 0
+      return () => (++n === 2 ? null : '/app/out/main/projectTools.js')
+    })())
+
+    const task = repo.createTask({ projectId: project.id, title: 'Snapshot fails', description: 'Check fallback' })
+    startTask(task.id)
+    await settle()
+    expect(repo.getTask(task.id)).toMatchObject({ repo: 'api', runState: 'waiting' })
+    expect(calls).toHaveLength(3)
+    const [dispatch, worker, reviewer] = calls
+
+    // Dispatch: snapshot threw -> inline descriptions, WORKSPACE AGENTS BODY, skipProjectDocs unset, no aide_project.
+    expect(dispatch.opts.mcpServers?.some((s) => s.name === 'aide_project') ?? false).toBe(false)
+    expect(dispatch.opts.skipProjectDocs).toBeUndefined()
+    expect(dispatch.opts.prompt).not.toContain(PROJECT_TOOLS_NOTE)
+    expect(dispatch.opts.prompt).toContain('API DESCRIPTION')
+    expect(dispatch.opts.systemAppend).toContain('WORKSPACE AGENTS BODY')
+
+    // Worker: script returned null -> inline descriptions, WORKSPACE AGENTS BODY, skipProjectDocs unset.
+    expect(worker.opts.mcpServers?.some((s) => s.name === 'aide_project') ?? false).toBe(false)
+    expect(worker.opts.skipProjectDocs).toBeUndefined()
+    expect(worker.opts.prompt).not.toContain(PROJECT_TOOLS_NOTE)
+    expect(worker.opts.prompt).toContain('API DESCRIPTION')
+    expect(worker.opts.systemAppend).toContain('WORKSPACE AGENTS BODY')
+
+    // Reviewer: script available again -> aide_project restored and cleaned up.
+    expect(reviewer.opts.mcpServers?.map((s) => s.name)).toContain('aide_project')
+    expect(reviewer.opts.skipProjectDocs).toBe(true)
+    expect(existsSync(reviewer.file!)).toBe(false)
   })
 })

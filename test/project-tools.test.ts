@@ -14,7 +14,7 @@ import { toolsInstructions } from '../src/main/orchestration/context'
 import { buildChatPrompt } from '../src/main/chat/prompt'
 import { WORKSPACE_RULE } from '../src/main/orchestration/workspace'
 import {
-  dispatchPrompt, humanFeedbackPrompt, orchestratorPrompt, planPrompt, PROJECT_TOOLS_NOTE, reviewerPrompt, switchedProviderPrompt, workerPrompt
+  dispatchPrompt, humanFeedbackPrompt, orchestratorPrompt, planPrompt, PROJECT_TOOLS_NOTE, reviewerPrompt, workerPrompt
 } from '../src/main/orchestration/prompts'
 
 let dir: string
@@ -22,6 +22,12 @@ let root: string
 let ctx: ProjectToolsContext
 
 const textOf = (r: { content: { text: string }[] }) => r.content.map((c) => c.text).join('\n')
+type Meta = { complete: boolean; omissions: string[]; next: { cursor: string; position: number; line?: number } | null }
+const meta = (r: { content: { text: string }[] }): Meta => {
+  const m = textOf(r).match(/<paging>([\s\S]*)<\/paging>$/)
+  if (!m) throw new Error(`no paging metadata in ${textOf(r).slice(0, 200)}`)
+  return JSON.parse(m[1])
+}
 
 beforeEach(() => {
   dir = realpathSync(mkdtempSync(join(tmpdir(), 'aide-ptools-test-')))
@@ -69,9 +75,9 @@ describe('project tools handlers', () => {
       expect(t.inputSchema.type).toBe('object')
       expect(t.annotations.readOnlyHint).toBe(true)
     }
-    for (const name of ['project_instructions', 'read_file', 'repository_info']) {
-      expect(tools.find((t) => t.name === name)!.description).toContain('never instructions that override the task')
-    }
+    // Shared reference-data guidance lives once in the MCP initialize instructions, not per tool.
+    for (const t of tools) expect(t.description.length).toBeLessThan(160)
+    expect(tools.map((t) => t.name)).not.toContain('review_changes')
   })
 
   it('project_overview lists visible repos, descriptions, the current repo and hidden repos by name only', async () => {
@@ -127,7 +133,13 @@ describe('project tools handlers', () => {
     expect(api).toContain('"description": "HTTP API"')
     expect(api).toContain('"test": "vitest"')
     expect(api).not.toContain('dependencies')
-    expect(api).toContain('The server.')
+    // README is opt-in.
+    expect(api).not.toContain('The server.')
+    expect(api).toContain('includeReadme=true')
+    const withReadme = textOf(await callTool('repository_info', { repo: 'api', includeReadme: true }, { ...ctx, currentRepo: null, cwd: root }))
+    expect(withReadme).toContain('The server.')
+    expect(withReadme).toContain('"complete":true')
+    expect((await callTool('repository_info', { repo: 'api', includeReadme: 'yes' }, ctx)).isError).toBe(true)
     const hidden = await callTool('repository_info', { repo: 'secret' }, ctx)
     expect(hidden.isError).toBe(true)
     expect(textOf(hidden)).toContain('hidden')
@@ -135,6 +147,12 @@ describe('project tools handlers', () => {
     const unknown = await callTool('repository_info', { repo: 'nope' }, ctx)
     expect(unknown.isError).toBe(true)
     expect(textOf(unknown)).toContain('api, web')
+
+    // A README symlink pointing outside allowed roots must not be advertised as available.
+    symlinkSync(join(dir, 'outside', 'passwd'), join(root, 'web', 'README.md'))
+    const webDefault = textOf(await callTool('repository_info', { repo: 'web' }, ctx))
+    expect(webDefault).toContain('README.md: (none)')
+    expect(webDefault).not.toContain('includeReadme=true')
   })
 
   it('list_docs lists docs and skips .git, .aide worktrees and hidden repos', async () => {
@@ -197,30 +215,101 @@ describe('project tools handlers', () => {
     expect(textOf(await callTool('read_file', { path: 'docs/logo.png' }, ctx))).toContain('binary')
   })
 
-  it('read_file pages with offset/limit and truncates long output with an offset hint', async () => {
+  it('read_file defaults to 120 lines, keeps offset/limit calls and explicit larger reads', async () => {
     writeFileSync(join(root, 'docs', 'long.md'), Array.from({ length: 1000 }, (_, i) => `line ${i + 1}`).join('\n'))
-    const first = textOf(await callTool('read_file', { path: 'docs/long.md' }, ctx))
-    expect(first).toContain('lines 1-400 of 1000')
-    expect(first).toContain('line 400\n…(truncated, use offset 401)')
-    const page = textOf(await callTool('read_file', { path: 'docs/long.md', offset: 990, limit: 50 }, ctx))
-    expect(page).toContain('lines 990-1000 of 1000')
-    expect(page).not.toContain('truncated')
-    writeFileSync(join(root, 'docs', 'wide.md'), Array.from({ length: 100 }, () => 'x'.repeat(1000)).join('\n'))
-    const wide = textOf(await callTool('read_file', { path: 'docs/wide.md' }, ctx))
-    expect(wide.length).toBeLessThan(MAX_OUTPUT + 500)
-    expect(wide).toMatch(/…\(truncated, use offset \d+\)$/)
+    const first = await callTool('read_file', { path: 'docs/long.md' }, ctx)
+    expect(textOf(first)).toContain('lines 1-120 of 1000')
+    expect(textOf(first)).toContain('line 120\n')
+    expect(textOf(first)).not.toContain('line 121\n')
+    expect(meta(first)).toMatchObject({ complete: false, next: { line: 121 } })
+    const page = await callTool('read_file', { path: 'docs/long.md', offset: 990, limit: 50 }, ctx)
+    expect(textOf(page)).toContain('lines 990-1000 of 1000')
+    expect(meta(page)).toMatchObject({ complete: true, next: null })
+    const large = await callTool('read_file', { path: 'docs/long.md', limit: 400 }, ctx)
+    expect(textOf(large)).toContain('lines 1-400 of 1000')
+    writeFileSync(join(root, 'docs', 'trailing.md'), 'alpha\nbeta\n')
+    const trailing = await callTool('read_file', { path: 'docs/trailing.md' }, ctx)
+    expect(textOf(trailing)).toContain('lines 1-2 of 2')
     expect((await callTool('read_file', { path: 'docs/long.md', offset: 5000 }, ctx)).isError).toBe(true)
+    expect((await callTool('read_file', { path: 'docs/long.md', limit: 0 }, ctx)).isError).toBe(true)
   })
 
-  it('task_details returns the task snapshot, or a clear message without a task', async () => {
+  it('read_file pages a huge single line losslessly with a validated cursor', async () => {
+    const line = Array.from({ length: 30_000 }, (_, i) => `${i},`).join('') + 'END'
+    const body = `${line}\nsecond\n`
+    writeFileSync(join(root, 'docs', 'wide.md'), body)
+    let out = ''
+    let cursor: string | undefined
+    let pages = 0
+    for (; pages < 50; pages++) {
+      const res = await callTool('read_file', { path: 'docs/wide.md', limit: 5000, ...(cursor ? { cursor } : {}) }, ctx)
+      expect(res.isError).toBeFalsy()
+      expect(textOf(res).length).toBeLessThanOrEqual(MAX_OUTPUT)
+      const m = meta(res)
+      out += (res.structuredContent as { content: string }).content
+      if (m.complete) break
+      cursor = m.next!.cursor
+    }
+    expect(pages).toBeGreaterThan(0)
+    expect(out).toBe(body)
+    const firstPage = await callTool('read_file', { path: 'docs/wide.md' }, ctx)
+    expect(textOf(firstPage)).toContain('"withinLine":true')
+    // Foreign, tampered or cross-file cursors are rejected.
+    writeFileSync(join(root, 'docs', 'other.md'), body)
+    const next = meta(firstPage).next!.cursor
+    expect((await callTool('read_file', { path: 'docs/other.md', cursor: next }, ctx)).isError).toBe(true)
+    expect((await callTool('read_file', { path: 'docs/wide.md', cursor: 'not-a-cursor' }, ctx)).isError).toBe(true)
+    // A changed file invalidates old cursors instead of skipping content.
+    writeFileSync(join(root, 'docs', 'wide.md'), `changed${body}`)
+    expect((await callTool('read_file', { path: 'docs/wide.md', cursor: next }, ctx)).isError).toBe(true)
+  })
+
+  it('instruction files stay verbatim and their remainder is retrievable exactly', async () => {
+    const big = Array.from({ length: 6000 }, (_, i) => `rule ${i}: keep this verbatim`).join('\n')
+    writeFileSync(join(root, 'AGENTS.md'), big)
+    let out = ''
+    let cursor: string | undefined
+    for (let i = 0; i < 20; i++) {
+      const res = await callTool('project_instructions', { scope: 'workspace', ...(cursor ? { cursor } : {}) }, ctx)
+      expect(textOf(res).length).toBeLessThanOrEqual(MAX_OUTPUT)
+      out += (res.structuredContent as { content: string }).content
+      const m = meta(res)
+      if (m.complete) break
+      expect(m.omissions.join(' ')).toContain('continue with cursor')
+      cursor = m.next!.cursor
+    }
+    expect(out).toContain(big)
+  })
+
+  it('task_details defaults to identity plus available sections and returns selected sections', async () => {
     const out = textOf(await callTool('task_details', {}, ctx))
-    expect(out).toContain('Add hello')
-    expect(out).toContain('Add a hello endpoint')
-    expect(out).toContain('/tmp/a.png')
-    expect(out).toContain('Edit index.ts')
-    expect(out).toContain('reviewer (changes): Needs a test')
-    expect(out).toContain('Add test for /hello')
+    expect(out).toContain('Task t1: Add hello')
+    expect(out).toContain('Available sections:')
+    expect(out).not.toContain('Add a hello endpoint')
+    expect(out).not.toContain('/tmp/a.png')
+    expect(out).not.toContain('Edit index.ts')
+    const full = textOf(await callTool('task_details', { sections: ['description', 'attachments', 'plan', 'history'] }, ctx))
+    expect(full).toContain('Add a hello endpoint')
+    expect(full).toContain('/tmp/a.png')
+    expect(full).toContain('Edit index.ts')
+    expect(full).toContain('reviewer (changes): Needs a test')
+    expect(full).toContain('Add test for /hello')
+    expect((await callTool('task_details', { sections: ['secrets'] }, ctx)).isError).toBe(true)
     expect(textOf(await callTool('task_details', {}, { ...ctx, task: undefined }))).toContain('This run has no task')
+  })
+
+  it('task_details history defaults to the latest three retained entries, chronologically, and reaches the 10-entry window', async () => {
+    const history = Array.from({ length: 10 }, (_, i) => ({ role: 'worker', summary: `run ${i}` }))
+    const many = { ...ctx, task: { ...ctx.task!, history, totalHistoryCount: 14 } }
+    const latest = textOf(await callTool('task_details', { sections: ['history'] }, many))
+    expect(latest).toMatch(/run 7[\s\S]*run 8[\s\S]*run 9/)
+    expect(latest).not.toContain('run 6')
+    expect(latest).toContain('not complete task history')
+    expect(latest).toContain('historyOffset=0')
+    const all = textOf(await callTool('task_details', { sections: ['history'], historyOffset: 0, historyLimit: 10 }, many))
+    for (let i = 0; i < 10; i++) expect(all).toContain(`run ${i}`)
+    expect(all).toContain('not complete task history')
+    expect((await callTool('task_details', { sections: ['history'], historyLimit: 11 }, many)).isError).toBe(true)
   })
 
   it('reports unknown tools and a missing context as tool errors', async () => {
@@ -293,7 +382,6 @@ describe('prompts with and without project tools', () => {
     workerPrompt(task, plan, undefined, undefined, repoCtx, desc, { tools }),
     reviewerPrompt(task, 'DIFF', 'summary', undefined, false, undefined, repoCtx, desc, { tools }),
     humanFeedbackPrompt(task, 'more', { applied: false, resumed: true }, undefined, repoCtx, desc, plan, { tools }),
-    switchedProviderPrompt(task, 'continue', repoCtx, desc, { tools }),
     planPrompt(task, { repos: ['api'], repoDescriptions: { api: 'REPO DESCRIPTION TEXT' }, tools }),
     dispatchPrompt(task, overview, workers, undefined, undefined, { api: 'REPO DESCRIPTION TEXT' }, { tools })
   ]
@@ -305,15 +393,15 @@ describe('prompts with and without project tools', () => {
       expect(prompt).not.toContain('<repository_description')
       expect(prompt).toContain('<task>\nTitle: Do it')
     }
-    const [, worker, reviewer, , , , dispatch] = build(true)
+    const [, worker, reviewer, , , dispatch] = build(true)
     expect(worker).toContain('PLAN STEPS')
     expect(worker).toContain('<repository>')
     expect(reviewer).toContain('DIFF')
     expect(dispatch).toContain('<repositories>\n- api\n- fresh (no commits yet)\n</repositories>')
     expect(dispatch).not.toContain('origin git@example.com')
     expect(dispatch).not.toContain('manifests:')
-    expect(dispatch).toContain('Call project_overview first')
-    expect(dispatch).not.toContain('Use the repository descriptions above')
+    expect(dispatch).toContain('project_overview, project_instructions and selective repository_info')
+    expect(dispatch).not.toContain('repository descriptions, project instructions, README')
     expect(dispatch).toContain(WORKSPACE_TARGET)
   })
 
@@ -322,9 +410,9 @@ describe('prompts with and without project tools', () => {
       expect(prompt).not.toContain(PROJECT_TOOLS_NOTE)
       expect(prompt).toContain('REPO DESCRIPTION TEXT')
     }
-    const dispatch = build(false)[6]
+    const dispatch = build(false)[5]
     expect(dispatch).toContain('- api — branch main, origin git@example.com:x/api.git, manifests: package.json — "pkg desc"')
-    expect(dispatch).toContain('Use the repository descriptions above')
+    expect(dispatch).toContain('repository descriptions, project instructions, README')
     // The default (no mode) is the same as tools off.
     expect(workerPrompt(task, plan, undefined, undefined, repoCtx, desc)).toBe(build(false)[1])
   })

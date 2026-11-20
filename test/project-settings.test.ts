@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -31,6 +31,38 @@ describe('validateProjectSettings', () => {
       ...DEFAULT_SETTINGS,
       chatAgent: { provider: 'unknown', model: 'm' }
     })).toThrow(/Invalid project settings/)
+  })
+
+  it('strictly validates codexApps, sets false for new projects, and leaves legacy DEFAULT_SETTINGS absent', () => {
+    expect(DEFAULT_SETTINGS.codexApps).toBeUndefined()
+    expect(validateProjectSettings({ ...DEFAULT_SETTINGS, codexApps: false }).codexApps).toBe(false)
+    expect(validateProjectSettings({ ...DEFAULT_SETTINGS, codexApps: true }).codexApps).toBe(true)
+    expect(() => validateProjectSettings({ ...DEFAULT_SETTINGS, codexApps: 'false' })).toThrow(/Invalid project settings/)
+
+    const dir = mkdtempSync(join(tmpdir(), 'aide-proj-settings-'))
+    try {
+      initDb(dir)
+      const created = repo.createProject('NewProj', join(dir, 'repo'))
+      expect(created.settings.codexApps).toBe(false)
+
+      // Legacy project rows without codexApps keep undefined when loaded via withDefaults.
+      getDb().$client.prepare('INSERT INTO projects (id, name, path, settings, created_at) VALUES (?, ?, ?, ?, ?)').run(
+        'legacy-1',
+        'Legacy',
+        join(dir, 'legacy'),
+        JSON.stringify({}),
+        Date.now()
+      )
+      expect(repo.getProject('legacy-1').settings.codexApps).toBeUndefined()
+
+      // Round-trip toggling true and back to false.
+      const enabled = repo.updateProject(created.id, { settings: { ...created.settings, codexApps: true } })
+      expect(enabled.settings.codexApps).toBe(true)
+      expect(repo.getProject(created.id).settings.codexApps).toBe(true)
+    } finally {
+      getDb().$client.close()
+      rmSync(dir, { recursive: true, force: true })
+    }
   })
 })
 

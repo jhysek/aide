@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { existsSync, mkdtempSync, readdirSync, rmSync } from 'node:fs'
+import { existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, relative } from 'node:path'
 import Database from 'better-sqlite3'
@@ -10,6 +10,7 @@ import { spawnLines } from '../src/main/agents/process'
 import { claudeAdapter } from '../src/main/agents/claudeAdapter'
 import { codexAdapter } from '../src/main/agents/codexAdapter'
 import { humanFeedbackPrompt, workerPrompt } from '../src/main/orchestration/prompts'
+import { imageFingerprints, newImages } from '../src/main/orchestration/runContext'
 import { initAttachments, removeTaskAttachments, saveImages } from '../src/main/attachments'
 import { getDb, initDb } from '../src/main/db'
 import * as repo from '../src/main/repo'
@@ -47,6 +48,46 @@ describe('adapter image flags', () => {
     vi.mocked(spawnLines).mockClear()
     await codexAdapter.run(base, () => {}).result
     expect(argsOf()).not.toContain('--image')
+  })
+  it('keeps readablePaths and referenceFiles as --add-dir on claude without resending codex --image', async () => {
+    await claudeAdapter.run({ ...base, readablePaths: ['/tmp/r/a.png'], referenceFiles: ['/tmp/ref/pkt.txt'] }, () => {}).result
+    const cArgs = argsOf()
+    expect(cArgs).toContain('/tmp/r')
+    expect(cArgs).toContain('/tmp/ref')
+    vi.mocked(spawnLines).mockClear()
+    await codexAdapter.run({ ...base, readablePaths: ['/tmp/r/a.png'], referenceFiles: ['/tmp/ref/pkt.txt'] }, () => {}).result
+    expect(argsOf()).not.toContain('--image')
+  })
+})
+
+describe('per-session image fingerprinting and delta selection', () => {
+  it('deduplicates unchanged images and redelivers changed or newly added images', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'aide-img-fp-'))
+    try {
+      const a = join(dir, 'a.png')
+      const b = join(dir, 'b.png')
+      writeFileSync(a, 'bytes-a-v1')
+      writeFileSync(b, 'bytes-b-v1')
+      const attachments: TaskAttachment[] = [
+        { id: 'att-a', name: 'a.png', path: a, mimeType: 'image/png', size: 10, createdAt: 0 }
+      ]
+      const fp1 = imageFingerprints([a], attachments)
+      expect(fp1).toHaveLength(1)
+      expect(fp1[0].id).toBe('att-a')
+      expect(JSON.stringify(fp1)).not.toContain(dir)
+      expect(newImages([a], fp1, fp1, attachments)).toEqual([])
+
+      // Adding new image b delivers only b.
+      const fp2 = imageFingerprints([a, b], attachments)
+      expect(newImages([a, b], fp2, fp1, attachments)).toEqual([b])
+
+      // Changing bytes of a redelivers a.
+      writeFileSync(a, 'bytes-a-v2')
+      const fp3 = imageFingerprints([a, b], attachments)
+      expect(newImages([a, b], fp3, fp2, attachments)).toEqual([a])
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
   })
 })
 

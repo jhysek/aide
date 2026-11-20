@@ -4,6 +4,7 @@ import { canUseOpenRouterModel, openRouterFallbacks } from '../openrouter/catalo
 import { getAdapter } from '../agents/registry'
 import * as repo from '../repo'
 import { pickWorker } from './routing'
+import { resolveLaunchPolicy } from './runContext'
 import { fallbackTitle, isBlankTitle, sanitizeTitle, TITLE_SCHEMA, titlePrompt } from './titleText'
 
 export { fallbackTitle }
@@ -42,8 +43,19 @@ async function run(taskId: string): Promise<void> {
       /* use orchestrator */
     }
     const attempt = async (a: typeof agent) => {
+      const policy = resolveLaunchPolicy(a.provider, 'title')
       const proc = getAdapter(a.provider).run(
-        { cwd: project.path, model: a.model, prompt: titlePrompt(task.description), jsonSchema: TITLE_SCHEMA, readOnly: true },
+        {
+          cwd: project.path,
+          model: a.model,
+          prompt: titlePrompt(task.description),
+          jsonSchema: TITLE_SCHEMA,
+          readOnly: policy.readOnly,
+          profile: policy.profile,
+          webSearch: policy.webSearch,
+          skipProjectDocs: policy.skipProjectDocs,
+          codexApps: policy.codexApps
+        },
         () => {}
       )
       const timer = setTimeout(() => proc.cancel(), 60_000)

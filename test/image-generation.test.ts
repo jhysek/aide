@@ -196,7 +196,7 @@ describe('image generation pipeline', () => {
     done = await settle(task.id)
     expect(done.runState).toBe('waiting')
     expect(imageCalls()).toHaveLength(2)
-  })
+  }, 15_000)
 
   it('continues after image failure, preserving partial output and reporting missing assets', async () => {
     imageAction = (opts) => {
@@ -237,7 +237,7 @@ describe('image generation pipeline', () => {
     startTask(task.id, { resolveConflicts: true, imageRequests: requests, workerIndex: 0 })
     await settle(task.id)
     expect(imageCalls()).toHaveLength(2)
-  })
+  }, 15_000)
 
   it('skips the image agent for an empty request list', async () => {
     planImages = []

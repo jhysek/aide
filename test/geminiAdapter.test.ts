@@ -183,4 +183,21 @@ describe('geminiAdapter', () => {
     expect(() => geminiAdapter.run({ cwd: '/project', model: 'gemini-4-neon-high', prompt: 'hi', resumeSessionId: 'openrouter:x' }, () => {}))
       .toThrow(/OpenRouter/)
   })
+
+  it('passes --disable-slash-commands for title profile and --add-dir for readablePaths/referenceFiles', async () => {
+    await geminiAdapter.run({
+      cwd: '/project',
+      model: 'gemini-4-neon-high',
+      prompt: 'Title',
+      readOnly: true,
+      profile: 'title',
+      readablePaths: ['/tmp/img/a.png'],
+      referenceFiles: ['/tmp/ref/review.txt']
+    }, () => {}).result
+    const [cmd, args] = vi.mocked(spawnLines).mock.calls[0]
+    const agyArgs = cmd === 'sandbox-exec' ? args.slice(3) : args
+    expect(agyArgs).toContain('--disable-slash-commands')
+    expect(agyArgs).toContain('/tmp/img')
+    expect(agyArgs).toContain('/tmp/ref')
+  })
 })
