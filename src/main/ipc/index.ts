@@ -104,6 +104,7 @@ export function registerIpc(): void {
   handle(IPC.chatHistory, chat.history)
   handle(IPC.chatSend, chat.send)
   handle(IPC.chatCancel, chat.cancel)
+  handle(IPC.chatClear, chat.clear)
   handle(IPC.tasksList, tasks.list)
   handle(IPC.tasksCreate, tasks.create)
   handle(IPC.tasksAddAttachments, tasks.addAttachments)

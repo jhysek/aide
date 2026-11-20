@@ -248,5 +248,6 @@ export const operations: Readonly<Record<string, Operation>> = Object.freeze({
   'chat.send': operation('mutation', v.object({ ...project, content: v.string(32_000, true) }), (p) => chat.send(p.projectId, p.content)),
   'chat.cancel': operation('mutation', v.object({ ...project, messageId: v.id }), (p) => chat.cancel(p.projectId, p.messageId), (p) => {
     if (!repo.listChatMessages(p.projectId).some((m) => m.id === p.messageId)) throw new ServiceError('not_found', 'Message not found in this project.')
-  })
+  }),
+  'chat.clear': operation('mutation', v.object(project), (p) => chat.clear(p.projectId))
 })

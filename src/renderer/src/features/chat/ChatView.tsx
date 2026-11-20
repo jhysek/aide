@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { useStore as useZustandStore } from 'zustand'
-import { ArrowUp, MessageSquare, Square, LoaderCircle, ArrowUpRight } from 'lucide-react'
+import { ArrowUp, MessageSquare, Square, LoaderCircle, ArrowUpRight, Trash2 } from 'lucide-react'
 import { toast } from 'sonner'
 import type { AgentConfig, ChatMessage, Project } from '@shared/types'
 import { Button } from '@/components/ui'
@@ -51,7 +51,7 @@ export function ChatView({ project }: { project: Project }) {
   }
 
   function send() {
-    if (!savingModelRef.current) void chat.send(project.id)
+    if (!savingModelRef.current && !state.clearing) void chat.send(project.id)
   }
 
   return (
@@ -61,9 +61,20 @@ export function ChatView({ project }: { project: Project }) {
           <h1 className="text-[14px] font-medium">Project chat</h1>
           <p className="mt-0.5 text-[11px] text-muted">Read project files, research the web, and turn ideas into tasks.</p>
         </div>
-        <div className="flex w-60 shrink-0">
-          <ModelPicker models={models} value={agent} label="Chat model" requires={{ structuredOutput: true }} disabled={savingModel || state.sending || !!running}
-            onChange={(selected) => void selectModel(selected)} />
+        <div className="flex shrink-0 items-center gap-2">
+          <div className="flex w-60">
+            <ModelPicker models={models} value={agent} label="Chat model" requires={{ structuredOutput: true }}
+              disabled={savingModel || state.sending || state.clearing || !!running}
+              onChange={(selected) => void selectModel(selected)} />
+          </div>
+          <Button variant="ghost" size="sm" title="Clear chat history" aria-label="Clear chat history"
+            disabled={!state.loaded || state.loading || state.sending || state.clearing || !!running || state.messages.length === 0}
+            onClick={() => {
+              if (!window.confirm('Clear chat history for this project? Tasks created from chat are kept.')) return
+              void chat.clear(project.id)
+            }}>
+            <Trash2 size={13} /> {state.clearing ? 'Clearing…' : 'Clear'}
+          </Button>
         </div>
       </div>
       <div ref={scroll} onScroll={() => {
@@ -105,7 +116,7 @@ export function ChatView({ project }: { project: Project }) {
             <span className="text-[11px] text-faint">Enter to send · Shift+Enter for a new line</span>
             {running ? <Button onClick={() => void chat.stop(project.id, running.id)} size="sm"><Square size={12} /> Stop</Button> :
               <Button variant="primary" size="sm" onClick={send}
-                disabled={!state.loaded || state.loading || state.sending || savingModel || !state.draft.trim()}>
+                disabled={!state.loaded || state.loading || state.sending || state.clearing || savingModel || !state.draft.trim()}>
                 <ArrowUp size={13} /> {state.sending ? 'Sending…' : 'Send'}
               </Button>}
           </div>

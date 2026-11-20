@@ -30,6 +30,14 @@ export function chatHistory(projectId: string): ChatSnapshot {
   return { messages: repo.listChatMessages(projectId), activeMessageId: active.get(projectId)?.messageId ?? null }
 }
 
+export function clearChat(projectId: string): ChatSnapshot {
+  repo.getProject(projectId)
+  if (active.has(projectId)) throw new ServiceError('busy', 'Stop the running reply before clearing chat history.')
+  repo.clearChatMessages(projectId)
+  emit.chatCleared(projectId)
+  return { messages: [], activeMessageId: null }
+}
+
 /** Reserve synchronously; return acceptance before context loading or CLI execution. */
 export function sendChat(projectId: string, content: string): ChatSnapshot {
   if (typeof content !== 'string' || !content.trim()) throw new ServiceError('invalid_request', 'Enter a message to send.')

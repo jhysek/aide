@@ -561,6 +561,32 @@ describe('persistent commands and shared services', () => {
     await call('chat.cancel', { projectId: project.id, messageId }, 'cancel-chat')
     expect(chatHistory(project.id).activeMessageId).toBeNull()
   })
+
+  it('clears chat history idempotently, enforces busy/scope/permission, and keeps created tasks', async () => {
+    expect(operations['chat.clear']).toMatchObject({ kind: 'mutation', permission: 'control' })
+    expect(await call('chat.clear', { projectId: project.id })).toMatchObject({ ok: false, error: { code: 'invalid_request' } })
+    expect(await call('chat.clear', { projectId: project.id }, 'ro-clear', 'reader')).toMatchObject({ ok: false, error: { code: 'forbidden' } })
+    expect(await call('chat.clear', { projectId: other.id }, 'other-clear')).toMatchObject({ ok: false, error: { code: 'forbidden' } })
+
+    const keptTask = repo.createTask({ projectId: project.id, title: 'Created from chat', description: '' })
+    const running = await call('chat.send', { projectId: project.id, content: 'Running turn' }, 'running-send')
+    expect(running).toMatchObject({ ok: true })
+    expect(await call('chat.clear', { projectId: project.id }, 'busy-clear')).toMatchObject({ ok: false, error: { code: 'busy' } })
+    expect(chatHistory(project.id).messages).toHaveLength(2)
+
+    const messageId = chatHistory(project.id).activeMessageId!
+    await call('chat.cancel', { projectId: project.id, messageId }, 'cancel-before-clear')
+
+    const cleared = await call('chat.clear', { projectId: project.id }, 'clear-1')
+    expect(cleared).toEqual({ ok: true, result: { messages: [], activeMessageId: null } })
+    expect(chatHistory(project.id)).toEqual({ messages: [], activeMessageId: null })
+    expect(repo.listTasks(project.id).map((t) => t.id)).toEqual([keptTask.id])
+
+    await call('chat.send', { projectId: project.id, content: 'New turn after clear' }, 'send-after-clear')
+    expect(chatHistory(project.id).messages).toHaveLength(2)
+    expect(await call('chat.clear', { projectId: project.id }, 'clear-1')).toEqual(cleared)
+    expect(chatHistory(project.id).messages).toHaveLength(2)
+  })
 })
 
 it('keeps OpenRouter chat providers/exact model IDs on the existing remote contract without local secrets or budgets', async () => {

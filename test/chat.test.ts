@@ -5,7 +5,7 @@ import { join } from 'node:path'
 import type { AgentEvent, Project } from '../src/shared/types'
 import type { AgentResult, AgentRunOptions } from '../src/main/agents/types'
 
-vi.mock('../src/main/events', () => ({ emit: { taskChanged: vi.fn(), chatChanged: vi.fn() } }))
+vi.mock('../src/main/events', () => ({ emit: { taskChanged: vi.fn(), chatChanged: vi.fn(), chatCleared: vi.fn() } }))
 vi.mock('../src/main/orchestration/context', () => ({ loadProjectContext: vi.fn(), projectInstructions: vi.fn(() => 'Project instructions') }))
 vi.mock('../src/main/agents/registry', () => ({ getAdapter: vi.fn() }))
 vi.mock('../src/main/projectTools/script', () => ({ projectToolsScript: vi.fn(() => '/app/out/main/projectTools.js') }))
@@ -35,7 +35,7 @@ import { emit } from '../src/main/events'
 import { getAdapter } from '../src/main/agents/registry'
 import { loadProjectContext } from '../src/main/orchestration/context'
 import { writeProjectToolsContext } from '../src/main/projectTools/snapshot'
-import { cancelAllChats, cancelChat, chatHistory, sendChat } from '../src/main/chat/service'
+import { cancelAllChats, cancelChat, chatHistory, clearChat, sendChat } from '../src/main/chat/service'
 import { buildChatPrompt, CHAT_REPLY_LIMIT, chatHistoryForPrompt, validateChatResponse } from '../src/main/chat/prompt'
 import { WORKSPACE_GIT_WARNING, WORKSPACE_RULE } from '../src/main/orchestration/workspace'
 
@@ -379,6 +379,50 @@ describe('project chat lifecycle and persistence', () => {
     expect(() => sendChat(project.id, 'x'.repeat(32_001))).toThrow('32,000')
     expect(() => sendChat('missing', 'Hello')).toThrow('not found')
     expect(repo.listChatMessages(project.id)).toEqual([])
+  })
+
+  it('clears chat history, emits chatCleared, keeps tasks and other projects intact, and resets sequence', async () => {
+    sendChat(project.id, 'Remember secret phrase X99')
+    await tick()
+    calls[0].result.resolve(success({
+      reply: 'Created the task.',
+      tasks: [{ title: 'Kept task', description: 'Must survive chat clear' }]
+    }))
+    await tick()
+
+    const other = repo.createProject('Other', join(dir, 'other'))
+    repo.recordChatTurn(other.id, 'Other project message', other.settings.agents.orchestrator)
+
+    expect(clearChat(project.id)).toEqual({ messages: [], activeMessageId: null })
+    expect(emit.chatCleared).toHaveBeenCalledExactlyOnceWith(project.id)
+    expect(chatHistory(project.id)).toEqual({ messages: [], activeMessageId: null })
+    expect(repo.listTasks(project.id)).toHaveLength(1)
+    expect(repo.listTasks(project.id)[0].title).toBe('Kept task')
+    expect(repo.listChatMessages(other.id)).toHaveLength(2)
+
+    const next = sendChat(project.id, 'Fresh start')
+    expect(next.messages.map((m) => m.sequence)).toEqual([1, 2])
+    await tick()
+    expect(calls[1].opts.prompt).toContain('Fresh start')
+    expect(calls[1].opts.prompt).not.toContain('secret phrase X99')
+    expect(calls[1].opts.prompt).not.toContain('Created the task.')
+    calls[1].result.resolve(success({ reply: 'Fresh reply', tasks: [] }))
+    await tick()
+  })
+
+  it('rejects clearChat while a turn is running, then succeeds after cancel, and handles empty or missing projects', async () => {
+    expect(() => clearChat('missing')).toThrow('not found')
+    expect(clearChat(project.id)).toEqual({ messages: [], activeMessageId: null })
+    expect(emit.chatCleared).toHaveBeenCalledExactlyOnceWith(project.id)
+
+    sendChat(project.id, 'Still running')
+    await tick()
+    expect(() => clearChat(project.id)).toThrow('Stop the running reply before clearing chat history.')
+    expect(repo.listChatMessages(project.id)).toHaveLength(2)
+
+    cancelChat(project.id)
+    expect(clearChat(project.id)).toEqual({ messages: [], activeMessageId: null })
+    expect(chatHistory(project.id)).toEqual({ messages: [], activeMessageId: null })
   })
 })
 

@@ -79,6 +79,7 @@ export interface AideApi {
     history(projectId: string): Promise<ChatSnapshot>
     send(projectId: string, content: string): Promise<ChatSnapshot>
     cancel(projectId: string, messageId: string): Promise<void>
+    clear(projectId: string): Promise<ChatSnapshot>
   }
   tasks: {
     list(projectId: string): Promise<Task[]>
@@ -118,6 +119,7 @@ export interface AideApi {
   }
   on: {
     chatChanged(cb: (message: ChatMessage) => void): () => void
+    chatCleared(cb: (payload: { projectId: string }) => void): () => void
     taskChanged(cb: (task: Task) => void): () => void
     taskRemoved(cb: (payload: { id: string; projectId: string }) => void): () => void
     runEvent(cb: (payload: RunEvent & { taskId: string }) => void): () => void
@@ -192,7 +194,9 @@ export const IPC = {
   chatHistory: 'chat:history',
   chatSend: 'chat:send',
   chatCancel: 'chat:cancel',
+  chatClear: 'chat:clear',
   evChatChanged: 'ev:chatChanged',
+  evChatCleared: 'ev:chatCleared',
   tasksList: 'tasks:list',
   tasksCreate: 'tasks:create',
   tasksUpdate: 'tasks:update',

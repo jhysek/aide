@@ -8,10 +8,11 @@ export interface ProjectChat {
   loading: boolean
   loaded: boolean
   sending: boolean
+  clearing: boolean
   error: string | null
 }
 
-export const EMPTY_CHAT: ProjectChat = { messages: [], draft: '', loading: true, loaded: false, sending: false, error: null }
+export const EMPTY_CHAT: ProjectChat = { messages: [], draft: '', loading: true, loaded: false, sending: false, clearing: false, error: null }
 
 export function mergeChatMessages(current: ChatMessage[], incoming: ChatMessage[], projectId: string): ChatMessage[] {
   const byId = new Map(current.filter((m) => m.projectId === projectId).map((m) => [m.id, m]))
@@ -24,7 +25,7 @@ export function mergeChatMessages(current: ChatMessage[], incoming: ChatMessage[
 }
 
 /** Kept outside the view so drafts and pending sends survive tab/project switches. */
-export function createChatStore(api: Pick<AideApi, 'chat'> & { on: Pick<AideApi['on'], 'chatChanged'> }) {
+export function createChatStore(api: Pick<AideApi, 'chat'> & { on: Pick<AideApi['on'], 'chatChanged' | 'chatCleared'> }) {
   const store = createStore<{ projects: Record<string, ProjectChat> }>(() => ({ projects: {} }))
   const get = (id: string) => store.getState().projects[id] ?? EMPTY_CHAT
   const update = (id: string, patch: Partial<ProjectChat>) => store.setState((s) => ({ projects: { ...s.projects, [id]: { ...get(id), ...patch } } }))
@@ -34,19 +35,34 @@ export function createChatStore(api: Pick<AideApi, 'chat'> & { on: Pick<AideApi[
     draft(id: string, draft: string) { update(id, { draft }) },
     connect(id: string) {
       let alive = true
+      let settled = false
+      const pending: Array<{ type: 'changed'; message: ChatMessage } | { type: 'cleared' }> = []
       update(id, { loading: true, error: null })
-      // Subscribe first, then merge the snapshot by ID/revision; events may arrive during loading.
-      const unsubscribe = api.on.chatChanged((message) => { if (alive && message.projectId === id) merge(id, [message]) })
+      // Subscribe first and buffer until initial history resolves so clears/updates replay in order.
+      const unsubChanged = api.on.chatChanged((message) => {
+        if (!alive || message.projectId !== id) return
+        if (!settled) pending.push({ type: 'changed', message })
+        else merge(id, [message])
+      })
+      const unsubCleared = api.on.chatCleared((payload) => {
+        if (!alive || payload.projectId !== id) return
+        if (!settled) pending.push({ type: 'cleared' })
+        else update(id, { messages: [] })
+      })
       void api.chat.history(id).then((snapshot) => {
         if (!alive) return
-        merge(id, snapshot.messages)
-        update(id, { loading: false, loaded: true })
+        settled = true
+        let messages = mergeChatMessages([], snapshot.messages, id)
+        for (const ev of pending) {
+          messages = ev.type === 'cleared' ? [] : mergeChatMessages(messages, [ev.message], id)
+        }
+        update(id, { messages, loading: false, loaded: true })
       }, (error) => { if (alive) update(id, { loading: false, loaded: false, error: String(error) }) })
-      return () => { alive = false; unsubscribe() }
+      return () => { alive = false; unsubChanged(); unsubCleared() }
     },
     async send(id: string) {
       const before = get(id)
-      if (!before.loaded || before.loading || before.sending || before.messages.some((m) => m.status === 'running') || !before.draft.trim()) return
+      if (!before.loaded || before.loading || before.sending || before.clearing || before.messages.some((m) => m.status === 'running') || !before.draft.trim()) return
       const content = before.draft
       update(id, { sending: true, error: null })
       try {
@@ -57,6 +73,20 @@ export function createChatStore(api: Pick<AideApi, 'chat'> & { on: Pick<AideApi[
         update(id, { error: String(error) })
       } finally {
         update(id, { sending: false })
+      }
+    },
+    async clear(id: string) {
+      const before = get(id)
+      if (!before.loaded || before.loading || before.sending || before.clearing || before.messages.length === 0 || before.messages.some((m) => m.status === 'running')) return
+      const beforeIds = new Set(before.messages.map((m) => m.id))
+      update(id, { clearing: true, error: null })
+      try {
+        await api.chat.clear(id)
+        update(id, { messages: get(id).messages.filter((m) => !beforeIds.has(m.id)) })
+      } catch (error) {
+        update(id, { error: String(error) })
+      } finally {
+        update(id, { clearing: false })
       }
     },
     async stop(id: string, messageId: string) {

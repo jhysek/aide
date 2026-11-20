@@ -106,7 +106,8 @@ const api: AideApi = {
   chat: {
     history: invoke(IPC.chatHistory) as AideApi['chat']['history'],
     send: invoke(IPC.chatSend) as AideApi['chat']['send'],
-    cancel: invoke(IPC.chatCancel) as AideApi['chat']['cancel']
+    cancel: invoke(IPC.chatCancel) as AideApi['chat']['cancel'],
+    clear: invoke(IPC.chatClear) as AideApi['chat']['clear']
   },
   tasks: {
     list: invoke(IPC.tasksList) as AideApi['tasks']['list'],
@@ -139,6 +140,7 @@ const api: AideApi = {
   },
   on: {
     chatChanged: subscribe(IPC.evChatChanged),
+    chatCleared: subscribe(IPC.evChatCleared),
     taskChanged: subscribe(IPC.evTaskChanged),
     taskRemoved: subscribe(IPC.evTaskRemoved),
     runEvent: subscribe(IPC.evRunEvent),

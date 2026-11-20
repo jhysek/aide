@@ -46,6 +46,7 @@ export const emit = {
   projectChanged: (project: EventPayloads['projectChanged']) => publish('projectChanged', project, project.id),
   projectRemoved: (id: string) => publish('projectRemoved', { id }, id),
   chatChanged: (message: EventPayloads['chatChanged']) => publish('chatChanged', message, message.projectId),
+  chatCleared: (projectId: string) => publish('chatCleared', { projectId }, projectId),
   taskChanged: (task: EventPayloads['taskChanged']) => publish('taskChanged', task, task.projectId),
   taskRemoved: (id: string, projectId: string) => publish('taskRemoved', { id, projectId }, projectId),
   runEvent: (ev: EventPayloads['runEvent']) => publish('runEvent', ev, projectForTask(ev.taskId)),

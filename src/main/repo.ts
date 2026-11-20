@@ -363,6 +363,10 @@ export function listChatMessages(projectId: string): ChatMessage[] {
     .orderBy(asc(chatMessages.sequence)).all()
 }
 
+export function clearChatMessages(projectId: string): void {
+  getDb().delete(chatMessages).where(eq(chatMessages.projectId, projectId)).run()
+}
+
 export function recordChatTurn(projectId: string, content: string, agent: AgentConfig): ChatMessage[] {
   return getDb().transaction((tx) => {
     const last = tx.select().from(chatMessages).where(eq(chatMessages.projectId, projectId))

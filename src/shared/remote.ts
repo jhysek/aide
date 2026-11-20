@@ -41,6 +41,7 @@ export interface EventPayloads {
   projectChanged: Project
   projectRemoved: { id: string }
   chatChanged: ChatMessage
+  chatCleared: { projectId: string }
   taskChanged: Task
   taskRemoved: { id: string; projectId: string }
   runEvent: RunEvent & { taskId: string }
