@@ -41,6 +41,16 @@ describe('planPrompt', () => {
     expect(p).toContain('explicitly asks')
     expect(p).toContain('docs/x.md')
   })
+  it('asks for concise, implementation-complete task descriptions', () => {
+    const p = planPrompt({ title: 'T', description: 'split into tasks' } as never, { repos: [], documentPath: 'docs/x.md' })
+    expect(p).toContain('high-tier AI coding agent')
+    expect(p).toContain('implementation-complete')
+    expect(p).toContain('Plan: docs/x.md')
+    expect(p).not.toContain('..')
+    const q = planPrompt({ title: 'T', description: 'split into tasks' } as never, { repos: [] })
+    expect(q).not.toContain('Plan: ')
+    expect(q).not.toContain('..')
+  })
   it('on revision only the follow-up counts and existing tasks are listed', () => {
     const p = planPrompt({ title: 'T', description: 'split into tasks' } as never,
       { repos: [], existingPlan: '# T', revising: true, feedback: 'fix section 2', createdTasks: ['Task One'] })
