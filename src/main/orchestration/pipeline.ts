@@ -3,8 +3,9 @@ import { existsSync, statSync } from 'node:fs'
 import { dirname, join, relative } from 'node:path'
 import { getRepoDescription } from '@shared/repoDescriptions'
 import { TIERS, WORKSPACE_TARGET, repoScanDepth, type AgentConfig, type AgentEvent, type AgentRole, type ImageRequest, type Project, type Task, type Tier } from '@shared/types'
-import { fallbackChain, isUsageLimitError } from '../agents/fallback'
-import { openRouterFallbacks } from '../openrouter/catalog'
+import { exhaustionKey, fallbackChain, isUnavailableError, isUsageLimitError } from '../agents/fallback'
+import { resolveWorkers } from '../agents/workers'
+import { canUseOpenRouterModel, openRouterFallbacks } from '../openrouter/catalog'
 import { getAdapter } from '../agents/registry'
 import type { AgentProcess, AgentResult, AgentRunOptions } from '../agents/types'
 import { copyAttachments } from '../attachments'
@@ -57,7 +58,7 @@ class CancelledError extends Error {}
 interface Control {
   cancelled: boolean
   current: AgentProcess | null
-  /** Agents (`provider:model`) that hit their usage limit during this pipeline run. */
+  /** Providers (`claude`, `codex`, `gemini`) or OpenRouter models (`openrouter:model`) that hit limits or were unavailable during this pipeline run. */
   exhausted: Set<string>
   /** Steering messages from the user, waiting to be delivered to the worker. */
   steering: SteeringMessage[]
@@ -132,8 +133,8 @@ type RunOpts = Omit<AgentRunOptions, 'model'> & {
 }
 
 /**
- * Runs one agent, moving down the fallback chain (other provider's pair, then OpenRouter
- * models) when the usage limit is hit. Returns the agent that actually ran.
+ * Runs one agent, moving down the fallback chain (remaining subscription providers,
+ * then OpenRouter models) when the usage limit is hit. Returns the agent that actually ran.
  */
 async function runAgent(
   ctl: Control,
@@ -161,12 +162,17 @@ async function runAgent(
       opts = { ...opts, accountId }
     }
   }
-  const chain = fallbackChain(agent, role, (tier) => openRouterFallbacks(tier, { structuredOutput: !!opts.jsonSchema, imageInput: !!opts.images?.length }))
+  const orReq = { structuredOutput: !!opts.jsonSchema, imageInput: !!opts.images?.length }
+  const workers = resolveWorkers(repo.getProject(task.projectId).settings.agents.workers)
+  const chain = fallbackChain(agent, role, (tier) => openRouterFallbacks(tier, orReq), {
+    workers,
+    canUseOpenRouter: (model) => canUseOpenRouterModel(model, orReq)
+  })
   const describe = (a: AgentConfig) => a.provider === 'openrouter' ? `${label(a)} (OpenRouter${a.tier ? `, ${a.tier}` : ''})` : label(a)
   const original = agent
   let idx = 0
-  const nextIndex = (from: number) => { let i = from; while (i < chain.length && ctl.exhausted.has(agentKey(chain[i]))) i++; return i }
-  const start = ctl.exhausted.has(agentKey(agent)) ? nextIndex(1) : 0
+  const nextIndex = (from: number) => { let i = from; while (i < chain.length && ctl.exhausted.has(exhaustionKey(chain[i]))) i++; return i }
+  const start = ctl.exhausted.has(exhaustionKey(agent)) ? nextIndex(1) : 0
   if (start > 0 && start < chain.length) {
     idx = start
     agent = switchTo(chain[idx], `${label(original)} is out of usage — using ${describe(chain[idx])} instead`)
@@ -174,16 +180,19 @@ async function runAgent(
   for (;;) {
     const r = await runOnce(ctl, task, role, agent, opts)
     if (r.interrupted) return { res: r.res, agent, interrupted: true }
-    if (!r.res.isError || !isUsageLimitError(r.res)) return finish(r, role, agent, agent === original ? undefined : original)
-    ctl.exhausted.add(agentKey(agent))
+    const limitHit = isUsageLimitError(r.res)
+    const unavailable = idx > 0 && isUnavailableError(r.res)
+    if (!r.res.isError || (!limitHit && !unavailable)) return finish(r, role, agent, agent === original ? undefined : original)
+    ctl.exhausted.add(exhaustionKey(agent))
     const n = nextIndex(idx + 1)
     if (n >= chain.length) return finish(r, role, agent, agent === original ? undefined : original)
     const alt = chain[n]
-    const msg = `${label(agent)} hit its usage limit — switching to ${describe(alt)}`
+    const reason = limitHit ? 'hit its usage limit' : 'is unavailable'
+    const msg = `${label(agent)} ${reason} — switching to ${describe(alt)}`
     repo.addRunEvent(r.runId, task.id, { type: 'system', text: msg })
     setStatus(task.id, `${roleTitle(role)} · ${msg}`.slice(0, 160))
     const prev = agent
-    agent = switchTo(alt, `Continuing on ${describe(alt)} after ${label(prev)} hit its usage limit`)
+    agent = switchTo(alt, `Continuing on ${describe(alt)} after ${label(prev)} ${reason}`)
     idx = n
   }
 }
@@ -354,6 +363,7 @@ async function runPipeline(ctl: Control, taskId: string, opts: StartOptions): Pr
   let task = repo.getTask(taskId)
   const project = repo.getProject(task.projectId)
   const { agents, maxReviewRounds } = project.settings
+  const workers = resolveWorkers(agents.workers)
 
   const wasApplied = !!task.appliedCommit && !task.worktreePath
   const wasNeedsInput = task.runState === 'needs_input'
@@ -464,7 +474,7 @@ async function runPipeline(ctl: Control, taskId: string, opts: StartOptions): Pr
     let imageRequests: ImageRequest[] = []
     let planInstructions: string | undefined
 
-    const previous = lastWorker(taskId, agents.workers)
+    const previous = lastWorker(taskId, workers)
     // A follow-up prompt is planned by the orchestrator first; only conflict resolution goes straight to a worker.
     const isFollowUp = !!(opts.feedback || opts.feedbackImages?.length) && !opts.resolveConflicts
     // Answering a worker's own question is not a new prompt: resume that worker directly.
@@ -481,7 +491,7 @@ async function runPipeline(ctl: Control, taskId: string, opts: StartOptions): Pr
         finishWaiting(taskId, 'Main merged cleanly. Ready to apply.')
         return
       }
-      const pick = previous ?? { worker: pickWorker(agents.workers, 'standard').worker, sessionId: null }
+      const pick = previous ?? { worker: pickWorker(workers, 'standard').worker, sessionId: null }
       worker = pick.worker
       sessionId = pick.sessionId
       prompt = conflictPrompt(conflicts)
@@ -490,18 +500,18 @@ async function runPipeline(ctl: Control, taskId: string, opts: StartOptions): Pr
       sessionId = previous.sessionId
       prompt = humanFeedbackPrompt(task, opts.feedback ?? '', { applied: wasApplied, resumed: !!previous.sessionId }, opts.feedbackImages, repoCtx, repoDesc, null, mode)
     } else if (dispatched) {
-      worker = pickWorker(agents.workers, dispatched.tier, dispatched.workerIndex).worker
+      worker = pickWorker(workers, dispatched.tier, dispatched.workerIndex).worker
       prompt = workerPrompt(task, dispatched, opts.feedback, opts.feedbackImages, repoCtx, repoDesc, mode)
       imageRequests = dispatched.images
       planInstructions = dispatched.instructions
-    } else if (opts.workerIndex !== undefined && !isFollowUp && agents.workers[opts.workerIndex]) {
-      worker = agents.workers[opts.workerIndex]
+    } else if (opts.workerIndex !== undefined && !isFollowUp && workers[opts.workerIndex]) {
+      worker = workers[opts.workerIndex]
       prompt = workerPrompt(task, null, opts.feedback, opts.feedbackImages, repoCtx, repoDesc, mode)
       imageRequests = parseImageRequests(opts.imageRequests)
     } else {
       const { res } = await runAgent(ctl, task, 'orchestrator', agents.orchestrator, {
         cwd,
-        prompt: orchestratorPrompt(task, agents.workers, opts.feedback, opts.feedbackImages, repoDesc, isFollowUp && hasEarlierWork ? { applied: wasApplied } : undefined, mode),
+        prompt: orchestratorPrompt(task, workers, opts.feedback, opts.feedbackImages, repoDesc, isFollowUp && hasEarlierWork ? { applied: wasApplied } : undefined, mode),
         images,
         ...toolOpts,
         note: isFollowUp ? feedbackNote : undefined,
@@ -518,7 +528,7 @@ async function runPipeline(ctl: Control, taskId: string, opts: StartOptions): Pr
         finishNeedsInput(taskId, `${plan.question}${pending}`)
         return
       }
-      const pick = pickWorker(agents.workers, plan.tier, plan.workerIndex)
+      const pick = pickWorker(workers, plan.tier, plan.workerIndex)
       worker = pick.worker
       repo.addRunEvent(repo.listRuns(taskId).at(-1)!.id, taskId, {
         type: 'system',
@@ -703,6 +713,7 @@ async function dispatchTask(
   previousFailure: string | null
 ): Promise<{ needsInput: string } | { split: true } | { split: false; task: Task; plan: OrchestratorPlan; created: boolean }> {
   const { agents } = project.settings
+  const workers = resolveWorkers(agents.workers)
   let plan = task.dispatchPlan
   if (plan && (opts.feedback?.trim() || opts.feedbackImages?.length)) {
     repo.updateTask(task.id, { dispatchPlan: null })
@@ -715,7 +726,7 @@ async function dispatchTask(
     setStatus(task.id, `Orchestrator · ${label(agents.orchestrator)} is choosing repositories…`)
     const { res } = await runAgent(ctl, task, 'orchestrator', agents.orchestrator, {
       cwd: project.path,
-      prompt: dispatchPrompt(task, await describeRepos(project.path, repos), agents.workers,
+      prompt: dispatchPrompt(task, await describeRepos(project.path, repos), workers,
         [previousFailure, opts.feedback].filter(Boolean).join('\n\n'), opts.feedbackImages, project.settings.repoDescriptions, { tools }),
       images,
       webSearch: true,
@@ -753,7 +764,7 @@ async function dispatchTask(
 
   if (plan.assignments.length === 1) {
     const a = plan.assignments[0]
-    const worker = pickWorker(agents.workers, a.tier, a.workerIndex).worker
+    const worker = pickWorker(workers, a.tier, a.workerIndex).worker
     note(`Plan: ${plan.summary}\nRepository ${describe(a, worker)}`)
     return {
       split: false,
@@ -765,7 +776,7 @@ async function dispatchTask(
 
   const lines: string[] = []
   const inputs = plan.assignments.map((a) => {
-    const pick = pickWorker(agents.workers, a.tier, a.workerIndex)
+    const pick = pickWorker(workers, a.tier, a.workerIndex)
     const others = plan.assignments.filter((o) => o.repo !== a.repo).map((o) => o.repo)
     lines.push(`- ${describe(a, pick.worker)}`)
     return {
@@ -783,7 +794,7 @@ async function dispatchTask(
   for (const [i, c] of children.entries()) {
     if (task.attachments.length) repo.updateTask(c.id, { attachments: copyAttachments(c.id, task.attachments) })
     const a = plan.assignments[i]
-    startTask(c.id, { workerIndex: pickWorker(agents.workers, a.tier, a.workerIndex).index, imageRequests: parseImageRequests(a.images) })
+    startTask(c.id, { workerIndex: pickWorker(workers, a.tier, a.workerIndex).index, imageRequests: parseImageRequests(a.images) })
   }
   return { split: true }
 }

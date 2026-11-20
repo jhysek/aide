@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { normalizeClaudeUsage, normalizeCodexApiUsage, normalizeCodexRateLimits } from '../src/main/usage'
+import { normalizeAgyUsage, normalizeClaudeUsage, normalizeCodexApiUsage, normalizeCodexRateLimits } from '../src/main/usage'
 
 describe('normalizeClaudeUsage', () => {
   it('maps windows, handles missing resets_at and clamps', () => {
@@ -50,12 +50,39 @@ describe('normalizeCodexRateLimits', () => {
   })
 })
 
+describe('normalizeAgyUsage', () => {
+  it('converts Gemini Models remaining_fraction buckets into usedPercent windows', () => {
+    const w = normalizeAgyUsage({
+      status: 'SUCCESS',
+      command: {
+        name: 'usage',
+        data: {
+          groups: [
+            {
+              name: 'Gemini Models',
+              buckets: [
+                { id: 'gemini-weekly', window: 'weekly', remaining_fraction: 0.96, reset_time: '2026-11-27T08:54:14Z' },
+                { id: 'gemini-5h', window: '5h', remaining_fraction: 0.85, reset_time: '2026-11-20T13:54:14Z' }
+              ]
+            }
+          ]
+        }
+      }
+    })
+    expect(w.fiveHour?.usedPercent).toBeCloseTo(15)
+    expect(w.fiveHour?.resetsAt).toBe(Date.parse('2026-11-20T13:54:14Z'))
+    expect(w.weekly?.usedPercent).toBeCloseTo(4)
+    expect(w.weekly?.resetsAt).toBe(Date.parse('2026-11-27T08:54:14Z'))
+  })
+})
+
 describe('garbage input', () => {
   it('returns nulls', () => {
     for (const g of [null, undefined, 'x', 5, [], {}]) {
       expect(normalizeClaudeUsage(g)).toEqual({ fiveHour: null, weekly: null })
       expect(normalizeCodexApiUsage(g)).toEqual({ fiveHour: null, weekly: null })
       expect(normalizeCodexRateLimits(g, 0)).toEqual({ fiveHour: null, weekly: null })
+      expect(normalizeAgyUsage(g)).toEqual({ fiveHour: null, weekly: null })
     }
   })
 })

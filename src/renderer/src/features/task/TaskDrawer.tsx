@@ -142,7 +142,8 @@ function DrawerContent({ task, expanded }: { task: Task; expanded: boolean }) {
   }
 
   const hasChanges = !!summary?.hasChanges
-  const workers = project?.settings.agents.workers ?? []
+  const globalWorkers = useStore((s) => s.workers)
+  const workers = globalWorkers.length ? globalWorkers : (project?.settings.agents.workers ?? [])
 
   return (
     <>

@@ -1,15 +1,16 @@
 # aide
 
 A desktop orchestrator for AI coding agents. Write tasks on a kanban board, and a team of
-Claude and ChatGPT agents plans, implements and reviews them, each task in its own git
-worktree. Models run through your **subscriptions**, using the official `claude` (Claude Code)
-and `codex` (Codex CLI) command-line tools by default. Optional OpenRouter models use your own API key through the Codex coding runtime.
+Claude, ChatGPT and Gemini agents plans, implements and reviews them, each task in its own git
+worktree. Models run through your **subscriptions**, using the official `claude` (Claude Code),
+`codex` (Codex CLI) and `agy` (Antigravity CLI) command-line tools by default. Optional OpenRouter models use your own API key through the Codex coding runtime.
 
 ## Requirements
 
 - macOS, Node 22+ and pnpm
 - `claude` logged in to your Claude subscription (`claude` → `/login`)
 - `codex` logged in to your ChatGPT subscription (`codex login`)
+- `agy` (optional) Antigravity CLI signed in with your Google account (`agy`)
 - git
 
 ## Run
@@ -163,8 +164,10 @@ repo is used directly. Workers in a sub-repo also get the project folder's `AGEN
 Manual drag & drop is always allowed. Dragging a running task out of In Progress stops its
 agents, and dropping a task with unapplied changes into Done asks what to do with them.
 
-Agent permissions: Claude workers run with `--permission-mode auto`, and Codex workers use the
-`workspace-write` sandbox. Orchestrator and reviewer are read-only.
+Agent permissions: Claude workers run with `--permission-mode auto`, Codex workers use the
+`workspace-write` sandbox, and Gemini (`agy`) workers run with `--mode auto --dangerously-skip-permissions`.
+Orchestrator and reviewer are read-only (`agy` uses `--mode plan`). Antigravity CLI uses a single
+system login and reports 5-hour and weekly Gemini quota via `agy -p /usage`.
 
 ## Shortcuts
 

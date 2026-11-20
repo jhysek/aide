@@ -218,7 +218,9 @@ ${tiers}
 Available workers:
 ${roster}
 
-Choose the tier that matches the task, then the worker from that tier (by index). Prefer a
+Choose the tier that matches the task, then the worker from that tier (by index). Within a
+tier, workers are listed in priority order — pick the first worker in the chosen tier unless
+another is clearly better suited. Prefer a
 cheaper tier when it is enough; do not over-provision. Write the instructions so that a
 worker with no other context can do the task: the files involved, the approach, edge cases,
 and how to verify the result (tests or commands to run).
@@ -446,7 +448,8 @@ ${taskBlock(task, feedback)}${followup(feedback, feedbackImages)}${toolsNote(mod
 
 Each repository you pick becomes its own task, with its own worktree and its own worker, and
 the workers run at the same time without seeing each other. For each repository, choose the
-tier that matches its part of the work, then the worker from that tier (by index). Prefer a
+tier that matches its part of the work, then the worker from that tier (by index; within a tier
+workers are listed in priority order, so prefer the first unless another fits better). Prefer a
 cheaper tier when it is enough.
 
 Complexity tiers:

@@ -75,6 +75,12 @@ export function setFallbackEnabled(input: unknown): { fallback: boolean } {
   changed()
   return { fallback: parsed.data.enabled }
 }
+/** True when OpenRouter has a saved key and `model` is in the cached catalog meeting `req`. */
+export function canUseOpenRouterModel(model: string, req: OpenRouterRequirements): boolean {
+  try { if (!connection().hasKey) return false } catch { return false }
+  const meta = cachedModels().find((m) => m.model === model)
+  return !!meta && openRouterIssues(meta.openrouter, req).length === 0
+}
 /** Tiered OpenRouter models usable as a fallback for `tier`: requested tier, then more capable, then less capable. */
 export function openRouterFallbacks(tier: Tier, req: OpenRouterRequirements): AgentConfig[] {
   if (!fallbackEnabled()) return []

@@ -61,11 +61,11 @@ export function withWritableNpmCache<T extends Record<string, string | undefined
 
 /**
  * Environment for agent CLIs. API keys are removed on purpose: with a key present the CLIs
- * bill the API instead of using the user's Claude / ChatGPT subscription login.
+ * bill the API instead of using the user's Claude / ChatGPT / Google Gemini subscription login.
  */
 export function agentEnv(): NodeJS.ProcessEnv {
   const env = withWritableNpmCache(stripPackageManagerEnv({ ...process.env }))
-  for (const key of ['ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'OPENAI_API_KEY', 'OPENAI_BASE_URL', 'OPENAI_API_BASE', 'OPENROUTER_API_KEY', 'OPENROUTER_BASE_URL', 'AIDE_OPENROUTER_GATEWAY_TOKEN', 'CLAUDECODE', 'ELECTRON_RUN_AS_NODE']) {
+  for (const key of ['ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'OPENAI_API_KEY', 'OPENAI_BASE_URL', 'OPENAI_API_BASE', 'GEMINI_API_KEY', 'GOOGLE_API_KEY', 'OPENROUTER_API_KEY', 'OPENROUTER_BASE_URL', 'AIDE_OPENROUTER_GATEWAY_TOKEN', 'CLAUDECODE', 'ELECTRON_RUN_AS_NODE']) {
     delete env[key]
   }
   return env

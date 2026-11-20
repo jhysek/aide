@@ -1,4 +1,5 @@
 import type {
+  AgentConfig,
   ApplyResult,
   CopyResult,
   Column,
@@ -26,6 +27,11 @@ export interface AideApi {
   remoteAccess: import('./remoteAccess').RemoteAccessApi
   mcp: import('./mcp').McpApi
   subscriptions: import('./subscriptions').SubscriptionsApi
+  workers: {
+    get(): Promise<AgentConfig[]>
+    set(workers: AgentConfig[]): Promise<AgentConfig[]>
+    onChanged(cb: (workers: AgentConfig[]) => void): () => void
+  }
   projects: {
     list(): Promise<Project[]>
     /** Opens a folder picker; returns null when cancelled. */
@@ -144,6 +150,9 @@ export const IPC = {
   subscriptionsSetActive: 'subscriptions:setActive',
   subscriptionsRename: 'subscriptions:rename',
   evSubscriptionsChanged: 'subscriptions:changed',
+  workersGet: 'workers:get',
+  workersSet: 'workers:set',
+  evWorkersChanged: 'workers:changed',
   evRemoteAccessStatus: 'remoteAccess:status',
   evRemoteAccessPairing: 'remoteAccess:pairing',
   evRemoteAccessDevices: 'remoteAccess:devices',

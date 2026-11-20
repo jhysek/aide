@@ -1,8 +1,10 @@
+import { execFile } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { open, readdir, readFile, stat } from 'node:fs/promises'
 import { join } from 'node:path'
 import type { ProviderUsage, SubscriptionUsage, UsageWindow } from '@shared/types'
 import type { SubscriptionProvider } from '@shared/subscriptions'
+import { agentEnv } from './env'
 import { claudeCredentials, codexHome } from './subscriptions/credentials'
 import { accountConfigDir, activeAccountId, activeAccountLabel } from './subscriptions/store'
 
@@ -98,8 +100,8 @@ function activeDir(provider: SubscriptionProvider): string | null {
   }
 }
 
-const base = (provider: 'claude' | 'codex'): ProviderUsage => {
-  const accountLabel = activeAccountLabel(provider)
+const base = (provider: SubscriptionProvider, email?: string): ProviderUsage => {
+  const accountLabel = activeAccountLabel(provider, email)
   return { provider, status: 'unavailable', fiveHour: null, weekly: null, fetchedAt: Date.now(), ...(accountLabel ? { accountLabel } : {}) }
 }
 
@@ -218,14 +220,60 @@ async function fetchCodex(): Promise<ProviderUsage> {
   )
 }
 
+// ---------- Gemini (Antigravity CLI `agy`) ----------
+
+/** Parses `agy -p /usage --output-format json` (verified with agy 1.5.13). */
+export function normalizeAgyUsage(json: unknown): Windows {
+  const o = obj(json)
+  const groups: any[] = Array.isArray(o?.command?.data?.groups) ? o.command.data.groups : []
+  const group = groups.find((g) => typeof g?.name === 'string' && /gemini models/i.test(g.name)) ?? groups[0]
+  const buckets: any[] = Array.isArray(group?.buckets) ? group.buckets : []
+  const toWin = (b: any): UsageWindow | null => {
+    const rem = num(b?.remaining_fraction)
+    if (rem === null) return null
+    const t = typeof b?.reset_time === 'string' ? Date.parse(b.reset_time) : NaN
+    return { usedPercent: clamp((1 - rem) * 100), resetsAt: Number.isNaN(t) ? null : t }
+  }
+  const fiveHour = toWin(buckets.find((b) => b?.window === '5h'))
+  const weekly = toWin(buckets.find((b) => b?.window === 'weekly'))
+  return { fiveHour, weekly }
+}
+
+const AGY_AUTH_ERR = /auth|login|log in|sign in|not logged|credential|unauthenticated/i
+
+async function fetchGemini(): Promise<ProviderUsage> {
+  const out = base('gemini')
+  try {
+    const stdout = await new Promise<string>((resolve, reject) =>
+      execFile('agy', ['-p', '/usage', '--output-format', 'json'], { env: agentEnv(), timeout: 10_000 }, (err, outStr) =>
+        err ? reject(err) : resolve(outStr)
+      )
+    )
+    const parsed = obj(JSON.parse(stdout))
+    if (parsed?.status !== 'SUCCESS') {
+      const msg = typeof parsed?.error === 'string' ? parsed.error : ''
+      if (AGY_AUTH_ERR.test(msg)) return { ...out, message: `Not logged in — log in in ${LOGIN_HINT}` }
+      return { ...out, message: msg || 'Could not read Antigravity usage' }
+    }
+    const w = normalizeAgyUsage(parsed)
+    if (!w.fiveHour && !w.weekly) return { ...out, message: 'No Gemini usage data available' }
+    return { ...out, status: 'ok', ...w, source: 'api' }
+  } catch (e: any) {
+    if (e?.code === 'ENOENT') return { ...out, message: 'Antigravity CLI (`agy`) not found' }
+    const msg = `${e?.stderr ?? ''} ${e?.stdout ?? ''} ${e?.message ?? ''}`
+    if (AGY_AUTH_ERR.test(msg)) return { ...out, message: `Not logged in — log in in ${LOGIN_HINT}` }
+    return { ...out, message: 'Could not read Antigravity usage' }
+  }
+}
+
 // ---------- cache ----------
 
 const TTL = 60_000
 let cache: { at: number; value: SubscriptionUsage } | null = null
 let generation = 0
-let inflight: { claude?: Promise<ProviderUsage>; codex?: Promise<ProviderUsage> } = {}
+let inflight: Partial<Record<SubscriptionProvider, Promise<ProviderUsage>>> = {}
 
-function once(key: 'claude' | 'codex', fn: () => Promise<ProviderUsage>): Promise<ProviderUsage> {
+function once(key: SubscriptionProvider, fn: () => Promise<ProviderUsage>): Promise<ProviderUsage> {
   const slot = inflight
   return (slot[key] ??= fn()
     .catch((): ProviderUsage => ({ ...base(key), status: 'error', message: 'Unexpected error' }))
@@ -244,8 +292,12 @@ export function invalidateUsageCache(): void {
 export async function getSubscriptionUsage(opts?: { force?: boolean; minAge?: number }): Promise<SubscriptionUsage> {
   if (cache && Date.now() - cache.at < (opts?.force ? opts.minAge ?? 0 : TTL)) return cache.value
   const gen = generation
-  const [claude, codex] = await Promise.all([once('claude', fetchClaude), once('codex', fetchCodex)])
-  const value = { claude, codex }
+  const [claude, codex, gemini] = await Promise.all([
+    once('claude', fetchClaude),
+    once('codex', fetchCodex),
+    once('gemini', fetchGemini)
+  ])
+  const value = { claude, codex, gemini }
   // A result fetched for an account that is no longer active must not be cached.
   if (gen === generation) cache = { at: Date.now(), value }
   return value

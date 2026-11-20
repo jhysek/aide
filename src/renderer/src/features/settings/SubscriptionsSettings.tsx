@@ -18,9 +18,10 @@ const api = () => window.aide.subscriptions
 const PREFIX = 'subscription-login-'
 const MAX_OUTPUT = 256 * 1024
 
-const PROVIDERS: { id: SubscriptionProvider; title: string; cli: string }[] = [
+const PROVIDERS: { id: SubscriptionProvider; title: string; cli: string; singleAccountNote?: string }[] = [
   { id: 'claude', title: 'Claude (Claude Code)', cli: 'claude' },
-  { id: 'codex', title: 'Codex (ChatGPT)', cli: 'codex' }
+  { id: 'codex', title: 'Codex (ChatGPT)', cli: 'codex' },
+  { id: 'gemini', title: 'Gemini (Antigravity CLI)', cli: 'agy', singleAccountNote: 'Uses a single system login' }
 ]
 
 const STATUS: Record<SubscriptionStatus, { label: string; className: string; title?: string }> = {
@@ -104,9 +105,9 @@ export function SubscriptionsSettingsPanel() {
   return (
     <div className="space-y-5">
       <p className="text-muted">
-        Subscriptions are used through the Claude Code and Codex CLIs, never through an API key. Each extra account is
-        stored in its own isolated config dir inside aIDE. The active account is used for all new agent runs; a resumed
-        session keeps the account it started with.
+        Subscriptions are used through the Claude Code, Codex and Antigravity (`agy`) CLIs, never through an API key. Extra
+        Claude and Codex accounts are stored in isolated config dirs inside aIDE. The active account is used for all new agent
+        runs; a resumed session keeps the account it started with.
       </p>
       {error && <p role="alert" className="break-words text-failed">{error}</p>}
       {login && <LoginTerminal key={login.terminalId} login={login} onClose={() => setLogin(null)} />}
@@ -114,7 +115,9 @@ export function SubscriptionsSettingsPanel() {
         <section key={p.id} className="space-y-2" aria-labelledby={`subscriptions-${p.id}`}>
           <div className="flex items-center justify-between gap-2">
             <h3 id={`subscriptions-${p.id}`} className="text-[13px] font-semibold">{p.title}</h3>
-            <Button size="sm" disabled={busy} onClick={() => void add(p.id, p.title)}><Plus size={13} /> Add account</Button>
+            {p.singleAccountNote
+              ? <span className="text-xs text-faint">{p.singleAccountNote}</span>
+              : <Button size="sm" disabled={busy} onClick={() => void add(p.id, p.title)}><Plus size={13} /> Add account</Button>}
           </div>
           {!accounts && <p className="text-muted">Loading…</p>}
           {accounts?.[p.id].map((account) => (

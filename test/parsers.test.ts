@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
-import { parseClaudeLine, parseCodexLine, unwrapShell, type ClaudeParseState, type CodexParseState } from '../src/main/agents/parsers'
+import { parseClaudeLine, parseCodexLine, parseGeminiLine, unwrapShell, type ClaudeParseState, type CodexParseState, type GeminiParseState } from '../src/main/agents/parsers'
 import type { AgentEvent } from '../src/shared/types'
 
 const lines = (name: string) =>
@@ -146,5 +146,57 @@ describe('rate_limit_event', () => {
     expect(s.rateLimited).toBeFalsy()
     parseClaudeLine({ type: 'rate_limit_event', rate_limit_info: { status: 'rejected' } }, s)
     expect(s.rateLimited).toBe(true)
+  })
+})
+
+describe('parseGeminiLine', () => {
+  const state: GeminiParseState = { sessionId: null, finalText: '', structured: null, isError: false }
+  const events: AgentEvent[] = lines('gemini-stream.jsonl').flatMap((o) => parseGeminiLine(o, state))
+
+  it('captures conversation_id from init', () => {
+    expect(state.sessionId).toBe('731515c7-3b8f-4831-a50a-a5cac02d3898')
+    expect(events[0]).toEqual({ type: 'session', sessionId: '731515c7-3b8f-4831-a50a-a5cac02d3898' })
+  })
+
+  it('maps tool step_update events', () => {
+    expect(events).toContainEqual({ type: 'tool', name: 'write_to_file', input: '/tmp/project/hi.txt' })
+    expect(events).toContainEqual({ type: 'tool_result', output: 'Wrote /tmp/project/hi.txt', isError: false })
+  })
+
+  it('accumulates agent_response text_delta into finalText', () => {
+    expect(state.finalText).toBe('DONE')
+    expect(events.filter((e) => e.type === 'text')).toEqual([
+      { type: 'text', text: 'DO' },
+      { type: 'text', text: 'NE' }
+    ])
+  })
+
+  it('reports usage and final result', () => {
+    expect(events).toContainEqual({ type: 'usage', inputTokens: 120, outputTokens: 30 })
+    expect(state.isError).toBe(false)
+    expect(state.resultEmitted).toBe(true)
+    expect(events.at(-1)).toEqual({ type: 'result', text: 'DONE', isError: false })
+  })
+
+  it('reads structured_output and marks error results as failures', () => {
+    const ok: GeminiParseState = { sessionId: null, finalText: '', structured: null, isError: false }
+    parseGeminiLine({ event: 'result', result: { conversation_id: 'c1', status: 'SUCCESS', response: '{"ok":true}', structured_output: { ok: true } } }, ok)
+    expect(ok.structured).toEqual({ ok: true })
+    expect(ok.isError).toBe(false)
+
+    const err: GeminiParseState = { sessionId: null, finalText: '', structured: null, isError: false }
+    const out = parseGeminiLine({ event: 'result', result: { conversation_id: 'c2', status: 'ERROR', response: '', error: 'RESOURCE_EXHAUSTED: Quota exceeded' } }, err)
+    expect(err.isError).toBe(true)
+    expect(err.errorMessage).toBe('RESOURCE_EXHAUSTED: Quota exceeded')
+    expect(out.at(-1)).toEqual({ type: 'result', text: '', isError: true })
+  })
+
+  it('maps tool step errors', () => {
+    const s: GeminiParseState = { sessionId: null, finalText: '', structured: null, isError: false }
+    const out = parseGeminiLine({
+      event: 'step_update',
+      step_update: { step_index: 2, state: 'ERROR', step_type: 'tool', tool_name: 'run_command', tool_info: { name: 'run_command', parameters: { CommandLine: 'ls' }, error: { type: 'TOOL_ERROR', message: 'denied' } } }
+    }, s)
+    expect(out).toContainEqual({ type: 'tool_result', output: 'denied', isError: true })
   })
 })

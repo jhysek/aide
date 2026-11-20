@@ -46,6 +46,11 @@ const api: AideApi = {
     rename: invoke(IPC.subscriptionsRename) as AideApi['subscriptions']['rename'],
     onChanged: subscribe(IPC.evSubscriptionsChanged)
   },
+  workers: {
+    get: invoke(IPC.workersGet) as AideApi['workers']['get'],
+    set: invoke(IPC.workersSet) as AideApi['workers']['set'],
+    onChanged: subscribe(IPC.evWorkersChanged)
+  },
   remoteAccess: {
     getSettings: invoke('remoteAccess.getSettings') as AideApi['remoteAccess']['getSettings'],
     setSettings: invoke('remoteAccess.setSettings') as AideApi['remoteAccess']['setSettings'],

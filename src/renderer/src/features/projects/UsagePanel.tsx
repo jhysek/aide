@@ -168,6 +168,7 @@ export function UsagePanel() {
         <>
           <Provider name="Claude" u={data.claude} />
           <Provider name="Codex" u={data.codex} />
+          <Provider name="Gemini" u={data.gemini} />
         </>
       ) : (
         <div className="text-[11px] text-faint">Loading…</div>

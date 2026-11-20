@@ -3,7 +3,7 @@ import { SHOW_MCP_SETTINGS } from '@/lib/features'
 import { useEffect, useState, type ReactNode } from 'react'
 import { AnimatePresence, motion } from 'motion/react'
 import { toast } from 'sonner'
-import { Bot, Eye, FileText, EyeOff, GitBranch, ImageIcon, Network, Plus, RefreshCw, Trash2, X } from 'lucide-react'
+import { Bot, Eye, FileText, EyeOff, GitBranch, ImageIcon, Network, RefreshCw, Trash2, X } from 'lucide-react'
 import { cn } from '@/lib/cn'
 import { Button, Input, Label, Select } from '@/components/ui'
 import { ModelPicker } from '@/components/ModelPicker'
@@ -16,10 +16,8 @@ import {
   docsDir,
   MAX_REPO_SCAN_DEPTH,
   repoScanDepth,
-  TIERS,
   type Project,
-  type ProjectContextFiles,
-  type Tier
+  type ProjectContextFiles
 } from '@shared/types'
 
 export function ProjectSettings() {
@@ -260,8 +258,13 @@ function SettingsBody({ project, onClose }: { project: Project; onClose: () => v
           {Object.keys(draft.settings.mcpOverrides ?? {}).length > 0 && <Button size="sm" variant="ghost" onClick={() => setSetting('mcpOverrides', undefined)}>Use global defaults</Button>}
         </Section>}
 
-        <Section title="Agents" description="Who does what. Subscriptions are used through the Claude Code and Codex CLIs; OpenRouter models use your API key through Codex and the shared weekly limit.">
-          <Button size="sm" variant="ghost" className="mb-2" onClick={() => useStore.getState().set({ globalSettingsOpen: true, globalSettingsTab: 'subscriptions' })}>Manage subscriptions</Button>
+        <Section title="Agents" description="Who does what. Subscriptions are used through the Claude Code, Codex and Antigravity (`agy`) CLIs; OpenRouter models use your API key through Codex and the shared weekly limit.">
+          <div className="mb-2 flex flex-wrap gap-1.5">
+            <Button size="sm" variant="ghost" onClick={() => useStore.getState().set({ globalSettingsOpen: true, globalSettingsTab: 'subscriptions' })}>Manage subscriptions</Button>
+            <Button size="sm" variant="ghost" onClick={() => useStore.getState().set({ globalSettingsOpen: true, globalSettingsTab: 'workers' })}>
+              <Bot size={13} /> Workers &amp; fallback tiers
+            </Button>
+          </div>
           <div className="space-y-2">
             <RoleRow icon={<Network size={14} />} title="Orchestrator" hint="Plans tasks and picks a worker">
               <ModelPicker models={models} value={agents.orchestrator} requires={{ structuredOutput: true }} onChange={(a) => setAgents({ orchestrator: a })} />
@@ -273,65 +276,9 @@ function SettingsBody({ project, onClose }: { project: Project; onClose: () => v
               <ModelPicker models={models} value={agents.imageGenerator} requires={{ imageGeneration: true }} onChange={(a) => setAgents({ imageGenerator: a })} />
             </RoleRow>
           </div>
-
-          <div className="mt-5 mb-2 flex items-center gap-2">
-            <Bot size={14} className="text-muted" />
-            <span className="text-[13px] font-medium">Workers</span>
-            <span className="text-[12px] text-faint">The orchestrator routes each task to a tier</span>
-            <Button
-              size="sm"
-              variant="ghost"
-              className="ml-auto"
-              onClick={() => setAgents({ workers: [...agents.workers, { provider: 'claude', model: 'claude-sonnet-5-5', label: 'Sonnet 5.5', tier: 'standard' }] })}
-            >
-              <Plus size={13} /> Add worker
-            </Button>
-          </div>
-          <div className="space-y-1.5">
-            {[...agents.workers]
-              .map((w, i) => ({ w, i }))
-              .sort((a, b) => tierRank(b.w.tier) - tierRank(a.w.tier))
-              .map(({ w, i }) => (
-                <div key={i} className="flex items-center gap-2 rounded-xl border border-line bg-white/[0.02] p-2">
-                  <TierPill tier={w.tier ?? 'standard'} />
-                  <ModelPicker
-                    models={models}
-                    value={w}
-                    // Trivial workers also write background task titles, which use structured output.
-                    requires={{ structuredOutput: (w.tier ?? 'standard') === 'trivial' }}
-                    onChange={(a) => setAgents({ workers: agents.workers.map((x, j) => (j === i ? { ...a, tier: x.tier } : x)) })}
-                  />
-                  <Select
-                    value={w.tier ?? 'standard'}
-                    onChange={(v) =>
-                      setAgents({ workers: agents.workers.map((x, j) => (j === i ? { ...x, tier: v as Tier } : x)) })
-                    }
-                    className="w-28"
-                  >
-                    {TIERS.map((t) => (
-                      <option key={t.id} value={t.id}>
-                        {t.title}
-                      </option>
-                    ))}
-                  </Select>
-                  <Button
-                    variant="ghost"
-                    size="icon"
-                    disabled={agents.workers.length <= 1}
-                    onClick={() => setAgents({ workers: agents.workers.filter((_, j) => j !== i) })}
-                  >
-                    <Trash2 size={13} />
-                  </Button>
-                </div>
-              ))}
-          </div>
-          <ul className="mt-3 grid grid-cols-2 gap-x-4 gap-y-1 text-[11px] text-faint">
-            {TIERS.map((t) => (
-              <li key={t.id}>
-                <span className="text-muted">{t.title}:</span> {t.hint}
-              </li>
-            ))}
-          </ul>
+          <p className="mt-2.5 text-[11.5px] text-faint">
+            Workers and per-tier fallback priorities are configured globally in Settings → Workers &amp; tiers.
+          </p>
         </Section>
 
         <Section title="Pipeline">
@@ -505,22 +452,6 @@ function SettingsBody({ project, onClose }: { project: Project; onClose: () => v
         </Button>
       </footer>
     </>
-  )
-}
-
-const tierRank = (t?: Tier) => TIERS.findIndex((x) => x.id === (t ?? 'standard'))
-
-function TierPill({ tier }: { tier: Tier }) {
-  const cls: Record<Tier, string> = {
-    hard: 'text-[#ff9ec1] border-[#ff9ec1]/30 bg-[#ff9ec1]/10',
-    standard: 'text-accent border-accent/30 bg-accent/10',
-    light: 'text-accent-2 border-accent-2/30 bg-accent-2/10',
-    trivial: 'text-muted border-line bg-white/[0.04]'
-  }
-  return (
-    <span className={cn('w-[68px] shrink-0 rounded-md border py-0.5 text-center text-[10.5px] font-semibold tracking-wide uppercase', cls[tier])}>
-      {tier}
-    </span>
   )
 }
 

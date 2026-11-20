@@ -4,13 +4,20 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, wr
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
-// Keychain / CLI calls: `security` fails with `keychainCode` (44 = item not found); everything else succeeds.
-const exec = vi.hoisted(() => ({ keychainCode: 44 as number | null, calls: [] as { cmd: string; args: string[]; env?: Record<string, string | undefined> }[] }))
+// Keychain / CLI calls: `security` fails with `keychainCode` (44 = item not found); `agy` returns `agyUsage`; everything else succeeds.
+const exec = vi.hoisted(() => ({
+  keychainCode: 44 as number | null,
+  agyResult: { error: Object.assign(new Error('authentication required'), { code: 1 }) as Error | null, stdout: '' },
+  calls: [] as { cmd: string; args: string[]; env?: Record<string, string | undefined> }[]
+}))
 vi.mock('node:child_process', async (original) => ({
   ...await original<typeof import('node:child_process')>(),
   execFile: (cmd: string, args: string[], opts: { env?: Record<string, string> }, callback: (error: Error | null, stdout?: string) => void) => {
     exec.calls.push({ cmd, args, env: opts?.env })
     if (cmd === 'security') return callback(Object.assign(new Error('security failed'), { code: exec.keychainCode }))
+    if ((cmd === 'agy' || cmd.endsWith('/agy')) && args.includes('/usage')) {
+      return callback(exec.agyResult.error, exec.agyResult.stdout)
+    }
     callback(null, '')
   }
 }))
@@ -26,9 +33,10 @@ vi.mock('../src/main/terminal/ptyManager', () => ({
 }))
 
 import { initDb, getDb } from '../src/main/db'
+import { writeSetting } from '../src/main/appSettings'
 import { DEFAULT_ACCOUNT_ID } from '../src/shared/subscriptions'
-import { accountEnv, accountExists, activeAccountId, configureSubscriptions, createAccount, deleteAccount, isManagedDir, normalizeLabel, renameAccount, setActiveAccount, storedAccounts } from '../src/main/subscriptions/store'
-import { claudeAccountInfo, claudeKeychainService, codexAccountInfo, codexIdentity, decodeJwtPayload } from '../src/main/subscriptions/credentials'
+import { SUBSCRIPTIONS_KEY, accountEnv, accountExists, activeAccountId, configureSubscriptions, createAccount, deleteAccount, isManagedDir, normalizeLabel, renameAccount, setActiveAccount, storedAccounts } from '../src/main/subscriptions/store'
+import { agyAccountInfo, claudeAccountInfo, claudeKeychainService, codexAccountInfo, codexIdentity, decodeJwtPayload } from '../src/main/subscriptions/credentials'
 import { addAccount, listAccounts, loginAccount, removeAccount } from '../src/main/subscriptions/service'
 import { getSubscriptionUsage, invalidateUsageCache } from '../src/main/usage'
 
@@ -45,6 +53,7 @@ beforeEach(() => {
   process.env.CLAUDE_CONFIG_DIR = join(dir, 'default-claude')
   process.env.CODEX_HOME = join(dir, 'default-codex')
   exec.keychainCode = 44
+  exec.agyResult = { error: Object.assign(new Error('authentication required'), { code: 1 }), stdout: '' }
   exec.calls.length = 0
   reads.length = 0
   pty.ensure.length = 0
@@ -105,6 +114,14 @@ describe('subscription account store', () => {
     expect(accountEnv('claude', DEFAULT_ACCOUNT_ID.claude)).toEqual({})
     // An id of another provider never leaks across.
     expect(accountEnv('codex', c.id)).toEqual({ CODEX_HOME: x.configDir })
+    // Antigravity CLI uses the single system login (no config-dir override env var).
+    expect(accountEnv('gemini')).toEqual({})
+    expect(accountEnv('gemini', DEFAULT_ACCOUNT_ID.gemini)).toEqual({})
+  })
+
+  it('loads legacy persisted state that has no active.gemini key', () => {
+    writeSetting(SUBSCRIPTIONS_KEY, { accounts: [], active: { claude: null, codex: null } })
+    expect(activeAccountId('gemini')).toBe(DEFAULT_ACCOUNT_ID.gemini)
   })
 })
 
@@ -138,6 +155,10 @@ describe('credentials', () => {
     expect(await claudeAccountInfo(claude)).toEqual({ status: 'ok', email: 'a@example.com', plan: 'max' })
     writeFileSync(join(claude, '.credentials.json'), JSON.stringify({ claudeAiOauth: { accessToken: 't', expiresAt: 1 } }))
     expect((await claudeAccountInfo(claude)).status).toBe('expired')
+
+    expect(await agyAccountInfo()).toEqual({ status: 'logged-out' })
+    exec.agyResult = { error: null, stdout: JSON.stringify({ status: 'SUCCESS', command: { name: 'usage', data: { groups: [] } } }) }
+    expect(await agyAccountInfo()).toEqual({ status: 'ok' })
   })
 
   it.runIf(process.platform === 'darwin')('reports unknown when the keychain cannot be read', async () => {
@@ -150,7 +171,7 @@ describe('subscription service', () => {
   const fakeCli = () => {
     const bin = join(dir, 'bin')
     mkdirSync(bin, { recursive: true })
-    for (const name of ['claude', 'codex']) { writeFileSync(join(bin, name), '#!/bin/sh\n'); chmodSync(join(bin, name), 0o755) }
+    for (const name of ['claude', 'codex', 'agy']) { writeFileSync(join(bin, name), '#!/bin/sh\n'); chmodSync(join(bin, name), 0o755) }
     process.env.PATH = bin
   }
 
@@ -199,6 +220,17 @@ describe('subscription service', () => {
     expect(call.args).toEqual(['auth', 'logout'])
     expect(call.env?.CLAUDE_CONFIG_DIR).toBe(process.env.CLAUDE_CONFIG_DIR)
   })
+
+  it('uses a single system login for Antigravity CLI (agy) and signs out via /logout', async () => {
+    fakeCli()
+    await expect(addAccount('gemini')).rejects.toThrow(/single system login/)
+    loginAccount(DEFAULT_ACCOUNT_ID.gemini)
+    expect(pty.ensure.at(-1)?.launch).toMatchObject({ command: join(dir, 'bin', 'agy'), args: [], env: {} })
+
+    const after = await removeAccount(DEFAULT_ACCOUNT_ID.gemini)
+    expect(after.gemini.map((a) => a.id)).toEqual([DEFAULT_ACCOUNT_ID.gemini])
+    expect(exec.calls.find((c) => c.cmd.endsWith('agy') && c.args.includes('/logout'))).toMatchObject({ args: ['-p', '/logout'] })
+  })
 })
 
 describe('usage follows the active account', () => {
@@ -229,6 +261,7 @@ describe('usage follows the active account', () => {
     expect(reads).toContain(join(codex.configDir, 'auth.json'))
     expect(after.claude).toMatchObject({ status: 'ok', accountLabel: 'Claude work' })
     expect(after.codex).toMatchObject({ status: 'ok', accountLabel: 'Codex work' })
+    expect(after.gemini).toMatchObject({ provider: 'gemini', status: 'unavailable', fiveHour: null, weekly: null, message: expect.stringMatching(/Settings → Subscriptions/) })
     const auth = fetchMock.mock.calls.map((c) => (c as any)[1].headers.Authorization)
     expect(auth).toEqual(expect.arrayContaining(['Bearer claude-token', 'Bearer codex-token']))
   })

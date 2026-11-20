@@ -116,7 +116,7 @@ function OpenRouterModelChooser({ catalog, connection, busy, onChange, onTier, o
         </>}
     </div>}
     {catalog.enabled.length > 0 && <div className="space-y-1">
-      <label className="flex items-center gap-2 text-xs" title="Fallback starts only after the subscription model and its counterpart on the other provider have both hit their usage limits. It picks the configured tier, or the nearest one, preferring a more capable tier. Fallback runs are paid and count against the weekly USD limit.">
+      <label className="flex items-center gap-2 text-xs" title="Fallback starts only after the subscription providers (Claude, Codex and Gemini) have hit their usage limits or are unavailable. It picks the configured tier, or the nearest one, preferring a more capable tier. Fallback runs are paid and count against the weekly USD limit.">
         <input type="checkbox" checked={catalog.fallback} disabled={busy} onChange={(e) => onFallback(e.target.checked)} /> Use tiered models as fallback when subscription limits run out
       </label>
       {catalog.fallback && !Object.keys(catalog.tiers).length && <p className="text-xs text-muted">No model has a tier yet, so there is nothing to fall back to.</p>}

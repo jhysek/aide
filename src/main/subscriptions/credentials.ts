@@ -141,3 +141,26 @@ export async function codexAccountInfo(configDir: string | null): Promise<Accoun
   if (str(auth?.OPENAI_API_KEY)) return { status: 'ok', plan: 'API key' }
   return { status: 'logged-out' }
 }
+
+// ---------- Gemini (Antigravity CLI `agy`) ----------
+
+const AGY_AUTH_ERR = /auth|login|log in|sign in|not logged|credential|unauthenticated/i
+
+/**
+ * Checks Antigravity CLI (`agy`) login status via `agy -p /usage --output-format json`
+ * (verified with agy 1.5.13: local CLI command, zero model tokens).
+ * `agy` stores credentials in the OS keyring and supports a single system login.
+ */
+export async function agyAccountInfo(): Promise<AccountInfo> {
+  try {
+    const stdout = await run('agy', ['-p', '/usage', '--output-format', 'json'], 10_000)
+    const parsed = obj(JSON.parse(stdout))
+    if (parsed?.status === 'SUCCESS') return { status: 'ok' }
+    const err = str(parsed?.error) ?? ''
+    return { status: AGY_AUTH_ERR.test(err) ? 'logged-out' : 'unknown' }
+  } catch (e: any) {
+    if (e?.code === 'ENOENT') return { status: 'logged-out' }
+    const msg = `${e?.stderr ?? ''} ${e?.stdout ?? ''} ${e?.message ?? ''}`
+    return { status: AGY_AUTH_ERR.test(msg) ? 'logged-out' : 'unknown' }
+  }
+}

@@ -19,10 +19,14 @@ interface StoredState {
 }
 
 export const SUBSCRIPTIONS_KEY = 'subscriptions.accounts'
-export const PROVIDERS: SubscriptionProvider[] = ['claude', 'codex']
+export const PROVIDERS: SubscriptionProvider[] = ['claude', 'codex', 'gemini']
 export const DEFAULT_LABEL = 'Default (system CLI login)'
-/** Env var each CLI reads to locate its config dir (credentials, sessions, settings). */
-export const CONFIG_ENV: Record<SubscriptionProvider, 'CLAUDE_CONFIG_DIR' | 'CODEX_HOME'> = { claude: 'CLAUDE_CONFIG_DIR', codex: 'CODEX_HOME' }
+/** Env var each CLI reads to locate its config dir, or null when only the system login is supported (`agy`). */
+export const CONFIG_ENV: Record<SubscriptionProvider, 'CLAUDE_CONFIG_DIR' | 'CODEX_HOME' | null> = {
+  claude: 'CLAUDE_CONFIG_DIR',
+  codex: 'CODEX_HOME',
+  gemini: null
+}
 
 let baseDir: string | null = null
 
@@ -43,7 +47,7 @@ export function isManagedDir(dir: string): boolean {
   return !!rel && !rel.startsWith('..') && !isAbsolute(rel) && rel.split(/[\\/]/).length === 2
 }
 
-const isProvider = (v: unknown): v is SubscriptionProvider => v === 'claude' || v === 'codex'
+const isProvider = (v: unknown): v is SubscriptionProvider => v === 'claude' || v === 'codex' || v === 'gemini'
 
 function load(): StoredState {
   let raw: unknown
@@ -57,7 +61,7 @@ function load(): StoredState {
   const accounts = (Array.isArray(o.accounts) ? o.accounts : []).filter(
     (a: any): a is StoredAccount => a && typeof a.id === 'string' && isProvider(a.provider) && typeof a.configDir === 'string'
   ).map((a: StoredAccount) => ({ id: a.id, provider: a.provider, label: typeof a.label === 'string' ? a.label : null, configDir: a.configDir, addedAt: typeof a.addedAt === 'number' ? a.addedAt : 0 }))
-  const active = { claude: null, codex: null } as StoredState['active']
+  const active = { claude: null, codex: null, gemini: null } as StoredState['active']
   for (const p of PROVIDERS) {
     const id = o.active?.[p]
     if (typeof id === 'string' && accounts.some((a) => a.id === id && a.provider === p)) active[p] = id
@@ -75,9 +79,10 @@ export function normalizeLabel(label: unknown): string | null {
   return clean || null
 }
 
-export const isDefaultId = (id: string): boolean => id === DEFAULT_ACCOUNT_ID.claude || id === DEFAULT_ACCOUNT_ID.codex
+export const isDefaultId = (id: string): boolean =>
+  id === DEFAULT_ACCOUNT_ID.claude || id === DEFAULT_ACCOUNT_ID.codex || id === DEFAULT_ACCOUNT_ID.gemini
 export const defaultProvider = (id: string): SubscriptionProvider | null =>
-  id === DEFAULT_ACCOUNT_ID.claude ? 'claude' : id === DEFAULT_ACCOUNT_ID.codex ? 'codex' : null
+  id === DEFAULT_ACCOUNT_ID.claude ? 'claude' : id === DEFAULT_ACCOUNT_ID.codex ? 'codex' : id === DEFAULT_ACCOUNT_ID.gemini ? 'gemini' : null
 
 export function storedAccounts(provider?: SubscriptionProvider): StoredAccount[] {
   const all = load().accounts
@@ -143,11 +148,13 @@ export function accountConfigDir(id: string): string | null {
  * (session resume); otherwise the active account is used.
  */
 export function accountEnv(provider: SubscriptionProvider, id?: string | null): Record<string, string> {
+  const envKey = CONFIG_ENV[provider]
+  if (!envKey) return {}
   const state = load()
   const pinned = id ? state.accounts.find((a) => a.id === id && a.provider === provider) : undefined
   const useId = pinned ? pinned.id : id && id === DEFAULT_ACCOUNT_ID[provider] ? null : state.active[provider]
   const account = useId ? state.accounts.find((a) => a.id === useId) : undefined
-  return account ? { [CONFIG_ENV[provider]]: account.configDir } : {}
+  return account ? { [envKey]: account.configDir } : {}
 }
 
 /** Display label: the user's label, else the login email, else "Account N" (the default is account 1). */

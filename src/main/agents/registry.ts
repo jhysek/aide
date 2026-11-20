@@ -3,6 +3,7 @@ import { join } from 'node:path'
 import type { ModelOption, Provider } from '@shared/types'
 import { claudeAdapter } from './claudeAdapter'
 import { codexAdapter } from './codexAdapter'
+import { geminiAdapter } from './geminiAdapter'
 import { openrouterAdapter } from './openrouterAdapter'
 import { enabledCatalogModels } from '../openrouter/catalog'
 import type { AgentAdapter } from './types'
@@ -12,6 +13,7 @@ import { accountConfigDir, activeAccountId } from '../subscriptions/store'
 const adapters: Record<Provider, AgentAdapter> = {
   claude: claudeAdapter,
   codex: codexAdapter,
+  gemini: geminiAdapter,
   openrouter: openrouterAdapter
 }
 
@@ -55,6 +57,16 @@ function codexModels(): ModelOption[] {
   }
 }
 
+/** Verified with Antigravity CLI (`agy` 1.5.13, `agy models`), ordered most capable first. */
+const GEMINI_MODELS: ModelOption[] = [
+  { provider: 'gemini', model: 'gemini-4-neon-xhigh', label: 'Gemini 4 Neon (XHigh)', description: 'Most capable, deep reasoning' },
+  { provider: 'gemini', model: 'gemini-4-neon-high', label: 'Gemini 4 Neon (High)', description: 'Planning, review, hard work' },
+  { provider: 'gemini', model: 'gemini-4-neon-medium', label: 'Gemini 4 Neon (Medium)', description: 'Everyday coding' },
+  { provider: 'gemini', model: 'gemini-4-hydrogen-high', label: 'Gemini 4 Hydrogen (High)', description: 'Strong alternative for hard work' },
+  { provider: 'gemini', model: 'gemini-3.8-flash-high', label: 'Gemini 3.8 Flash (High)', description: 'Fast everyday coding' },
+  { provider: 'gemini', model: 'gemini-3.8-flash-low', label: 'Gemini 3.8 Flash (Low)', description: 'Fastest, for trivial tasks' }
+]
+
 export function listModels(): ModelOption[] {
-  return [...CLAUDE_MODELS, ...codexModels(), ...enabledCatalogModels()]
+  return [...CLAUDE_MODELS, ...codexModels(), ...GEMINI_MODELS, ...enabledCatalogModels()]
 }

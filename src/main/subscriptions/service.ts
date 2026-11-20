@@ -13,7 +13,7 @@ import {
 import { agentEnv } from '../env'
 import { ensureTerminal, killTerminal } from '../terminal/ptyManager'
 import { invalidateUsageCache } from '../usage'
-import { claudeAccountInfo, claudeDefaultDir, codexAccountInfo, codexDefaultHome, deleteClaudeKeychainEntry, type AccountInfo } from './credentials'
+import { agyAccountInfo, claudeAccountInfo, claudeDefaultDir, codexAccountInfo, codexDefaultHome, deleteClaudeKeychainEntry, type AccountInfo } from './credentials'
 import {
   CONFIG_ENV,
   DEFAULT_LABEL,
@@ -39,16 +39,19 @@ function changed(): void {
   for (const fn of listeners) { try { fn() } catch { /* a closed window must not fail the action */ } }
 }
 
+// Verified with Antigravity CLI (`agy`) 1.5.13: interactive `agy` handles login; `agy -p /logout` signs out.
 const CLI: Record<SubscriptionProvider, { command: string; name: string; login: string[]; logout: string[] }> = {
   claude: { command: 'claude', name: 'Claude Code', login: ['auth', 'login', '--claudeai'], logout: ['auth', 'logout'] },
-  codex: { command: 'codex', name: 'Codex', login: ['login'], logout: ['logout'] }
+  codex: { command: 'codex', name: 'Codex', login: ['login'], logout: ['logout'] },
+  gemini: { command: 'agy', name: 'Antigravity CLI', login: [], logout: ['-p', '/logout'] }
 }
 
 const info = (provider: SubscriptionProvider, configDir: string | null): Promise<AccountInfo> =>
-  (provider === 'claude' ? claudeAccountInfo(configDir) : codexAccountInfo(configDir)).catch((): AccountInfo => ({ status: 'unknown' }))
+  (provider === 'claude' ? claudeAccountInfo(configDir) : provider === 'codex' ? codexAccountInfo(configDir) : agyAccountInfo())
+    .catch((): AccountInfo => ({ status: 'unknown' }))
 
 export async function listAccounts(): Promise<SubscriptionAccounts> {
-  const out: SubscriptionAccounts = { claude: [], codex: [] }
+  const out: SubscriptionAccounts = { claude: [], codex: [], gemini: [] }
   await Promise.all(PROVIDERS.map(async (provider) => {
     const active = activeAccountId(provider)
     const stored = storedAccounts(provider)
@@ -109,16 +112,18 @@ export function loginAccount(id: string): SubscriptionLogin {
   if (stored) prepareDir(stored)
   const terminalId = subscriptionLoginTerminalId(id)
   const cli = CLI[provider]
+  const envKey = CONFIG_ENV[provider]
   const buffer = ensureTerminal(terminalId, homedir(), {
     command,
     args: cli.login,
-    env: stored ? { [CONFIG_ENV[provider]]: stored.configDir } : {},
+    env: stored && envKey ? { [envKey]: stored.configDir } : {},
     onExit: () => changed()
   })
   return { terminalId, buffer }
 }
 
 export async function addAccount(provider: SubscriptionProvider, label?: string): Promise<{ account: SubscriptionAccount; login: SubscriptionLogin }> {
+  if (provider === 'gemini') throw Error('Antigravity CLI (`agy`) supports a single system login; multiple isolated accounts are not supported.')
   if (provider !== 'claude' && provider !== 'codex') throw Error('Unknown subscription provider.')
   requireCli(provider)
   const stored = createAccount(provider, label)
@@ -142,7 +147,7 @@ function logout(provider: SubscriptionProvider, env: Record<string, string>): Pr
 
 /**
  * Added account: logs out, deletes its keychain entry and config dir, and forgets it.
- * Default account: signs the system CLI out (also affects `claude` / `codex` in the user's terminal).
+ * Default account: signs the system CLI out (also affects `claude` / `codex` / `agy` in the user's terminal).
  * Runs already in progress keep their env; only new runs see the change.
  */
 export async function removeAccount(id: string): Promise<SubscriptionAccounts> {
@@ -151,7 +156,8 @@ export async function removeAccount(id: string): Promise<SubscriptionAccounts> {
   if (!stored) {
     await logout(provider, {})
   } else {
-    await logout(provider, { [CONFIG_ENV[provider]]: stored.configDir })
+    const envKey = CONFIG_ENV[provider]
+    await logout(provider, envKey ? { [envKey]: stored.configDir } : {})
     if (provider === 'claude') await deleteClaudeKeychainEntry(stored.configDir)
     if (isManagedDir(stored.configDir)) {
       try { rmSync(stored.configDir, { recursive: true, force: true }) } catch { /* keep going: the account is still forgotten */ }

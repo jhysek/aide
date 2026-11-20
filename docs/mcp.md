@@ -21,8 +21,8 @@ servers that return SSE response bodies. Local stdio servers are configured with
 command, one argument per line, and an optional JSON environment object. These
 arguments and environment values are configuration, so use only non-secret values.
 Stdio servers are launched by the agent CLI; test them in an agent run. Legacy SSE
-servers work with Claude Code. Codex supports Streamable HTTP and stdio; it skips
-legacy SSE with a message suggesting the server's HTTP endpoint.
+servers work with Claude Code. Codex and Antigravity CLI (`agy`) support Streamable HTTP and stdio;
+legacy SSE is skipped with a message suggesting the server's HTTP endpoint.
 
 Servers can be enabled for all projects by default. **Project settings → MCP
 servers** overrides those defaults for that project; **Use global defaults** removes
@@ -43,8 +43,9 @@ Configurations are stored in `app_settings.mcpServers`, with encrypted credentia
 records in `app_settings.mcpSecrets`. Credentials are kept in the main process and
 passed to agent subprocesses using environment variables, never command-line
 arguments. Claude receives an additional private temporary config file containing
-environment references; it is removed on exit or cancellation. Deleting a server
-also removes its credentials and project overrides.
+environment references; it is removed on exit or cancellation. Antigravity CLI (`agy`) uses its
+own configured MCP servers (`~/.gemini/config/mcp_config.json` / `.agents/mcp_config.json`) rather
+than per-run injection. Deleting a server also removes its credentials and project overrides.
 
 aIDE also adds its own read-only `aide_project` server to every run (see the README,
 "Project context on demand"). It runs as `<aIDE binary> out/main/projectTools.js` with

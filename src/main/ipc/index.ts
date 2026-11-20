@@ -17,6 +17,7 @@ import { getKeepAwake, setKeepAwake as setKeepAwakeService } from '../power/keep
 import { ensureTerminal, killTerminal, resizeTerminal, writeTerminal } from '../terminal/ptyManager'
 import { registerWindowSink } from './windowSink'
 import { addAccount, listAccounts, loginAccount, onSubscriptionsChanged, removeAccount, renameAccount, setActiveAccount } from '../subscriptions/service'
+import { getGlobalWorkers, onWorkersChanged, setGlobalWorkers } from '../agents/workers'
 
 export function registerIpc(): void {
   registerWindowSink()
@@ -48,6 +49,13 @@ export function registerIpc(): void {
   onSubscriptionsChanged(() => {
     for (const win of BrowserWindow.getAllWindows()) {
       if (!win.isDestroyed()) win.webContents.send(IPC.evSubscriptionsChanged)
+    }
+  })
+  handle(IPC.workersGet, getGlobalWorkers)
+  handle(IPC.workersSet, setGlobalWorkers)
+  onWorkersChanged((workers) => {
+    for (const win of BrowserWindow.getAllWindows()) {
+      if (!win.isDestroyed()) win.webContents.send(IPC.evWorkersChanged, workers)
     }
   })
   handle(IPC.mcpList, listServerViews)

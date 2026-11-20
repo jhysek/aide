@@ -188,3 +188,87 @@ export function parseCodexLine(obj: any, state: CodexParseState): AgentEvent[] {
   }
   return out
 }
+
+export interface GeminiParseState {
+  sessionId: string | null
+  finalText: string
+  structured: unknown
+  isError: boolean
+  errorMessage?: string
+  resultEmitted?: boolean
+  startedTools?: Set<number>
+}
+
+/** Maps one line of `agy --output-format stream-json` (verified with agy 1.5.13) to normalized events. */
+export function parseGeminiLine(obj: any, state: GeminiParseState): AgentEvent[] {
+  const out: AgentEvent[] = []
+  switch (obj?.event) {
+    case 'init': {
+      const id = typeof obj.conversation_id === 'string' && obj.conversation_id ? obj.conversation_id : null
+      if (id) {
+        state.sessionId = id
+        out.push({ type: 'session', sessionId: id })
+      }
+      break
+    }
+    case 'step_update': {
+      const u = obj.step_update
+      if (!u || typeof u !== 'object') break
+      if (u.step_type === 'agent_response' && typeof u.text_delta === 'string' && u.text_delta.length > 0) {
+        state.finalText += u.text_delta
+        out.push({ type: 'text', text: u.text_delta })
+      } else if (u.step_type === 'tool') {
+        const name = String(u.tool_name || u.tool_info?.name || 'tool')
+        const idx = typeof u.step_index === 'number' ? u.step_index : -1
+        const started = (state.startedTools ??= new Set())
+        if (u.state === 'ACTIVE') {
+          if (idx >= 0) started.add(idx)
+          out.push({ type: 'tool', name, input: summarizeToolInput(name, u.tool_info?.parameters) })
+        } else if (u.state === 'DONE' || u.state === 'ERROR') {
+          if (idx < 0 || !started.has(idx)) {
+            if (idx >= 0) started.add(idx)
+            out.push({ type: 'tool', name, input: summarizeToolInput(name, u.tool_info?.parameters) })
+          }
+          const isError = u.state === 'ERROR' || !!u.tool_info?.error
+          const output =
+            typeof u.tool_info?.output === 'string'
+              ? u.tool_info.output
+              : typeof u.tool_info?.error?.message === 'string'
+                ? u.tool_info.error.message
+                : stringifyContent(u.tool_info?.output)
+          out.push({ type: 'tool_result', output: clip(output), isError })
+        }
+      }
+      break
+    }
+    case 'result': {
+      const r = obj.result
+      if (!r || typeof r !== 'object') break
+      if (!state.sessionId && typeof r.conversation_id === 'string' && r.conversation_id) {
+        state.sessionId = r.conversation_id
+        out.push({ type: 'session', sessionId: r.conversation_id })
+      }
+      if (typeof r.response === 'string' && r.response) state.finalText = r.response
+      state.structured = r.structured_output ?? null
+      if (r.usage && typeof r.usage === 'object') {
+        out.push({
+          type: 'usage',
+          inputTokens: typeof r.usage.input_tokens === 'number' ? r.usage.input_tokens : undefined,
+          outputTokens: typeof r.usage.output_tokens === 'number' ? r.usage.output_tokens : undefined
+        })
+      }
+      if (r.status && r.status !== 'SUCCESS') {
+        state.isError = true
+        const msg = typeof r.error === 'string' && r.error ? r.error : `agy finished with status ${r.status}`
+        state.errorMessage = msg
+      } else if (typeof r.error === 'string' && r.error) {
+        state.isError = true
+        state.errorMessage = r.error
+      }
+      state.resultEmitted = true
+      out.push({ type: 'result', text: state.finalText, isError: state.isError })
+      break
+    }
+  }
+  return out
+}

@@ -2,7 +2,7 @@ import { z } from 'zod'
 import type { ProjectSettings } from '@shared/types'
 
 const agent = z.object({
-  provider: z.enum(['claude', 'codex', 'openrouter']), model: z.string().min(1).max(256).regex(/^[A-Za-z0-9_~.\/:+-]+$/),
+  provider: z.enum(['claude', 'codex', 'gemini', 'openrouter']), model: z.string().min(1).max(256).regex(/^[A-Za-z0-9_~.\/:+-]+$/),
   tier: z.enum(['trivial', 'light', 'standard', 'hard']).optional(), label: z.string().max(256).optional()
 }).strict()
 const paths = z.array(z.string())

@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { KeyRound, Plug, Settings, Settings2, Smartphone, X, type LucideIcon } from 'lucide-react'
+import { Bot, KeyRound, Plug, Settings, Settings2, Smartphone, X, type LucideIcon } from 'lucide-react'
 import { Button } from '@/components/ui'
 import { cn } from '@/lib/cn'
 import { useStore, type GlobalSettingsTab } from '@/store/useStore'
@@ -7,10 +7,12 @@ import { OpenRouterSettingsPanel } from '@/features/projects/OpenRouterSettings'
 import { RemoteAccessSettingsPanel } from '@/features/projects/RemoteAccessSettings'
 import { McpSettingsPanel } from '@/features/projects/McpSettings'
 import { SubscriptionsSettingsPanel } from './SubscriptionsSettings'
+import { WorkersSettingsPanel } from './WorkersSettings'
 import { SHOW_MCP_SETTINGS } from '@/lib/features'
 
 const allTabs: { id: GlobalSettingsTab; label: string; icon: LucideIcon; Panel: () => React.JSX.Element }[] = [
   { id: 'subscriptions', label: 'Subscriptions', icon: KeyRound, Panel: SubscriptionsSettingsPanel },
+  { id: 'workers', label: 'Workers & tiers', icon: Bot, Panel: WorkersSettingsPanel },
   { id: 'openrouter', label: 'OpenRouter & spending', icon: Settings2, Panel: OpenRouterSettingsPanel },
   { id: 'remote', label: 'Remote access', icon: Smartphone, Panel: RemoteAccessSettingsPanel },
   { id: 'mcp', label: 'MCP servers', icon: Plug, Panel: McpSettingsPanel }

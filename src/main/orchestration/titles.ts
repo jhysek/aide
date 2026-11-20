@@ -1,5 +1,6 @@
-import { fallbackAgent, isUsageLimitError } from '../agents/fallback'
-import { openRouterFallbacks } from '../openrouter/catalog'
+import { fallbackChain, isUnavailableError, isUsageLimitError } from '../agents/fallback'
+import { resolveWorkers } from '../agents/workers'
+import { canUseOpenRouterModel, openRouterFallbacks } from '../openrouter/catalog'
 import { getAdapter } from '../agents/registry'
 import * as repo from '../repo'
 import { pickWorker } from './routing'
@@ -32,7 +33,8 @@ async function run(taskId: string): Promise<void> {
   try {
     const task = repo.getTask(taskId)
     const project = repo.getProject(task.projectId)
-    const { workers, orchestrator } = project.settings.agents
+    const { orchestrator } = project.settings.agents
+    const workers = resolveWorkers(project.settings.agents.workers)
     let agent = orchestrator
     try {
       agent = pickWorker(workers, 'trivial').worker ?? orchestrator
@@ -47,12 +49,14 @@ async function run(taskId: string): Promise<void> {
       const timer = setTimeout(() => proc.cancel(), 60_000)
       return proc.result.finally(() => clearTimeout(timer))
     }
-    let res = await attempt(agent)
-    const alt = isUsageLimitError(res) ? fallbackAgent(agent) : null
-    if (alt) res = await attempt(alt)
-    if (agent.provider !== 'openrouter' && isUsageLimitError(res)) {
-      const or = openRouterFallbacks('trivial', { structuredOutput: true })[0]
-      if (or) res = await attempt(or)
+    const orReq = { structuredOutput: true }
+    const chain = fallbackChain(agent, 'worker', () => openRouterFallbacks('trivial', orReq).slice(0, 1), {
+      workers,
+      canUseOpenRouter: (model) => canUseOpenRouterModel(model, orReq)
+    })
+    let res = await attempt(chain[0])
+    for (let i = 1; i < chain.length && (isUsageLimitError(res) || (i > 1 && isUnavailableError(res))); i++) {
+      res = await attempt(chain[i])
     }
     if (res.isError || res.cancelled) return
     const title = extractTitle(res.structured, res.finalText)

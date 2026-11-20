@@ -52,6 +52,15 @@ export function ModelPicker({ models, value, onChange, disabled, label = 'Model'
                 </option>
               ))}
           </optgroup>
+          <optgroup label="Gemini (Antigravity CLI)">
+            {models
+              .filter((m) => m.provider === 'gemini')
+              .map((m) => (
+                <option key={m.model} value={`gemini:${m.model}`}>
+                  {m.label}
+                </option>
+              ))}
+          </optgroup>
           <optgroup label={openrouter.length ? 'OpenRouter (API key · Codex runtime)' : 'OpenRouter (choose models in OpenRouter settings)'}>
             {openrouter.map((m) => {
               const problems = openRouterIssues(m.openrouter, { structuredOutput: requires?.structuredOutput })

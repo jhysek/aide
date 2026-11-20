@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react'
 import { SHOW_MCP_SETTINGS } from '@/lib/features'
-import { Coffee, Command, KeyRound, Menu, Plug, Settings2, Smartphone } from 'lucide-react'
+import { Bot, Coffee, Command, KeyRound, Menu, Plug, Settings2, Smartphone } from 'lucide-react'
 import { Button, Kbd } from '@/components/ui'
 import { cn } from '@/lib/cn'
 import { mod } from '@/lib/format'
@@ -31,6 +31,7 @@ export function AppMenu() {
           <MenuItem icon={<Command size={14} />} shortcut={`${mod}K`} onClick={() => { setOpen(false); set({ paletteOpen: true }) }}>Commands</MenuItem>
           <div className="my-1.5 border-t border-line" role="separator" />
           <MenuItem icon={<KeyRound size={14} />} onClick={() => openSettings('subscriptions')}>Subscriptions</MenuItem>
+          <MenuItem icon={<Bot size={14} />} onClick={() => openSettings('workers')}>Workers &amp; fallback tiers</MenuItem>
           <MenuItem icon={<Settings2 size={14} />} onClick={() => openSettings('openrouter')}>OpenRouter &amp; spending</MenuItem>
           <MenuItem icon={<Smartphone size={14} />} onClick={() => openSettings('remote')}>Remote access</MenuItem>
           {SHOW_MCP_SETTINGS && <MenuItem icon={<Plug size={14} />} onClick={() => openSettings('mcp')}>MCP servers</MenuItem>}
