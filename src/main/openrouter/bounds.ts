@@ -151,6 +151,9 @@ export function boundRequest(input: unknown, model: string, meta: OpenRouterMode
     delete body.tool_choice
   }
   if (body.tool_choice !== undefined && !['auto', 'none', 'required'].includes(body.tool_choice) && !(record(body.tool_choice) && ['function', 'custom'].includes(body.tool_choice.type))) refuse('Unsupported tool choice.')
+  // Codex sends this default even for models whose providers do not advertise it. With
+  // require_parameters enabled it would exclude those providers, including Claude's.
+  if (!meta.supportedParameters.includes('parallel_tool_calls')) delete body.parallel_tool_calls
   const structured = record(body.text) && record(body.text.format) && body.text.format.type === 'json_schema'
   try { validateCapabilities(meta, { jsonSchema: structured ? body.text : undefined, images: images ? Array(images) : undefined }) }
   catch (error) { refuse(error instanceof Error ? error.message : 'Unsupported OpenRouter model capability.') }

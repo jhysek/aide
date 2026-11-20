@@ -7,6 +7,7 @@ import { configureMcpStorage } from '../src/main/mcp/registry'
 import { saveKey, writeSetting } from '../src/main/openrouter/settings'
 import { budget, setBudget } from '../src/main/openrouter/ledger'
 import { openrouterAdapter } from '../src/main/agents/openrouterAdapter'
+import { CHAT_RESPONSE_SCHEMA, validateChatResponse } from '../src/main/chat/prompt'
 
 /**
  * Opt-in: drives the installed Codex CLI through the real adapter and loopback gateway with a
@@ -20,20 +21,24 @@ it.skipIf(!process.env.AIDE_CODEX_SMOKE)('installed Codex CLI completes a tool t
   initDb(dir)
   configureMcpStorage({ isEncryptionAvailable: () => true, encryptString: (s) => Buffer.from(s), decryptString: (b) => b.toString() })
   saveKey({ key: 'sk-or-smoke-test-key-1234' })
-  const model = 'openai/smoke-model'
+  const model = 'anthropic/claude-haiku-5.5'
   writeSetting('openrouter.catalog', { fetchedAt: Date.now(), models: [{ provider: 'openrouter', model, label: 'Smoke', openrouter: {
-    contextLength: 100000, maxCompletionTokens: 4000, inputModalities: ['text'], outputModalities: ['text'], supportedParameters: ['tools', 'structured_outputs', 'max_tokens', 'reasoning'], pricing: { prompt: '0.000001', completion: '0.000002', request: '0' } } }] })
+    contextLength: 100000, maxCompletionTokens: 4000, inputModalities: ['text'], outputModalities: ['text'], supportedParameters: ['reasoning', 'include_reasoning', 'max_tokens', 'response_format', 'tool_choice', 'tools', 'verbosity', 'structured_outputs', 'stop', 'reasoning_effort'], pricing: { prompt: '0.000001', completion: '0.000002', request: '0' } } }] })
   setBudget({ limitUsd: 1 })
   const bodies: any[] = []
   vi.stubGlobal('fetch', vi.fn(async (_url: string, init: any) => {
     bodies.push(JSON.parse(init.body))
     const n = bodies.length
+    const body = bodies[n - 1]
+    if ('parallel_tool_calls' in body || !body.provider?.require_parameters || !body.tools?.length || body.text?.format?.type !== 'json_schema' || !body.max_output_tokens) {
+      return new Response(JSON.stringify({ error: { code: 404, message: 'No endpoints found that support the requested parameters' } }), { status: 404 })
+    }
     const ev = (o: any) => `event: ${o.type}\ndata: ${JSON.stringify(o)}\n\n`
     // The gateway forwards namespaced MCP tools under a flat name and restores the namespace on the call.
     const item = n === 1
       ? { type: 'function_call', id: 'fc1', call_id: 'call_1', name: 'exec_command', arguments: JSON.stringify({ cmd: 'echo hi' }) }
       : n === 2 ? { type: 'function_call', id: 'fc2', call_id: 'call_2', name: 'mcp__echo__ping', arguments: JSON.stringify({ msg: 'smoke' }) }
-      : { type: 'message', role: 'assistant', id: 'msg1', content: [{ type: 'output_text', text: '{"title":"Smoke"}' }] }
+      : { type: 'message', role: 'assistant', id: 'msg1', content: [{ type: 'output_text', text: '{"reply":"Smoke","tasks":[]}' }] }
     const text = ev({ type: 'response.created', response: { id: `gen-${n}` } }) + ev({ type: 'response.output_item.done', item }) + ev({ type: 'response.completed', response: { id: `gen-${n}`, usage: { input_tokens: 5, output_tokens: 3, total_tokens: 8, cost: 0.00025 } } })
     return new Response(text, { headers: { 'Content-Type': 'text/event-stream', 'x-generation-id': `gen-${n}` } })
   }))
@@ -51,10 +56,10 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
 `)
   const mcpServers = [{ name: 'echo', transport: 'stdio' as const, command: process.execPath, args: [echo], headers: {} }]
   const events: any[] = []
-  const res = await openrouterAdapter.run({ cwd: dir, model, prompt: 'Make a title', readOnly: false, mcpServers, jsonSchema: { type: 'object', properties: { title: { type: 'string' } }, required: ['title'], additionalProperties: false } }, (e) => events.push(e)).result
+  const res = await openrouterAdapter.run({ cwd: dir, model, prompt: 'Reply to the user', readOnly: false, mcpServers, jsonSchema: CHAT_RESPONSE_SCHEMA }, (e) => events.push(e)).result
   expect(events).toContainEqual({ type: 'usage', costUsd: 0.00025, costKind: 'billed' })
   expect(res.isError).toBe(false)
-  expect(res.structured).toEqual({ title: 'Smoke' })
+  expect(validateChatResponse(res.structured)).toEqual({ reply: 'Smoke', tasks: [] })
   expect(bodies).toHaveLength(3)
   expect(bodies[0].provider.max_price).toBeDefined()
   // Only client-executed tools are forwarded, with Codex namespaces flattened.

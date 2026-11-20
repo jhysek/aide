@@ -10,6 +10,32 @@ import { SseDecoder, withData } from './sse'
 
 /** Statuses OpenRouter returns before generating; never billed when no generation identity exists. */
 const REJECTED_BEFORE_GENERATION = new Set([400, 401, 402, 403, 404, 413, 422, 429])
+
+/** Extract only diagnostic fields, never arbitrary provider metadata or echoed request content. */
+function errorReason(value: any, request: any, redact: (text: string) => string): string {
+  if (!value?.error || typeof value.error !== 'object') return ''
+  let message = typeof value.error.message === 'string' ? value.error.message : ''
+  const secrets: string[] = []
+  const collect = (v: any, sensitive = false) => {
+    if (typeof v === 'string' && v.length && (sensitive || v.length >= 4)) secrets.push(v)
+    else if (Array.isArray(v)) v.forEach((item) => collect(item, sensitive))
+    else if (v && typeof v === 'object') for (const [key, item] of Object.entries(v)) collect(item, ['text', 'content', 'output', 'arguments', 'description', 'image_url'].includes(key))
+  }
+  collect(request.input, true); collect(request.instructions, true); collect(request.tools)
+  for (const secret of secrets) {
+    // A short echoed input is indistinguishable from ordinary prose; omit the reason.
+    if (secret.length < 4 && message.includes(secret)) { message = ''; break }
+    message = message.split(secret).join('[redacted]')
+    const escaped = JSON.stringify(secret).slice(1, -1)
+    if (escaped !== secret) message = message.split(escaped).join('[redacted]')
+  }
+  message = redact(message).replace(/[\x00-\x1f\x7f-\x9f]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 500)
+  const rawCode = value.error.code
+  let code = typeof rawCode === 'number' && Number.isSafeInteger(rawCode) ? String(rawCode)
+    : typeof rawCode === 'string' && /^[\w.-]{1,80}$/.test(rawCode) ? redact(rawCode) : ''
+  if (typeof rawCode === 'string' && secrets.some((secret) => rawCode.includes(secret))) code = ''
+  return [message, code ? `code: ${code}` : ''].filter(Boolean).join(' (') + (message && code ? ')' : '')
+}
 interface Session {
   model: string
   onEvent: (event: AgentEvent) => void
@@ -115,6 +141,7 @@ export class OpenRouterGateway {
         body: JSON.stringify(bounded.body), redirect: 'error', signal: controller.signal
       })
       const redact = (text: string) => text.split(auth.key).join('[redacted]').split(token).join('[redacted]')
+      let accounted = false
       const account = (obj: any, terminal = false) => {
         const response = obj?.response ?? obj
         // Header and body identities may differ; keep the first. A generation already settled
@@ -124,6 +151,7 @@ export class OpenRouterGateway {
         if (!duplicate && (terminal || ['response.completed', 'response.incomplete', 'response.failed', 'response.cancelled'].includes(obj?.type))) {
           const cost = settle(id, response?.usage?.cost ?? obj?.usage?.cost)
           if (cost !== null) {
+            accounted = true
             try { session.onEvent({ type: 'usage', costUsd: cost, costKind: 'billed' }) } catch { /* Billing is already durable. */ }
           }
         }
@@ -131,11 +159,18 @@ export class OpenRouterGateway {
       rememberGeneration(id, upstream.headers.get('x-generation-id'))
       if (!upstream.ok) {
         // Some failed generations are charged. Account for supplied usage, otherwise retain the bound.
-        try { account(await upstream.json(), true) } catch { /* Keep the reservation. */ }
-        if (REJECTED_BEFORE_GENERATION.has(upstream.status)) releaseRejected(id)
+        let reason = ''
+        try {
+          const failure = await upstream.json()
+          account(failure, true)
+          reason = errorReason(failure, parsed, redact)
+        } catch { /* Malformed errors cannot supply usage or a safe reason. */ }
+        const released = REJECTED_BEFORE_GENERATION.has(upstream.status) && releaseRejected(id)
+        const accounting = released ? 'The reservation was released.' : accounted ? 'The reported charge was accounted for.' : 'Any unknown charge remains reserved.'
+        const guidance = [401, 403].includes(upstream.status) ? 'OpenRouter rejected the key. Test or replace it in desktop settings.'
+          : upstream.status === 429 ? 'OpenRouter rate limited this request. Retry later.' : `OpenRouter request failed (HTTP ${upstream.status}).`
         this.error(res, upstream.status, upstream.status === 429 ? 'provider_rate_limited' : 'provider_error',
-          [401, 403].includes(upstream.status) ? 'OpenRouter rejected the key. Test or replace it in desktop settings.'
-            : upstream.status === 429 ? 'OpenRouter rate limited this request. Retry later.' : `OpenRouter request failed (HTTP ${upstream.status}). Any unknown charge remains reserved.`)
+          `${guidance}${reason ? ` ${reason}.` : ''} ${accounting}`)
         return
       }
       if (upstream.headers.get('content-type')?.includes('text/event-stream')) {

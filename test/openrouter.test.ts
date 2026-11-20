@@ -188,6 +188,11 @@ describe('catalog and request capability bounds', () => {
     expect(() => boundRequest(request({ plugins: [{ id: 'web' }] }), model, metadata())).toThrow()
     expect(() => boundRequest(request({ previous_response_id: 'hidden-context' }), model, metadata())).toThrow()
   })
+  it('only forwards parallel tool call preferences when advertised by the model', () => {
+    const req = request({ parallel_tool_calls: false, tools: [{ type: 'function', name: 'read' }] })
+    expect(boundRequest(req, model, metadata()).body).not.toHaveProperty('parallel_tool_calls')
+    expect(boundRequest(req, model, { ...metadata(), supportedParameters: [...metadata().supportedParameters, 'parallel_tool_calls'] }).body.parallel_tool_calls).toBe(false)
+  })
   it('refuses unbounded pricing and premium schemes before forwarding', () => {
     for (const patch of [
       { contextLength: 0 }, { pricing: {} }, { supportedParameters: ['tools'] },
@@ -409,6 +414,29 @@ describe('authenticated forwarding boundary', () => {
     expect(await failed.text()).not.toContain(KEY)
     await (await post()).text()
     expect(budget()).toMatchObject({ spentUsd: 0.0002, reservedUsd: 0.0012, pendingRequests: 1 })
+  })
+  it('reports sanitized provider reasons and distinguishes rejected, pending and settled 404s', async () => {
+    let token = ''
+    const upstream = vi.fn<typeof fetch>().mockImplementation(async () => new Response(JSON.stringify({
+      error: { code: 'no_endpoints', message: `No endpoints for hello ${KEY} ${token}`, metadata: { secret: 'do not forward' } }
+    }), { status: 404 }))
+      .mockImplementationOnce(async () => new Response(JSON.stringify({ error: { code: 'no_endpoints', message: `No endpoints for hello ${KEY} ${token}`, metadata: { secret: 'do not forward' } } }), { status: 404 }))
+      .mockResolvedValueOnce(new Response('not json', { status: 404, headers: { 'x-generation-id': 'gen-pending' } }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ id: 'gen-charged', usage: { cost: 0.0003 }, error: { message: 'Generation failed' } }), { status: 404 }))
+    const { post, lease } = await gateway(upstream)
+    token = lease.token
+    const first = JSON.stringify(await (await post()).json())
+    expect(first).toContain('No endpoints')
+    expect(first).toContain('no_endpoints')
+    expect(first).toContain('reservation was released')
+    for (const secret of [KEY, token, 'hello', 'do not forward']) expect(first).not.toContain(secret)
+    expect(budget()).toMatchObject({ reservedUsd: 0, spentUsd: 0 })
+    const second = JSON.stringify(await (await post()).json())
+    expect(second).toContain('unknown charge remains reserved')
+    expect(second).not.toContain('not json')
+    const third = JSON.stringify(await (await post()).json())
+    expect(third).toContain('reported charge was accounted for')
+    expect(budget()).toMatchObject({ reservedUsd: 0.0012, spentUsd: 0.0003, pendingRequests: 1 })
   })
   it('releases unbilled pre-generation rejections (rate limit, auth) but keeps identified ones reserved', async () => {
     writeSetting('openrouter.limitUnits', 2_400_000) // Room for exactly two bounded requests.
