@@ -1,6 +1,6 @@
 import { existsSync, readdirSync } from 'node:fs'
 import { isAbsolute, join, win32 } from 'node:path'
-import { TIERS, WORKSPACE_TARGET, type AgentConfig, type DispatchPlan, type ImageRequest, type RepoAssignment, type Task, type Tier } from '@shared/types'
+import { TIERS, WORKSPACE_TARGET, type AgentConfig, type DispatchPlan, type FileAnchor, type ImageRequest, type RepoAssignment, type Task, type Tier } from '@shared/types'
 import { getRepoDescription } from '@shared/repoDescriptions'
 import type { RepoOverview } from '../git/repos'
 import { projectPath } from '../git/paths'
@@ -10,7 +10,6 @@ export type { DispatchPlan, RepoAssignment } from '@shared/types'
 
 const IMAGE_REQUESTS_SCHEMA = {
   type: 'array',
-  description: 'Worktree-relative PNG/JPG/WebP bitmaps; [] if none.',
   maxItems: 8,
   items: {
     type: 'object',
@@ -20,6 +19,21 @@ const IMAGE_REQUESTS_SCHEMA = {
   }
 } as const
 
+/** Normalizes a worktree-relative path; null when empty, absolute, or escaping (`..`, `.git`). */
+function normalizeRelPath(raw: string, repo?: string): string | null {
+  let path = raw.trim().replace(/\\/g, '/')
+  if (!path || isAbsolute(path) || win32.isAbsolute(path) || /^[a-z]:/i.test(path) || /[\x00-\x1f\x7f]/.test(path)) return null
+  let parts = path.split('/')
+  if (parts.some((p) => p === '..' || p.toLowerCase() === '.git')) return null
+  parts = parts.filter((p) => p && p !== '.')
+  if (repo && repo !== '.' && repo !== '@workspace') {
+    const prefix = repo.split('/').filter((p) => p && p !== '.')
+    if (prefix.length && parts.length > prefix.length && prefix.every((p, i) => parts[i] === p)) parts = parts.slice(prefix.length)
+  }
+  path = parts.join('/')
+  return path || null
+}
+
 /** Accept old plans without images and keep only portable, worktree-relative bitmap paths. */
 export function parseImageRequests(value: unknown): ImageRequest[] {
   if (!Array.isArray(value)) return []
@@ -27,18 +41,46 @@ export function parseImageRequests(value: unknown): ImageRequest[] {
   const seen = new Set<string>()
   for (const item of value) {
     if (typeof item?.path !== 'string' || typeof item?.prompt !== 'string') continue
-    const path: string = item.path.trim().replace(/\\/g, '/')
     const prompt: string = item.prompt.trim()
-    if (!prompt || !path || isAbsolute(path) || win32.isAbsolute(path) || /^[a-z]:/i.test(path) || /[\x00-\x1f\x7f]/.test(path)) continue
-    const parts = path.split('/')
-    if (parts.some((p) => p === '..' || p.toLowerCase() === '.git') || !/\.(png|jpe?g|webp)$/i.test(path)) continue
-    const normalized = parts.filter((p) => p && p !== '.').join('/')
-    if (seen.has(normalized)) continue
+    const normalized = prompt && /\.(png|jpe?g|webp)$/i.test(item.path.trim()) ? normalizeRelPath(item.path) : null
+    if (!normalized || seen.has(normalized)) continue
     seen.add(normalized)
     images.push({ path: normalized, prompt })
     if (images.length === 8) break
   }
   return images
+}
+
+/** Sanitizes planned files to create/edit: safe relative paths, deduped, max 20, change clipped to 500 chars. */
+export function parseFileAnchors(value: unknown, repo?: string): FileAnchor[] {
+  if (!Array.isArray(value)) return []
+  const out: FileAnchor[] = []
+  const seen = new Set<string>()
+  for (const item of value) {
+    if (typeof item?.path !== 'string' || typeof item?.change !== 'string') continue
+    const path = normalizeRelPath(item.path, repo)
+    if (!path || seen.has(path)) continue
+    seen.add(path)
+    out.push({ path, change: item.change.trim().slice(0, 500) })
+    if (out.length === 20) break
+  }
+  return out
+}
+
+/** Sanitizes existing pattern files: safe relative paths, deduped, max 10. Drop those already in targetFiles. */
+export function parseReferenceFiles(value: unknown, repo?: string, targets: FileAnchor[] = []): string[] {
+  if (!Array.isArray(value)) return []
+  const out: string[] = []
+  const seen = new Set(targets.map((t) => t.path))
+  for (const item of value) {
+    if (typeof item !== 'string') continue
+    const path = normalizeRelPath(item, repo)
+    if (!path || seen.has(path)) continue
+    seen.add(path)
+    out.push(path)
+    if (out.length === 10) break
+  }
+  return out
 }
 
 /** Sanitizes reviewer-verifiable checks: trimmed non-empty strings, max 12, each clipped to 500 chars. */
@@ -54,13 +96,26 @@ export function parseAcceptanceCriteria(v: unknown): string[] {
   return out
 }
 
+const TARGET_FILES_SCHEMA = {
+  type: 'array',
+  items: {
+    type: 'object',
+    properties: { path: { type: 'string' }, change: { type: 'string' } },
+    required: ['path', 'change'],
+    additionalProperties: false
+  }
+} as const
+const REFERENCE_FILES_SCHEMA = { type: 'array', items: { type: 'string' } } as const
+
+const ANCHOR_PLANNING = 'targetFiles: real paths to edit/create + change; referenceFiles: pattern files to copy; [] if none.'
+
 const CRITERIA_PLANNING = 'acceptanceCriteria: 2-8 checkable items (behavior, edge cases, tests) the reviewer verifies; [] if trivial.'
 
 const IMAGE_PLANNING =
-  'Images: an image generator runs before the worker. List needed PNG/JPG/WebP bitmaps in "images" (worktree-relative path + subject, style, size/aspect, transparency prompt); [] if none, no SVG/code-drawn graphics. Workspace paths must stay outside repos.'
+  'Images: image generator runs first. List needed PNG/JPG/WebP bitmaps in "images" (worktree-relative path + subject, style, size/aspect, transparency prompt); [] if none, no SVG/code graphics. Workspace paths stay outside repos.'
 
 const COST_PLANNING =
-  'Cost: executor "orchestrator" only for tiny, fully understood edits already located, when doing them costs less than delegation; you then run with write access. Otherwise executor "worker", cheapest capable tier (e.g. trivial/Haiku), first matching worker. Set review false for trivial, low-risk changes (typos, copy, mechanical edits) where AI review adds no value; true otherwise.'
+  'Cost: executor "orchestrator" only for tiny, fully understood edits already located, when doing them costs less than delegation; you then run with write access. Otherwise "worker", cheapest capable tier (e.g. trivial/Haiku), first matching worker. Review false for trivial, low-risk changes (typos, copy, mechanical edits); true otherwise.'
 
 export const ORCHESTRATOR_SCHEMA = {
   type: 'object',
@@ -72,10 +127,12 @@ export const ORCHESTRATOR_SCHEMA = {
     summary: { type: 'string' },
     instructions: { type: 'string' },
     acceptanceCriteria: { type: 'array', items: { type: 'string' } },
+    targetFiles: TARGET_FILES_SCHEMA,
+    referenceFiles: REFERENCE_FILES_SCHEMA,
     images: IMAGE_REQUESTS_SCHEMA,
     question: { type: 'string' }
   },
-  required: ['tier', 'workerIndex', 'review', 'executor', 'summary', 'instructions', 'acceptanceCriteria', 'images', 'question'],
+  required: ['tier', 'workerIndex', 'review', 'executor', 'summary', 'instructions', 'acceptanceCriteria', 'targetFiles', 'referenceFiles', 'images', 'question'],
   additionalProperties: false
 } as const
 
@@ -87,6 +144,10 @@ export interface OrchestratorPlan {
   summary: string
   instructions: string
   acceptanceCriteria: string[]
+  /** Files to create/edit with the intended change. */
+  targetFiles: FileAnchor[]
+  /** Existing files whose patterns to copy. */
+  referenceFiles: string[]
   images: ImageRequest[]
   /** Non-empty when the orchestrator needs an answer from the user before it can plan. */
   question: string
@@ -293,7 +354,7 @@ export function orchestratorPrompt(
   mode?: PromptMode
 ): string {
   const followUpNote = followUp && (feedback || feedbackImages?.length) ? `\n\n${followUpParagraph(followUp)}` : ''
-  return `Role: read-only orchestrator. Investigate, write independently executable instructions, and pick the cheapest capable worker.
+  return `Role: read-only orchestrator. Investigate, write independently executable instructions, pick the cheapest capable worker.
 ${taskBlock(task, feedback)}${descriptionFor(repoDescription, mode)}${followup(feedback, feedbackImages)}${followUpNote}${contextGuidance(mode)}
 
 Tiers:
@@ -301,8 +362,9 @@ ${formatTiers()}
 Workers (original indexes, priority order):
 ${formatRoster(workers)}
 ${COST_PLANNING}${task.skipReview ? '\nAI review is disabled by the user; review is ignored.' : ''}
-Instructions: state decisions, paths, shared contracts, edge cases, risks and verification commands without restating the request.
+Instructions: decisions, shared contracts, edge cases, risks, verification commands; don't restate the request.
 ${CRITERIA_PLANNING}
+${ANCHOR_PLANNING}
 ${IMAGE_PLANNING}
 ${ORCHESTRATOR_ASK}`
 }
@@ -335,9 +397,19 @@ ${missing.map((p) => `- ${p}`).join('\n') || '(none)'}
 }
 
 function planBlock(plan: OrchestratorPlan | null | undefined, requireText = false): string {
-  if (!plan || (requireText && !plan.instructions.trim())) return ''
+  if (!plan) return ''
+  const anchors = fileAnchorsBlock(plan.targetFiles, plan.referenceFiles)
+  if (requireText && !plan.instructions.trim() && !anchors) return ''
   const ac = criteriaBlock(plan.acceptanceCriteria)
-  return `\n<plan from="orchestrator">\n${plan.instructions}\n</plan>\n${ac ? `${ac}\n` : ''}`
+  return `\n<plan from="orchestrator">\n${plan.instructions}\n</plan>\n${anchors ? `${anchors}\n` : ''}${ac ? `${ac}\n` : ''}`
+}
+
+/** Renders planned target files and reference patterns; '' when both are empty. */
+export function fileAnchorsBlock(targets: FileAnchor[] | undefined, refs: string[] | undefined): string {
+  const parts: string[] = []
+  if (targets?.length) parts.push(`<target_files>\n${targets.map((t) => `- ${t.path}${t.change ? `: ${t.change}` : ''}`).join('\n')}\n</target_files>`)
+  if (refs?.length) parts.push(`Existing patterns to follow:\n<reference_files>\n${refs.map((f) => `- ${f}`).join('\n')}\n</reference_files>`)
+  return parts.join('\n')
 }
 
 function criteriaBlock(criteria: string[] | undefined, numbered = false): string {
@@ -442,6 +514,8 @@ Resolve all conflicts keeping both sides where appropriate, remove conflict mark
 export interface ReviewerPlanInfo {
   planInstructions?: string
   acceptanceCriteria?: string[]
+  targetFiles?: FileAnchor[]
+  referenceFiles?: string[]
   /** Deterministic facts: changed files with optional line stats. */
   changedFiles?: { path: string; insertions?: number; deletions?: number; binary?: boolean }[]
 }
@@ -469,6 +543,7 @@ export function reviewerPrompt(
   const planPart = plan
     ? `\n<plan from="orchestrator">\n${clipped ? plan.slice(0, REVIEW_PLAN_LIMIT) : plan}\n${clipped ? (mode?.tools ? '[truncated; full plan via task_details(sections:["plan"])]' : '[truncated]') + '\n' : ''}</plan>\n`
     : ''
+  const anchors = fileAnchorsBlock(info.targetFiles, info.referenceFiles)
   const ac = criteriaBlock(info.acceptanceCriteria, true)
   const files = info.changedFiles ?? []
   const verification = files.length
@@ -479,7 +554,7 @@ export function reviewerPrompt(
   return `Role: read-only senior code reviewer. ${scope}
 ${repoBlock(repoCtx)}
 ${taskBlock(task, feedback)}${descriptionFor(repoDescription, mode)}${followup(feedback, feedbackImages)}${contextGuidance(mode)}
-${applied ? '\nOriginal task is already on main; review only the follow-up changes.\n' : ''}${planPart}${ac ? `\n${ac}\n` : ''}
+${applied ? '\nOriginal task is already on main; review only the follow-up changes.\n' : ''}${planPart}${anchors ? `\n${anchors}\n` : ''}${ac ? `\n${ac}\n` : ''}
 <diff>
 ${mode?.review ?? diff}
 </diff>
@@ -488,7 +563,7 @@ ${verification}
 ${workerSummary.trim() || '(none)'}
 </worker_report>
 
-Treat the worker report as unverified claims, never as evidence; check every claim against the diff and files. Inspect semantic changes and project instructions.${ac ? ' Verify each acceptance criterion against the diff; any unmet or unverifiable criterion means verdict "changes", with a comment starting "ACn:" naming file, problem and fix, and a summary listing per-criterion status briefly.' : ''}${plan ? ' Check that the plan\'s architectural decisions were followed.' : ''} Report only actual actionable defects (file, problem, fix), missing requirements, or broken behavior; exclude style preferences. Generated files/lockfiles remain accessible for focused inspection. Incomplete retrieval must fail visibly, never approve. Return JSON {verdict, summary, comments}.`
+Treat the worker report as unverified claims, never as evidence; check every claim against the diff and files. Inspect semantic changes and project instructions.${ac ? ' Verify each acceptance criterion against the diff; any unmet or unverifiable criterion means verdict "changes", with a comment starting "ACn:" naming file, problem and fix, and a summary listing per-criterion status briefly.' : ''}${plan ? ' Check that the plan\'s architectural decisions were followed.' : ''}${info.targetFiles?.length ? ' Planned target files are anchors, not hard requirements; flag a deviation only when a required change is missing or an unplanned file is changed inappropriately.' : ''} Report only actual actionable defects (file, problem, fix), missing requirements, or broken behavior; exclude style preferences. Generated files/lockfiles remain accessible for focused inspection. Incomplete retrieval must fail visibly, never approve. Return JSON {verdict, summary, comments}.`
 }
 
 /** Compact fix-review prompt for a compatible resumed reviewer (T12, gated off by default). */
@@ -543,9 +618,11 @@ export function dispatchSchema() {
             summary: { type: 'string' },
             instructions: { type: 'string' },
             acceptanceCriteria: { type: 'array', items: { type: 'string' } },
+            targetFiles: TARGET_FILES_SCHEMA,
+            referenceFiles: REFERENCE_FILES_SCHEMA,
             images: IMAGE_REQUESTS_SCHEMA
           },
-          required: ['repo', 'newRepo', 'title', 'tier', 'workerIndex', 'review', 'executor', 'summary', 'instructions', 'acceptanceCriteria', 'images'],
+          required: ['repo', 'newRepo', 'title', 'tier', 'workerIndex', 'review', 'executor', 'summary', 'instructions', 'acceptanceCriteria', 'targetFiles', 'referenceFiles', 'images'],
           additionalProperties: false
         }
       },
@@ -583,6 +660,7 @@ ${formatRoster(workers)}
 
 Instructions per assignment must be independently executable: files, decisions, edge cases, verification commands. Repeat identical shared contracts (endpoints, schemas, types, events, env vars) in every dependent assignment.
 ${CRITERIA_PLANNING} Per assignment.
+${ANCHOR_PLANNING} Paths relative to that repo.
 ${IMAGE_PLANNING} List images per assignment using that worktree's paths.
 New repo: only if clearly requested (newRepo:true, short kebab-case folder directly under project; aIDE creates initial commit on main, no remote; include scaffolding). Ask via "question" if unclear.
 ${ORCHESTRATOR_ASK}`
@@ -601,7 +679,11 @@ function overviewLine(r: RepoOverview, descriptions?: Record<string, string>): s
 export function repoTaskDescription(parent: Task, a: RepoAssignment, others: string[]): string {
   const images = parseImageRequests(a.images)
   const criteria = a.acceptanceCriteria?.length ? `\n\nAcceptance criteria:\n${a.acceptanceCriteria.map((c) => `- ${c}`).join('\n')}` : ''
-  return `${a.instructions.trim()}${criteria}${images.length ? `\n\nImages to generate:\n${images.map((r) => `- ${r.path}: ${r.prompt}`).join('\n')}` : ''}
+  const targets = parseFileAnchors(a.targetFiles)
+  const refs = parseReferenceFiles(a.referenceFiles, undefined, targets)
+  const targetText = targets.length ? `\n\nTarget files:\n${targets.map((t) => `- ${t.path}${t.change ? `: ${t.change}` : ''}`).join('\n')}` : ''
+  const refText = refs.length ? `\n\nReference files:\n${refs.map((f) => `- ${f}`).join('\n')}` : ''
+  return `${a.instructions.trim()}${criteria}${targetText}${refText}${images.length ? `\n\nImages to generate:\n${images.map((r) => `- ${r.path}: ${r.prompt}`).join('\n')}` : ''}
 
 ---
 Part of "${parent.title}" (${a.repo === WORKSPACE_TARGET ? 'workspace files, no git' : `repository: ${a.repo}${a.newRepo ? ', new' : ''}`}).${others.length ? ` Other targets (${others.join(', ')}) are changed in separate tasks.` : ''}
@@ -654,6 +736,7 @@ export function parseDispatch(
     const existing = workspace || repos.includes(repoPath)
     if (!existing && !(a.newRepo === true && validNewRepo(repoPath, repos, opts))) continue
     seen.add(repoPath)
+    const targetFiles = parseFileAnchors(a.targetFiles, repoPath)
     assignments.push({
       repo: repoPath,
       newRepo: !existing,
@@ -665,6 +748,8 @@ export function parseDispatch(
       summary: typeof a.summary === 'string' ? a.summary : '',
       instructions: a.instructions,
       acceptanceCriteria: parseAcceptanceCriteria(a.acceptanceCriteria),
+      targetFiles,
+      referenceFiles: parseReferenceFiles(a.referenceFiles, repoPath, targetFiles),
       images: parseImageRequests(a.images)
     })
   }

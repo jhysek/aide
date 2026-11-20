@@ -2,7 +2,7 @@ import { resolveMcpForRun, mcpRunMessage } from '../mcp/inject'
 import { existsSync, statSync } from 'node:fs'
 import { dirname, join, relative } from 'node:path'
 import { getRepoDescription } from '@shared/repoDescriptions'
-import { TIERS, WORKSPACE_TARGET, repoScanDepth, type AgentConfig, type AgentEvent, type AgentRole, type AttemptMetrics, type ImageRequest, type Project, type Provider, type Task, type Tier } from '@shared/types'
+import { TIERS, WORKSPACE_TARGET, repoScanDepth, type AgentConfig, type AgentEvent, type AgentRole, type AttemptMetrics, type FileAnchor, type ImageRequest, type Project, type Provider, type Task, type Tier } from '@shared/types'
 import { classifyFallbackFailure, exhaustionKey, fallbackChain, isExhausted, modelExhaustionKey } from '../agents/fallback'
 import { cachedQuotaExhausted } from '../agents/quota'
 import { resolveWorkers } from '../agents/workers'
@@ -69,6 +69,8 @@ import {
   reviewerPrompt,
   steeringPrompt,
   parseAcceptanceCriteria,
+  parseFileAnchors,
+  parseReferenceFiles,
   repoTaskDescription,
   workerPrompt,
   type DispatchPlan,
@@ -719,6 +721,8 @@ async function runPipeline(ctl: Control, taskId: string, opts: StartOptions): Pr
     let imageRequests: ImageRequest[] = []
     let planInstructions: string | undefined
     let planCriteria: string[] = []
+    let planTargets: FileAnchor[] = []
+    let planRefs: string[] = []
     let reviewEnabled = !task.skipReview
 
     const previous = lastWorker(taskId, workers)
@@ -756,6 +760,8 @@ async function runPipeline(ctl: Control, taskId: string, opts: StartOptions): Pr
       imageRequests = dispatched.images
       planInstructions = dispatched.instructions
       planCriteria = dispatched.acceptanceCriteria ?? []
+      planTargets = dispatched.targetFiles ?? []
+      planRefs = dispatched.referenceFiles ?? []
     } else if (opts.workerIndex !== undefined && !isFollowUp && workers[opts.workerIndex]) {
       worker = workers[opts.workerIndex]
       workerTurnPromptFor = (m) => workerPrompt(task, null, opts.feedback, opts.feedbackImages, repoCtx, repoDesc, m)
@@ -815,6 +821,8 @@ async function runPipeline(ctl: Control, taskId: string, opts: StartOptions): Pr
       imageRequests = plan.images
       planInstructions = plan.instructions
       planCriteria = plan.acceptanceCriteria ?? []
+      planTargets = plan.targetFiles ?? []
+      planRefs = plan.referenceFiles ?? []
     }
 
     let generatedSuffix = ''
@@ -842,7 +850,7 @@ async function runPipeline(ctl: Control, taskId: string, opts: StartOptions): Pr
     const bootstrapFor = (m: PromptMode) =>
       `${workerPrompt(
         task,
-        planInstructions ? { tier: 'standard', workerIndex: 0, review: true, executor: 'worker', summary: '', instructions: planInstructions, acceptanceCriteria: planCriteria, images: [], question: '' } : null,
+        planInstructions ? { tier: 'standard', workerIndex: 0, review: true, executor: 'worker', summary: '', instructions: planInstructions, acceptanceCriteria: planCriteria, targetFiles: planTargets, referenceFiles: planRefs, images: [], question: '' } : null,
         opts.feedback,
         opts.feedbackImages,
         repoCtx,
@@ -961,6 +969,8 @@ async function runPipeline(ctl: Control, taskId: string, opts: StartOptions): Pr
           {
             planInstructions,
             acceptanceCriteria: planCriteria,
+            targetFiles: planTargets,
+            referenceFiles: planRefs,
             changedFiles: isWorkspace
               ? changedFiles?.map((path) => ({ path }))
               : captured?.files.map((f) => ({ path: f.path, insertions: f.insertions, deletions: f.deletions, binary: f.binary }))
@@ -1114,7 +1124,7 @@ async function runPlanPipeline(ctl: Control, task: Task, project: Project, opts:
         const dispatchPlan: DispatchPlan | null = t.tier && target ? {
           summary: t.title,
           question: '',
-          assignments: [{ repo: target, newRepo: false, title: t.title, tier: t.tier, workerIndex: -1, review: t.review !== false, executor: 'worker', summary: t.title, instructions: '', acceptanceCriteria: [], images: [] }]
+          assignments: [{ repo: target, newRepo: false, title: t.title, tier: t.tier, workerIndex: -1, review: t.review !== false, executor: 'worker', summary: t.title, instructions: '', acceptanceCriteria: [], targetFiles: [], referenceFiles: [], images: [] }]
         } : null
         return { title: t.title, description: t.description, projectId: task.projectId, mode: 'implement' as const, parentId: task.id, dispatchPlan }
       }))
@@ -1213,7 +1223,7 @@ async function dispatchTask(
     return {
       split: false,
       task: repo.updateTask(task.id, { repo: a.repo, dispatchPlan: null }),
-      plan: { tier: a.tier, workerIndex: a.workerIndex, review: a.review !== false, executor: a.executor === 'orchestrator' ? 'orchestrator' : 'worker', summary: a.summary, instructions: a.instructions, acceptanceCriteria: parseAcceptanceCriteria(a.acceptanceCriteria), images: parseImageRequests(a.images), question: '' },
+      plan: { tier: a.tier, workerIndex: a.workerIndex, review: a.review !== false, executor: a.executor === 'orchestrator' ? 'orchestrator' : 'worker', summary: a.summary, instructions: a.instructions, acceptanceCriteria: parseAcceptanceCriteria(a.acceptanceCriteria), targetFiles: parseFileAnchors(a.targetFiles), referenceFiles: parseReferenceFiles(a.referenceFiles, undefined, parseFileAnchors(a.targetFiles)), images: parseImageRequests(a.images), question: '' },
       created: a.newRepo
     }
   }
@@ -1233,7 +1243,7 @@ async function dispatchTask(
       skipReview: task.skipReview,
       direct,
       // Instructions already live in the child description, including on fresh-session fallbacks.
-      dispatchPlan: { summary: a.summary, assignments: [{ ...a, newRepo: false, instructions: '' }], question: '' }
+      dispatchPlan: { summary: a.summary, assignments: [{ ...a, newRepo: false, instructions: '', targetFiles: [], referenceFiles: [] }], question: '' }
     }
   })
   const children = repo.splitTask(task.id, inputs, `Split into ${inputs.length} repository tasks: ${plan.assignments.map((a) => `${a.repo}${a.newRepo ? ' (new)' : ''}`).join(', ')}`.slice(0, 300))
@@ -1359,13 +1369,14 @@ function finishNeedsInput(taskId: string, question: string): void {
 export function parsePlan(res: Pick<AgentResult, 'structured' | 'finalText'>): OrchestratorPlan {
   const s = (res.structured ?? tryJson(res.finalText)) as Partial<OrchestratorPlan> | null
   const question = typeof s?.question === 'string' ? s.question.trim() : ''
-  if (question) return { tier: 'standard', workerIndex: -1, review: true, executor: 'worker', summary: '', instructions: '', acceptanceCriteria: [], images: [], question }
+  if (question) return { tier: 'standard', workerIndex: -1, review: true, executor: 'worker', summary: '', instructions: '', acceptanceCriteria: [], targetFiles: [], referenceFiles: [], images: [], question }
   if (!s || typeof s.instructions !== 'string') {
     // Fall back to a standard worker with the raw orchestrator answer as the plan.
-    return { tier: 'standard', workerIndex: -1, review: true, executor: 'worker', summary: 'Orchestrator returned no structured plan', instructions: res.finalText, acceptanceCriteria: [], images: [], question: '' }
+    return { tier: 'standard', workerIndex: -1, review: true, executor: 'worker', summary: 'Orchestrator returned no structured plan', instructions: res.finalText, acceptanceCriteria: [], targetFiles: [], referenceFiles: [], images: [], question: '' }
   }
   const tier = TIERS.some((t) => t.id === s.tier) ? (s.tier as Tier) : 'standard'
-  return { tier, workerIndex: Number(s.workerIndex ?? -1), review: s.review !== false, executor: s.executor === 'orchestrator' ? 'orchestrator' : 'worker', summary: s.summary ?? '', instructions: s.instructions, acceptanceCriteria: parseAcceptanceCriteria(s.acceptanceCriteria), images: parseImageRequests(s.images), question: '' }
+  const targetFiles = parseFileAnchors(s.targetFiles)
+  return { tier, workerIndex: Number(s.workerIndex ?? -1), review: s.review !== false, executor: s.executor === 'orchestrator' ? 'orchestrator' : 'worker', summary: s.summary ?? '', instructions: s.instructions, acceptanceCriteria: parseAcceptanceCriteria(s.acceptanceCriteria), targetFiles, referenceFiles: parseReferenceFiles(s.referenceFiles, undefined, targetFiles), images: parseImageRequests(s.images), question: '' }
 }
 
 export function parseReview(res: Pick<AgentResult, 'structured' | 'finalText'>): ReviewResult {

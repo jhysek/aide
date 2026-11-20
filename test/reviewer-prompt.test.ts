@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import type { AgentConfig, Task } from '@shared/types'
-import { ORCHESTRATOR_SCHEMA, dispatchSchema, parseDispatch, reviewerPrompt } from '../src/main/orchestration/prompts'
+import { ORCHESTRATOR_SCHEMA, dispatchSchema, parseDispatch, parseFileAnchors, parseReferenceFiles, repoTaskDescription, reviewerPrompt, workerPrompt } from '../src/main/orchestration/prompts'
 import { parsePlan } from '../src/main/orchestration/pipeline'
 import { reviewerFor } from '../src/main/orchestration/routing'
 
@@ -50,6 +50,54 @@ describe('acceptance criteria parsing', () => {
     expect(ORCHESTRATOR_SCHEMA.required).toContain('acceptanceCriteria')
     const item = (dispatchSchema().properties.assignments as { items: { required: string[] } }).items
     expect(item.required).toContain('acceptanceCriteria')
+  })
+})
+
+describe('file anchors', () => {
+  const plan = (o: object) => parsePlan({ structured: { instructions: 'i', ...o }, finalText: '' })
+  it('parsePlan defaults to []', () => {
+    for (const p of [plan({}), plan({ targetFiles: 'no', referenceFiles: 5 }), parsePlan({ structured: null, finalText: 'raw' })]) {
+      expect(p.targetFiles).toEqual([])
+      expect(p.referenceFiles).toEqual([])
+    }
+  })
+  it('sanitizes and normalizes paths', () => {
+    const bad = ['../x', '/abs', 'C:\\x', '.git/config', 'a/../b', ''].map((path) => ({ path, change: 'c' }))
+    expect(parseFileAnchors(bad)).toEqual([])
+    const out = parseFileAnchors([{ path: './src//a.ts', change: ' x ' }, { path: 'src\\b.ts', change: '' }, { path: 'src/a.ts', change: 'dup' }, { path: 1, change: 'c' }, { path: 'z' }])
+    expect(out).toEqual([{ path: 'src/a.ts', change: 'x' }, { path: 'src/b.ts', change: '' }])
+  })
+  it('clips and caps', () => {
+    expect(parseFileAnchors([{ path: 'a', change: 'y'.repeat(600) }])[0].change).toHaveLength(500)
+    expect(parseFileAnchors(Array.from({ length: 30 }, (_, i) => ({ path: `f${i}`, change: '' })))).toHaveLength(20)
+    expect(parseReferenceFiles(Array.from({ length: 30 }, (_, i) => `f${i}`))).toHaveLength(10)
+    expect(parseReferenceFiles(['a', 'b', 'c'], undefined, [{ path: 'b', change: '' }])).toEqual(['a', 'c'])
+    expect(plan({ targetFiles: [{ path: 'a', change: '' }], referenceFiles: ['a', 'b'] }).referenceFiles).toEqual(['b'])
+  })
+  it('parseDispatch strips the repo prefix', () => {
+    const res = parseDispatch({ structured: { summary: '', question: '', assignments: [{ repo: 'app', newRepo: false, instructions: 'do', targetFiles: [{ path: 'app/src/a.ts', change: 'c' }], referenceFiles: ['app/src/b.ts'] }] }, finalText: '' }, ['app'])
+    expect(res.assignments[0].targetFiles).toEqual([{ path: 'src/a.ts', change: 'c' }])
+    expect(res.assignments[0].referenceFiles).toEqual(['src/b.ts'])
+  })
+  it('schemas require both fields', () => {
+    expect(ORCHESTRATOR_SCHEMA.required).toEqual(expect.arrayContaining(['targetFiles', 'referenceFiles']))
+    const item = (dispatchSchema().properties.assignments as { items: { required: string[] } }).items
+    expect(item.required).toEqual(expect.arrayContaining(['targetFiles', 'referenceFiles']))
+    expect(ORCHESTRATOR_SCHEMA.properties.targetFiles.items.additionalProperties).toBe(false)
+  })
+  it('renders in worker, split description and reviewer prompts', () => {
+    const p = plan({ targetFiles: [{ path: 'a.ts', change: 'add x' }], referenceFiles: ['b.ts'] })
+    const w = workerPrompt(task, p)
+    expect(w).toContain('<target_files>\n- a.ts: add x')
+    expect(w).toContain('<reference_files>')
+    const desc = repoTaskDescription(task, { ...parseDispatch({ structured: { assignments: [{ repo: 'app', instructions: 'do' }] }, finalText: '' }, ['app']).assignments[0], targetFiles: p.targetFiles, referenceFiles: p.referenceFiles }, [])
+    expect(desc).toContain('Target files:\n- a.ts: add x')
+    expect(desc).toContain('Reference files:\n- b.ts')
+    const r = render({ planInstructions: 'PLAN', targetFiles: p.targetFiles, referenceFiles: p.referenceFiles })
+    expect(r).toContain('<target_files>')
+    expect(r).toContain('<reference_files>')
+    expect(r).toContain('anchors, not hard requirements')
+    expect(render({ planInstructions: 'PLAN' })).not.toContain('<target_files>')
   })
 })
 

@@ -211,6 +211,12 @@ export interface ImageRequest {
   prompt: string
 }
 
+/** A file the plan expects to create/edit, with the intended change. */
+export interface FileAnchor {
+  path: string
+  change: string
+}
+
 export interface RepoAssignment {
   repo: string
   newRepo: boolean
@@ -222,6 +228,10 @@ export interface RepoAssignment {
   summary: string
   instructions: string
   acceptanceCriteria: string[]
+  /** Files to create/edit with the intended change. */
+  targetFiles: FileAnchor[]
+  /** Existing files whose patterns to copy. */
+  referenceFiles: string[]
   images: ImageRequest[]
 }
 
