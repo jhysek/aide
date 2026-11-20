@@ -1,8 +1,8 @@
 import { createHash } from 'node:crypto'
 import { existsSync, readFileSync } from 'node:fs'
-import type { AgentConfig, AttemptMetrics, ProjectSettings, Provider, TaskAttachment } from '@shared/types'
+import type { AgentConfig, AttemptMetrics, ProjectSettings, Provider, TaskAttachment, Tier } from '@shared/types'
 import { PROJECT_TOOLS_SERVER, type ProjectToolsContext } from '@shared/projectTools'
-import type { AdapterCapabilities, LaunchProfile } from '../agents/types'
+import type { AdapterCapabilities, AgentRunOptions, LaunchProfile } from '../agents/types'
 import { canonicalPath } from '../git/paths'
 
 export const PROMPT_VERSION = 'context-2'
@@ -88,6 +88,20 @@ export interface ResolvedLaunchPolicy {
   skipProjectDocs?: boolean
   codexApps?: boolean
   imageGeneration?: boolean
+  effort?: AgentRunOptions['effort']
+}
+
+function workerEffort(tier?: Tier): NonNullable<AgentRunOptions['effort']> {
+  switch (tier) {
+    case 'trivial':
+      return 'low'
+    case 'hard':
+      return 'high'
+    case 'light':
+    case 'standard':
+    default:
+      return 'medium'
+  }
 }
 
 /** Resolves explicit adapter launch options for a profile while honoring provider capability limits. */
@@ -98,6 +112,8 @@ export function resolveLaunchPolicy(
     useTools?: boolean
     codexApps?: ProjectSettings['codexApps']
     webSearch?: boolean
+    tier?: Tier
+    effort?: AgentRunOptions['effort']
   } = {}
 ): ResolvedLaunchPolicy {
   const capabilities = adapterCapabilities(provider)
@@ -115,7 +131,8 @@ export function resolveLaunchPolicy(
         readOnly: true,
         webSearch: false,
         skipProjectDocs: true,
-        codexApps: false
+        codexApps: false,
+        effort: opts.effort ?? 'low'
       }
     case 'chat':
       return {
@@ -124,7 +141,8 @@ export function resolveLaunchPolicy(
         readOnly: true,
         webSearch: opts.webSearch ?? true,
         ...(opts.useTools ? { skipProjectDocs: true } : {}),
-        codexApps
+        codexApps,
+        effort: opts.effort ?? 'medium'
       }
     case 'read-only':
       return {
@@ -133,7 +151,8 @@ export function resolveLaunchPolicy(
         readOnly: true,
         webSearch: opts.webSearch ?? true,
         ...(opts.useTools ? { skipProjectDocs: true } : {}),
-        codexApps
+        codexApps,
+        effort: opts.effort ?? 'high'
       }
     case 'image':
       return {
@@ -142,7 +161,8 @@ export function resolveLaunchPolicy(
         readOnly: false,
         imageGeneration: true,
         ...(opts.useTools ? { skipProjectDocs: true } : {}),
-        codexApps
+        codexApps,
+        ...(opts.effort ? { effort: opts.effort } : {})
       }
     case 'worker':
       return {
@@ -151,7 +171,8 @@ export function resolveLaunchPolicy(
         readOnly: false,
         webSearch: opts.webSearch ?? true,
         ...(opts.useTools ? { skipProjectDocs: true } : {}),
-        codexApps
+        codexApps,
+        effort: opts.effort ?? workerEffort(opts.tier)
       }
   }
 }

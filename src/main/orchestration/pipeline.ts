@@ -391,10 +391,14 @@ async function runOnce(
     const policy = resolveLaunchPolicy(agent.provider, launchProfile, {
       useTools,
       codexApps: project.settings.codexApps,
-      webSearch: opts.webSearch
+      webSearch: opts.webSearch,
+      tier: agent.tier,
+      effort: opts.effort
     })
     agentOpts.profile = policy.profile
     agentOpts.codexApps = policy.codexApps
+    if (policy.effort) agentOpts.effort = policy.effort
+    else delete agentOpts.effort
     if (policy.skipProjectDocs) agentOpts.skipProjectDocs = true
     else delete agentOpts.skipProjectDocs
 

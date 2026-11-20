@@ -57,6 +57,8 @@ export interface AgentRunOptions {
   skipProjectDocs?: boolean
   /** Absolute paths of images newly submitted to the agent for this attempt. */
   images?: string[]
+  /** Per-run reasoning effort override; omitted uses the CLI's default. */
+  effort?: 'low' | 'medium' | 'high' | 'max'
 }
 
 export interface AgentResult {

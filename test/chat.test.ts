@@ -125,13 +125,14 @@ describe('project chat lifecycle and persistence', () => {
     expect(accepted.messages.every((m) => m.provider === selected.provider && m.model === selected.model)).toBe(true)
     await tick()
     expect(getAdapter).toHaveBeenNthCalledWith(1, selected.provider)
-    expect(calls[0].opts).toMatchObject({ model: selected.model, readOnly: true, webSearch: true })
+    expect(calls[0].opts).toMatchObject({ model: selected.model, readOnly: true, webSearch: true, effort: 'medium' })
 
     const other = repo.createProject('Other project', '/other')
     sendChat(other.id, 'Hello with the project default')
     await tick()
     expect(getAdapter).toHaveBeenNthCalledWith(2, other.settings.agents.orchestrator.provider)
     expect(calls[1].opts.model).toBe(other.settings.agents.orchestrator.model)
+    expect(calls[1].opts.effort).toBe('medium')
     expect(repo.getProject(other.id).settings.chatAgent).toBeUndefined()
   })
 

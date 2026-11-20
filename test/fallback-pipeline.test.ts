@@ -333,14 +333,95 @@ describe('pipeline fallback', () => {
     expect(resolveLaunchPolicy('openrouter', 'worker', { useTools: true, codexApps: true })).toMatchObject({
       codexApps: false,
       skipProjectDocs: true,
-      readOnly: false
+      readOnly: false,
+      effort: 'medium'
     })
     expect(resolveLaunchPolicy('codex', 'title', { codexApps: true })).toMatchObject({
       profile: 'title',
       readOnly: true,
       webSearch: false,
       skipProjectDocs: true,
-      codexApps: false
+      codexApps: false,
+      effort: 'low'
     })
   })
+
+  it('assigns per-role effort across fallback, orchestrator tiny-task execution, and worker escalation', async () => {
+    // 1. Trivial worker gets low effort and switches to medium when falling back to a standard-tier model,
+    //    while read-only orchestrator and reviewer keep high effort regardless of fallback worker tier.
+    repo.updateProject(project.id, { settings: { ...project.settings, maxReviewRounds: 3 } })
+    handler = (provider, opts) => {
+      if (provider === 'claude') return limitErr('Claude AI usage limit reached')
+      if (provider === 'gemini') return limitErr('RESOURCE_EXHAUSTED: Quota exceeded')
+      if (opts.jsonSchema && 'tier' in ((opts.jsonSchema as any).properties ?? {})) {
+        return result({ structured: { tier: 'trivial', summary: 'plan', instructions: 'do it' } })
+      }
+      if (opts.jsonSchema && 'verdict' in ((opts.jsonSchema as any).properties ?? {})) {
+        return result({ structured: { verdict: 'approve', summary: 'ok', comments: [] } })
+      }
+      if (provider === 'codex') return limitErr("You've hit your usage limit")
+      writeFileSync(join(opts.cwd, 'work.txt'), 'done\n')
+      return result({ finalText: 'done' })
+    }
+    const fallbackTask = repo.createTask({ projectId: project.id, title: 'Effort fallback', description: 'Do work' })
+    startTask(fallbackTask.id)
+    const fallbackDone = await settle(fallbackTask.id)
+    expect(fallbackDone.runState).toBe('waiting')
+    expect(calls.map((c) => `${c.provider}:${c.model}:${c.opts.profile}:${c.opts.effort}`)).toEqual([
+      'claude:claude-opus-5-5:read-only:high',
+      'codex:gpt-6.1-sol:read-only:high',
+      'codex:gpt-6-luna:worker:low',
+      'gemini:gemini-3.8-flash-low:worker:low',
+      'openrouter:vendor/or-model:worker:medium',
+      'openrouter:vendor/or-model:read-only:high'
+    ])
+
+    // 2. Orchestrator executing a tiny task via worker profile uses missing-tier medium default.
+    calls = []
+    handler = (_provider, opts) => {
+      if (opts.jsonSchema && 'tier' in ((opts.jsonSchema as any).properties ?? {})) {
+        return result({ structured: { tier: 'trivial', executor: 'orchestrator', summary: 'tiny', instructions: 'edit one line' } })
+      }
+      if (opts.jsonSchema && 'verdict' in ((opts.jsonSchema as any).properties ?? {})) {
+        return result({ structured: { verdict: 'approve', summary: 'ok', comments: [] } })
+      }
+      writeFileSync(join(opts.cwd, 'tiny.txt'), 'ok\n')
+      return result({ finalText: 'ok' })
+    }
+    const tinyTask = repo.createTask({ projectId: project.id, title: 'Tiny task', description: 'One line' })
+    startTask(tinyTask.id)
+    const tinyDone = await settle(tinyTask.id)
+    expect(tinyDone.runState).toBe('waiting')
+    expect(calls.map((c) => `${c.opts.profile}:${c.opts.effort}`)).toEqual([
+      'read-only:high',
+      'worker:medium',
+      'read-only:high'
+    ])
+
+    // 3. Worker escalation from standard -> hard updates effort from medium -> high on the escalated attempt.
+    calls = []
+    let reviewCount = 0
+    handler = (_provider, opts) => {
+      if (opts.jsonSchema && 'tier' in ((opts.jsonSchema as any).properties ?? {})) {
+        return result({ structured: { tier: 'standard', summary: 'plan', instructions: 'do work' } })
+      }
+      if (opts.jsonSchema && 'verdict' in ((opts.jsonSchema as any).properties ?? {})) {
+        reviewCount++
+        if (reviewCount <= 2) return result({ structured: { verdict: 'changes', summary: 'fix again', comments: ['missing check'] } })
+        return result({ structured: { verdict: 'approve', summary: 'approved', comments: [] } })
+      }
+      writeFileSync(join(opts.cwd, 'esc.txt'), `attempt-${calls.length}\n`)
+      return result({ finalText: 'updated' })
+    }
+    const escTask = repo.createTask({ projectId: project.id, title: 'Escalate effort', description: 'Fix bug' })
+    startTask(escTask.id)
+    const escDone = await settle(escTask.id)
+    expect(escDone.runState).toBe('waiting')
+    const workerCalls = calls.filter((c) => c.opts.profile === 'worker')
+    expect(workerCalls.map((c) => `${c.model}:${c.opts.effort}`)).toEqual([
+      'claude-sonnet-5-5:medium',
+      'claude-sonnet-5-5:medium',
+      'gpt-6.1-sol:high'
+    ])
+  }, 15_000)
 })

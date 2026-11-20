@@ -91,7 +91,8 @@ describe('title launch profile and lifecycle', () => {
         readOnly: true,
         webSearch: false,
         skipProjectDocs: true,
-        codexApps: false
+        codexApps: false,
+        effort: 'low'
       })
       expect(c.opts.mcpServers).toBeUndefined()
     }

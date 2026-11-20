@@ -44,6 +44,7 @@ export function runCodex(opts: AgentRunOptions, onEvent: (e: AgentEvent) => void
   else if (opts.webSearch) args.push('-c', 'web_search="live"')
   // Codex inlines AGENTS.md from the cwd chain up to this many bytes; 0 disables it.
   if (opts.skipProjectDocs) args.push('-c', 'project_doc_max_bytes=0')
+  if (opts.effort) args.push('-c', `model_reasoning_effort="${opts.effort}"`)
   if (opts.profile === 'title' && !opts.resumeSessionId) args.push('--ephemeral')
   // Codex CLI 0.169.0 exposes image_generation via --enable (features.image_generation=true).
   if (opts.imageGeneration) args.push('--enable', 'image_generation')

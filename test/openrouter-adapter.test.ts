@@ -173,5 +173,15 @@ describe('Codex-backed OpenRouter adapter', () => {
     expect(args[args.indexOf('apps') - 1]).toBe('--disable')
     expect(args).toContain('web_search="disabled"')
     expect(args[args.indexOf('image_generation') - 1]).toBe('--disable')
+    expect(args.some((a) => a.includes('model_reasoning_effort'))).toBe(false)
+  })
+
+  it('forwards defined effort to runCodex without bypassing OpenRouter restrictions', async () => {
+    await openrouterAdapter.run({ ...opts, effort: 'medium', codexApps: true }, () => {}).result
+    const args = vi.mocked(spawnLines).mock.calls[0][1]
+    expect(args[args.indexOf('model_reasoning_effort="medium"') - 1]).toBe('-c')
+    expect(args).toContain('web_search="disabled"')
+    expect(args[args.indexOf('apps') - 1]).toBe('--disable')
+    expect(args.at(-1)).toBe('-')
   })
 })

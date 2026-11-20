@@ -42,7 +42,12 @@ export const claudeAdapter: AgentAdapter = {
     const state: ClaudeParseState = { sessionId: null, finalText: '', structured: null, isError: false }
     let stderr = ''
     // CLAUDE_CONFIG_DIR selects the subscription account; it wins over any inherited value.
-    const env = { ...mcp.env, ...accountEnv('claude', opts.accountId) }
+    // CLAUDE_CODE_EFFORT_LEVEL sets the per-run reasoning effort without mutating global settings.
+    const env = {
+      ...mcp.env,
+      ...accountEnv('claude', opts.accountId),
+      ...(opts.effort ? { CLAUDE_CODE_EFFORT_LEVEL: opts.effort } : {})
+    }
     const proc = spawnLines(
       'claude',
       args,

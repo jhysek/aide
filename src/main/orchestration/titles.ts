@@ -54,7 +54,8 @@ async function run(taskId: string): Promise<void> {
           profile: policy.profile,
           webSearch: policy.webSearch,
           skipProjectDocs: policy.skipProjectDocs,
-          codexApps: policy.codexApps
+          codexApps: policy.codexApps,
+          effort: policy.effort
         },
         () => {}
       )

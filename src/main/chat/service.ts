@@ -137,6 +137,7 @@ async function execute(project: Project, turn: ActiveTurn): Promise<void> {
         prompt,
         profile: policy.profile,
         codexApps: policy.codexApps,
+        ...(policy.effort ? { effort: policy.effort } : {}),
         ...(systemAppend ? { systemAppend } : {}),
         ...(skipProjectDocs ? { skipProjectDocs } : {}),
         readOnly: true,
