@@ -165,16 +165,17 @@ export function boundRequest(input: unknown, model: string, meta: OpenRouterMode
   if (body.max_output_tokens !== undefined && (!Number.isSafeInteger(body.max_output_tokens) || body.max_output_tokens <= 0)) refuse('Invalid output token limit.')
   const output = Math.min(body.max_output_tokens ?? 8192, meta.maxCompletionTokens ?? 8192, 8192)
   body.max_output_tokens = output
-  // Reasoning is billed output. Budget separately where token-budget control is supported;
-  // otherwise allow only documented providers whose output limit includes reasoning
-  // (Gemini counts thinking tokens toward maxOutputTokens, like OpenAI/Anthropic/xAI).
+  // Reasoning is billed as output and the forwarded max_output_tokens (plus max_price.completion)
+  // caps it. Where token-budget control is supported, budget it explicitly. Providers not
+  // documented to count reasoning inside the output limit get extra headroom reserved in the
+  // pre-authorisation; the actual cost is settled from OpenRouter's generation cost.
   let reasoning = 0
   let reasoningBounded = false
   if (meta.supportedParameters.includes('reasoning') || meta.reasoning) {
     if (meta.reasoning?.supportsMaxTokens) {
       reasoning = Math.min(2048, Math.max(1, output - 1))
       body.reasoning = { max_tokens: reasoning, ...(body.reasoning?.summary ? { summary: body.reasoning.summary } : {}) }
-    } else if (!/^(openai|anthropic|x-ai|google)\//.test(model)) unpriced('reasoning charges cannot be bounded for this model (no reasoning token budget and its output limit is not known to include reasoning)')
+    } else if (!/^(openai|anthropic|x-ai|google)\//.test(model)) reasoning = Math.min(2048, output)
     reasoningBounded = true
   }
   else delete body.reasoning

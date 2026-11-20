@@ -195,7 +195,10 @@ describe('catalog and request capability bounds', () => {
       { pricing: { ...metadata().pricing, input_cache_read: '1' } }
     ]) expect(() => boundRequest(request(), model, { ...metadata(), ...patch })).toThrow(/pricing unavailable/)
     const other = 'unknown/thinking'
-    expect(() => boundRequest(request({ model: other }), other, metadata())).toThrow(/reasoning charges/)
+    const unbudgeted = boundRequest(request({ model: other }), other, metadata())
+    expect(unbudgeted.body.reasoning?.max_tokens).toBeUndefined()
+    expect(unbudgeted.body.max_output_tokens).toBe(100)
+    expect(unbudgeted.units).toBe(usdUnits('0.000001', 1000) + usdUnits('0.000002', 200))
     expect(() => boundRequest(request({ model: other }), other, { ...metadata(), supportedParameters: ['tools', 'max_tokens'], pricing: { ...metadata().pricing, input_cache_write: '1' } })).toThrow(/cache writes/)
     const bounded = boundRequest(request(), model, { ...metadata(), reasoning: { supportsMaxTokens: true, mandatory: true } })
     expect(bounded.body.reasoning.max_tokens).toBe(99)
@@ -215,6 +218,13 @@ describe('catalog and request capability bounds', () => {
     // Reasoning billed above the completion ceiling, or by a model whose reasoning is unbounded, stays refused.
     expect(() => boundRequest(request({ model: gemini }), gemini, { ...meta, pricing: { ...meta.pricing, internal_reasoning: '0.00002' } })).toThrow(/internal-reasoning/)
     expect(() => boundRequest(request(), model, { ...metadata(), supportedParameters: ['tools', 'max_tokens'], pricing: { ...metadata().pricing, internal_reasoning: '0.000001' } })).toThrow(/internal-reasoning/)
+  })
+  it('accepts reasoning models without a reasoning token budget from other providers', () => {
+    const muse = 'meta/muse-wonder'
+    const meta = { ...metadata(), supportedParameters: ['tools', 'max_tokens', 'reasoning', 'reasoning_effort'], reasoning: { supportsMaxTokens: false, mandatory: true } }
+    const { body } = boundRequest(request({ model: muse, reasoning: { effort: 'high', summary: 'auto' } }), muse, meta)
+    expect(body.reasoning).toEqual({ effort: 'high', summary: 'auto' })
+    expect(() => boundRequest(request({ model: muse }), muse, { ...meta, pricing: { ...meta.pricing, internal_reasoning: '1' } })).toThrow(/internal-reasoning/)
   })
 })
 
