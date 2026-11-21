@@ -1,12 +1,14 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { mkdtempSync, rmSync, readFileSync, existsSync } from 'node:fs'
+import { mkdtempSync, mkdirSync, rmSync, readFileSync, existsSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 vi.mock('../src/main/agents/process', () => ({ spawnLines: vi.fn() }))
 import { spawnLines } from '../src/main/agents/process'
+import * as compatibility from '../src/main/agentGuard/compatibility'
 import { openrouterAdapter } from '../src/main/agents/openrouterAdapter'
 import { codexAdapter } from '../src/main/agents/codexAdapter'
 import { claudeAdapter } from '../src/main/agents/claudeAdapter'
+import type { AgentGuardSpec } from '../src/main/agents/types'
 import { openRouterGateway } from '../src/main/openrouter/gateway'
 import { budget, pendingRequests, setBudget } from '../src/main/openrouter/ledger'
 import { saveKey, writeSetting } from '../src/main/openrouter/settings'
@@ -15,6 +17,7 @@ import { builtinBrowserTools } from '../src/main/mcp/inject'
 import { configureMcpStorage } from '../src/main/mcp/registry'
 import { initDb, getDb } from '../src/main/db'
 import { configureSubscriptions, createAccount, setActiveAccount } from '../src/main/subscriptions/store'
+import { codexRules } from '../src/shared/irreversible'
 
 const realFetch = globalThis.fetch
 const KEY = 'sk-or-adapter-private-test-key'
@@ -221,5 +224,117 @@ describe('Codex-backed OpenRouter adapter', () => {
     const visionArgs = vi.mocked(spawnLines).mock.calls[0][1]
     expect(visionArgs.join(' ')).toContain('args=["/app/out/main/browserTools.js"]')
     expect(visionArgs.join(' ')).not.toContain('--image-responses')
+  })
+
+  it('refuses unproven guarded OpenRouter runs before allocating a gateway lease or spawning', async () => {
+    const guard: AgentGuardSpec = {
+      contextFile: '/tmp/guard/context.json',
+      script: '/app/out/main/agentGuard.js',
+      execPath: '/app/Electron',
+      codexRules: codexRules({ allowGitCommit: false })
+    }
+    const result = await openrouterAdapter.run({ ...opts, profile: 'agent', readOnly: false, guard }, () => {}).result
+    expect(result.isError).toBe(true)
+    expect(result.errorMessage).toBe(compatibility.GUARD_UNAVAILABLE_MESSAGE)
+    expect(spawnLines).not.toHaveBeenCalled()
+    expect(pendingRequests()).toEqual([])
+  })
+
+  it('applies the same per-run CODEX_HOME overlay guard to OpenRouter fresh and resume runs without using subscription account dirs', async () => {
+    // Unit-test setup only. Production has no evidence bypass or runtime support switch.
+    vi.spyOn(compatibility, 'requireRuntimeGuardCompatibility').mockImplementation(() => {})
+    const prevCodexHome = process.env.CODEX_HOME
+    const prevUserData = process.env.AIDE_USER_DATA
+    const defaultCodex = join(dir, 'default-codex')
+    mkdirSync(join(defaultCodex, 'sessions'), { recursive: true })
+    writeFileSync(join(defaultCodex, 'sessions', 'or-1.jsonl'), '{"session":"or-1"}\n')
+    process.env.CODEX_HOME = defaultCodex
+    process.env.AIDE_USER_DATA = join(dir, 'userData')
+
+    configureSubscriptions(join(dir, 'userData', 'subscriptions'))
+    const codexSub = createAccount('codex')
+    setActiveAccount('codex', codexSub.id)
+    mkdirSync(codexSub.configDir, { recursive: true })
+    writeFileSync(join(codexSub.configDir, 'auth.json'), '{"tokens":{"access_token":"sub-only"}}')
+
+    const guard: AgentGuardSpec = {
+      contextFile: '/tmp/guard/context.json',
+      script: '/app/out/main/agentGuard.js',
+      execPath: '/app/Electron',
+      codexRules: codexRules({ allowGitCommit: false })
+    }
+
+    try {
+      const seenOverlays: string[] = []
+      vi.mocked(spawnLines).mockImplementation((_cmd, _args, spawnOpts, onLine) => {
+        const home = spawnOpts.env!.CODEX_HOME
+        seenOverlays.push(home)
+        expect(home).not.toBe(defaultCodex)
+        expect(home).not.toBe(codexSub.configDir)
+        expect(existsSync(join(home, 'auth.json'))).toBe(false)
+        expect(readFileSync(join(home, 'sessions', 'or-1.jsonl'), 'utf8')).toContain('or-1')
+        expect(readFileSync(join(home, 'rules', 'aide-agent.rules'), 'utf8')).toBe(guard.codexRules)
+        onLine(JSON.stringify({ type: 'thread.started', thread_id: 'or-guarded-1' }))
+        onLine(JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: '{"reply":"Done","tasks":[]}' } }))
+        onLine(JSON.stringify({ type: 'turn.completed' }))
+        return { exit: Promise.resolve(0), wasKilled: () => false, kill: vi.fn() }
+      })
+
+      const first = await openrouterAdapter.run({ ...opts, profile: 'agent', readOnly: false, guard }, () => {}).result
+      expect(first.isError).toBe(false)
+      expect(first.sessionId).toBe('openrouter:or-guarded-1')
+
+      const second = await openrouterAdapter.run({ ...opts, profile: 'agent', readOnly: false, resumeSessionId: first.sessionId, guard }, () => {}).result
+      expect(second.isError).toBe(false)
+
+      expect(seenOverlays).toHaveLength(2)
+      for (const home of seenOverlays) expect(existsSync(home)).toBe(false)
+      expect(readFileSync(join(defaultCodex, 'sessions', 'or-1.jsonl'), 'utf8')).toContain('or-1')
+      expect(existsSync(join(defaultCodex, 'rules', 'aide-agent.rules'))).toBe(false)
+      expect(process.env.CODEX_HOME).toBe(defaultCodex)
+
+      const resumeArgs = vi.mocked(spawnLines).mock.calls[1][1]
+      expect(resumeArgs).toContain('resume')
+      expect(resumeArgs).toContain('or-guarded-1')
+      expect(resumeArgs).toContain('sandbox_mode="workspace-write"')
+      expect(resumeArgs).toContain('sandbox_workspace_write.network_access=true')
+      expect(resumeArgs).toContain('web_search="disabled"')
+      expect(resumeArgs).toContain('features.multi_agent=false')
+      expect(resumeArgs[resumeArgs.indexOf('apps') - 1]).toBe('--disable')
+
+      // Cancel keeps overlay intact until child closes, and sync spawn failure cleans up immediately.
+      let finish!: (code: number | null) => void
+      let killed = false
+      let cancelledOverlay = ''
+      vi.mocked(spawnLines).mockImplementationOnce((_cmd, _args, spawnOpts) => {
+        cancelledOverlay = spawnOpts.env!.CODEX_HOME
+        return { exit: new Promise((resolve) => { finish = resolve }), wasKilled: () => killed, kill: vi.fn(() => { killed = true }) }
+      })
+      const running = openrouterAdapter.run({ ...opts, profile: 'agent', readOnly: false, guard }, () => {})
+      await vi.waitFor(() => expect(cancelledOverlay).not.toBe(''))
+      running.cancel()
+      expect(existsSync(cancelledOverlay)).toBe(true)
+      finish(null)
+      const cancelledRes = await running.result
+      expect(cancelledRes.cancelled).toBe(true)
+      expect(existsSync(cancelledOverlay)).toBe(false)
+
+      let failedOverlay = ''
+      vi.mocked(spawnLines).mockImplementationOnce((_cmd, _args, spawnOpts) => {
+        failedOverlay = spawnOpts.env!.CODEX_HOME
+        throw Error('spawn codex ENOENT')
+      })
+      const failedRes = await openrouterAdapter.run({ ...opts, profile: 'agent', readOnly: false, guard }, () => {}).result
+      expect(failedRes.isError).toBe(true)
+      expect(failedRes.errorMessage).toContain('spawn codex ENOENT')
+      expect(existsSync(failedOverlay)).toBe(false)
+      expect(readFileSync(join(defaultCodex, 'sessions', 'or-1.jsonl'), 'utf8')).toContain('or-1')
+    } finally {
+      vi.restoreAllMocks()
+      if (prevCodexHome === undefined) delete process.env.CODEX_HOME
+      else process.env.CODEX_HOME = prevCodexHome
+      if (prevUserData === undefined) delete process.env.AIDE_USER_DATA
+      else process.env.AIDE_USER_DATA = prevUserData
+    }
   })
 })

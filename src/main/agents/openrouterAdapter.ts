@@ -1,3 +1,4 @@
+import { requireRuntimeGuardCompatibility } from '../agentGuard/compatibility'
 import { getDb } from '../db'
 import { modelMetadata, validateCapabilities } from '../openrouter/catalog'
 import { openRouterGateway, type GatewayLease } from '../openrouter/gateway'
@@ -25,6 +26,11 @@ export const openrouterAdapter: AgentAdapter = {
     const result = (async (): Promise<AgentResult> => {
       try {
         if (opts.imageGeneration) throw Error('OpenRouter through Codex does not support native image generation. Requested images will be reported as missing.')
+        const writingAgent = opts.profile === 'agent' && !opts.readOnly
+        if (opts.guard || writingAgent) {
+          requireRuntimeGuardCompatibility('openrouter', opts.profile ?? 'agent')
+          if (!opts.guard) throw Error('Agent guard is required for writing agent runs')
+        }
         if (!credential()) throw Error('OpenRouter key missing or secure storage unavailable. Add a key in OpenRouter settings.')
         const meta = await modelMetadata(opts.model)
         if (cancelled) return failed('Stopped by you.', true)
@@ -50,6 +56,7 @@ export const openrouterAdapter: AgentAdapter = {
           if (event.type === 'stderr' && /^Model metadata for `[^`]+` not found/.test(event.text)) return
           onEvent(event.type === 'session' ? { ...event, sessionId: saveSession(event.sessionId) } : event)
         }, {
+          provider: 'openrouter',
           args: [
             '-c', 'model_provider="aide_openrouter"',
             '-c', `model_providers.aide_openrouter={name="OpenRouter",base_url=${JSON.stringify(lease.baseUrl)},env_key="AIDE_OPENROUTER_GATEWAY_TOKEN",wire_api="responses",requires_openai_auth=false,supports_websockets=false,request_max_retries=0,stream_max_retries=0}`,

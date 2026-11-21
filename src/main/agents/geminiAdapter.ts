@@ -1,5 +1,6 @@
 import { readFileSync, realpathSync, statSync } from 'node:fs'
 import { basename, dirname, join, resolve } from 'node:path'
+import { GUARD_UNAVAILABLE_MESSAGE } from '../agentGuard/compatibility'
 import { parseGeminiLine, type GeminiParseState } from './parsers'
 import { refineErrorMessage } from './diagnostics'
 import { spawnLines } from './process'
@@ -92,6 +93,9 @@ export const geminiAdapter: AgentAdapter = {
   run(opts, onEvent) {
     if (opts.resumeSessionId?.startsWith('openrouter:')) {
       throw Error('Cannot resume an OpenRouter session with a subscription adapter.')
+    }
+    if (opts.guard || (opts.profile === 'agent' && !opts.readOnly)) {
+      throw Error(GUARD_UNAVAILABLE_MESSAGE)
     }
 
     const args = [

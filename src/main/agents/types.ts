@@ -2,7 +2,14 @@ import type { ResolvedMcp } from '../mcp/inject'
 import type { AgentEvent, Provider } from '@shared/types'
 
 /** Compact logical launch profile; unsupported native restrictions remain explicit capability limitations. */
-export type LaunchProfile = 'worker' | 'read-only' | 'chat' | 'title' | 'image'
+export type LaunchProfile = 'worker' | 'read-only' | 'chat' | 'agent' | 'title' | 'image'
+
+export interface AgentGuardSpec {
+  contextFile: string
+  script: string
+  execPath: string
+  codexRules: string
+}
 
 export interface AdapterCapabilities {
   provider: Provider
@@ -59,6 +66,8 @@ export interface AgentRunOptions {
   images?: string[]
   /** Per-run reasoning effort override; omitted uses the CLI's default. */
   effort?: 'low' | 'medium' | 'high' | 'max'
+  /** Prepared guard artifacts for protected writing runs; adapters enforce compatibility before launch. */
+  guard?: AgentGuardSpec
 }
 
 export interface AgentResult {

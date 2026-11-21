@@ -119,7 +119,7 @@ export function resolveLaunchPolicy(
   const capabilities = adapterCapabilities(provider)
   const codexApps = provider === 'openrouter'
     ? false
-    : profile === 'title'
+    : profile === 'title' || profile === 'agent'
       ? false
       : opts.codexApps
 
@@ -143,6 +143,16 @@ export function resolveLaunchPolicy(
         ...(opts.useTools ? { skipProjectDocs: true } : {}),
         codexApps,
         effort: opts.effort ?? 'medium'
+      }
+    case 'agent':
+      return {
+        profile,
+        capabilities,
+        readOnly: false,
+        webSearch: capabilities.webSearchControl === 'explicit' ? (opts.webSearch ?? true) : false,
+        ...(opts.useTools && capabilities.projectTools ? { skipProjectDocs: true } : {}),
+        codexApps: false,
+        effort: opts.effort ?? 'high'
       }
     case 'read-only':
       return {
