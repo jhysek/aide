@@ -37,8 +37,9 @@ function publish<K extends keyof EventPayloads>(type: K, payload: EventPayloads[
   }
   for (const listener of listeners) {
     // A disconnected transport/window must not turn a committed DB mutation into a failure.
-    // Terminal payloads contain only primitives; avoid structuredClone on this hot path.
-    try { listener(localOnly ? { ...event, payload: { ...event.payload } } as AideEvent : structuredClone(event)) } catch (error) { console.error('Event listener failed', error) }
+    // Only schedules and approvals have nested local payloads; keep terminal traffic cheap.
+    const shallow = localOnly && type !== 'chatScheduleChanged' && type !== 'chatApprovalChanged'
+    try { listener(shallow ? { ...event, payload: { ...event.payload } } as AideEvent : structuredClone(event)) } catch (error) { console.error('Event listener failed', error) }
   }
 }
 
@@ -46,6 +47,10 @@ export const emit = {
   projectChanged: (project: EventPayloads['projectChanged']) => publish('projectChanged', project, project.id),
   projectRemoved: (id: string) => publish('projectRemoved', { id }, id),
   chatChanged: (message: EventPayloads['chatChanged']) => publish('chatChanged', message, message.projectId),
+  chatScheduleChanged: (schedule: EventPayloads['chatScheduleChanged']) => publish('chatScheduleChanged', schedule, schedule.projectId, true),
+  chatScheduleRemoved: (id: string, projectId: string) => publish('chatScheduleRemoved', { id, projectId }, projectId, true),
+  chatApprovalChanged: (approval: EventPayloads['chatApprovalChanged']) => publish('chatApprovalChanged', approval, approval.projectId, true),
+  openChat: (payload: EventPayloads['openChat']) => publish('openChat', payload, payload.projectId, true),
   chatCleared: (projectId: string) => publish('chatCleared', { projectId }, projectId),
   taskChanged: (task: EventPayloads['taskChanged']) => publish('taskChanged', task, task.projectId),
   taskRemoved: (id: string, projectId: string) => publish('taskRemoved', { id, projectId }, projectId),

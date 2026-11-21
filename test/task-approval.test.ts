@@ -54,6 +54,7 @@ function makeTask(overrides: Partial<Task> & { id: string }): Task {
     repo: '.',
     dispatchPlan: null,
     parentId: null,
+    agentGuard: false,
     skipReview: false,
     direct: false,
     branch: 'aide/task',

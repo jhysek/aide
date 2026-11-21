@@ -1,4 +1,4 @@
-import type { ChatMessage, ChatSnapshot, Project, Run, RunEvent, Task } from './types'
+import type { ChatApproval, ChatSchedule, ChatMessage, ChatSnapshot, Project, Run, RunEvent, Task } from './types'
 
 /** Transport-neutral contract. A transport authenticates deviceId before dispatch. */
 export interface RemoteRequest {
@@ -41,6 +41,10 @@ export interface EventPayloads {
   projectChanged: Project
   projectRemoved: { id: string }
   chatChanged: ChatMessage
+  chatScheduleChanged: ChatSchedule
+  chatScheduleRemoved: { id: string; projectId: string }
+  chatApprovalChanged: ChatApproval
+  openChat: { projectId: string; approvalId?: string }
   chatCleared: { projectId: string }
   taskChanged: Task
   taskRemoved: { id: string; projectId: string }

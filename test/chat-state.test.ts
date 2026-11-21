@@ -10,7 +10,7 @@ function deferred<T>() {
   return { promise, resolve, reject }
 }
 function message(id: string, projectId = 'p', revision = 0, status: ChatMessage['status'] = 'completed'): ChatMessage {
-  return { id, projectId, revision, status, sequence: Number(id), role: 'assistant', content: id, provider: 'claude', model: 'model', createdAt: 1, updatedAt: 1, activity: [], createdTaskIds: [], error: null }
+  return { source: 'user', mode: 'consult', scheduleId: null, approvalId: null, actions: [], changes: [], changesTruncated: false, undoable: false, undoneAt: null, id, projectId, revision, status, sequence: Number(id), role: 'assistant', content: id, provider: 'claude', model: 'model', createdAt: 1, updatedAt: 1, activity: [], createdTaskIds: [], error: null }
 }
 function setup() {
   const snapshots: ReturnType<typeof deferred<ChatSnapshot>>[] = []

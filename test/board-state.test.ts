@@ -7,7 +7,7 @@ vi.mock('sonner', () => ({ toast: { error: mocks.error } }))
 let useStore: typeof import('../src/renderer/src/store/useStore').useStore
 
 function task(id: string, projectId = 'project'): Task {
-  return { id, projectId, title: id, description: '', column: 'backlog', runState: 'idle', statusText: null, order: 0,
+  return { agentGuard: false, id, projectId, title: id, description: '', column: 'backlog', runState: 'idle', statusText: null, order: 0,
     branch: null, worktreePath: null, appliedCommit: null, attachments: [], createdAt: 1, updatedAt: 1 }
 }
 function deferred<T>() {

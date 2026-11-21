@@ -30,6 +30,16 @@ export function initDb(userDataDir: string): DB {
   if (!cols.some((c) => c.name === 'direct')) sqlite.exec('ALTER TABLE tasks ADD COLUMN direct INTEGER NOT NULL DEFAULT 0')
   if (!cols.some((c) => c.name === 'mode')) sqlite.exec("ALTER TABLE tasks ADD COLUMN mode TEXT NOT NULL DEFAULT 'implement'")
   if (!cols.some((c) => c.name === 'document_path')) sqlite.exec('ALTER TABLE tasks ADD COLUMN document_path TEXT')
+  if (!cols.some((c) => c.name === 'agent_guard')) sqlite.exec('ALTER TABLE tasks ADD COLUMN agent_guard INTEGER NOT NULL DEFAULT 0')
+  const chatCols = sqlite.prepare('PRAGMA table_info(chat_messages)').all() as { name: string }[]
+  for (const [name, type] of Object.entries({
+    source: "TEXT NOT NULL DEFAULT 'user'", schedule_id: 'TEXT', approval_id: 'TEXT',
+    mode: "TEXT NOT NULL DEFAULT 'consult'", actions: "TEXT NOT NULL DEFAULT '[]'",
+    changes: "TEXT NOT NULL DEFAULT '[]'", changes_truncated: 'INTEGER NOT NULL DEFAULT 0',
+    checkpoints: "TEXT NOT NULL DEFAULT '[]'", undone_at: 'INTEGER'
+  })) {
+    if (!chatCols.some((c) => c.name === name)) sqlite.exec(`ALTER TABLE chat_messages ADD COLUMN ${name} ${type}`)
+  }
   // One-off: Done is sorted newest first by `order`; renumber existing Done tasks that way.
   if ((sqlite.pragma('user_version', { simple: true }) as number) < 1) {
     sqlite.transaction(() => {

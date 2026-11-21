@@ -1,5 +1,5 @@
 import { index, integer, sqliteTable, text, uniqueIndex } from 'drizzle-orm/sqlite-core'
-import type { AgentEvent, AgentRole, ChatActivity, ChatStatus, Column, DispatchPlan, ProjectSettings, Provider, RunState, RunStatus, TaskMode, TaskAttachment } from '@shared/types'
+import type { AgentEvent, AgentRole, ChatAction, ChatChange, ChatMode, ChatSource, ChatSchedule, ChatApproval, ChatActivity, ChatStatus, Column, DispatchPlan, ProjectSettings, Provider, RunState, RunStatus, TaskMode, TaskAttachment } from '@shared/types'
 
 export const projects = sqliteTable('projects', {
   id: text('id').primaryKey(),
@@ -24,6 +24,7 @@ export const tasks = sqliteTable('tasks', {
   dispatchPlan: text('dispatch_plan', { mode: 'json' }).$type<DispatchPlan>(),
   parentId: text('parent_id'),
   skipReview: integer('skip_review', { mode: 'boolean' }).notNull().default(false),
+  agentGuard: integer('agent_guard', { mode: 'boolean' }).notNull().default(false),
   direct: integer('direct', { mode: 'boolean' }).notNull().default(false),
   branch: text('branch'),
   worktreePath: text('worktree_path'),
@@ -67,11 +68,77 @@ export const chatMessages = sqliteTable('chat_messages', {
   activity: text('activity', { mode: 'json' }).$type<ChatActivity[]>().notNull(),
   createdTaskIds: text('created_task_ids', { mode: 'json' }).$type<string[]>().notNull(),
   error: text('error'),
+  source: text('source').$type<ChatSource>().notNull().default('user'),
+  scheduleId: text('schedule_id'),
+  approvalId: text('approval_id'),
+  mode: text('mode').$type<ChatMode>().notNull().default('consult'),
+  actions: text('actions', { mode: 'json' }).$type<ChatAction[]>().notNull().default([]),
+  changes: text('changes', { mode: 'json' }).$type<ChatChange[]>().notNull().default([]),
+  changesTruncated: integer('changes_truncated', { mode: 'boolean' }).notNull().default(false),
+  checkpoints: text('checkpoints', { mode: 'json' }).$type<ChatCheckpoint[]>().notNull().default([]),
+  undoneAt: integer('undone_at'),
   revision: integer('revision').notNull().default(0)
 }, (table) => [
   uniqueIndex('chat_project_sequence').on(table.projectId, table.sequence),
   index('chat_status').on(table.status)
 ])
+
+/** Main-process-only checkpoint metadata. Changes are stored in full alongside it. */
+export interface ChatCheckpoint {
+  id: string
+  expiresAt: number
+  [key: string]: unknown
+}
+
+export const chatSchedules = sqliteTable('chat_schedules', {
+  id: text('id').primaryKey(),
+  projectId: text('project_id').notNull().references(() => projects.id, { onDelete: 'cascade' }),
+  purpose: text('purpose').$type<ChatSchedule['purpose']>().notNull(),
+  title: text('title').notNull(),
+  prompt: text('prompt').notNull(),
+  spec: text('spec', { mode: 'json' }).$type<ChatSchedule['spec']>().notNull(),
+  mode: text('mode').$type<ChatMode>().notNull(),
+  status: text('status').$type<ChatSchedule['status']>().notNull(),
+  createdBy: text('created_by').$type<ChatSchedule['createdBy']>().notNull(),
+  depth: integer('depth').notNull().default(0),
+  approvalId: text('approval_id'),
+  nextRunAt: integer('next_run_at'),
+  lastRunAt: integer('last_run_at'),
+  lastMessageId: text('last_message_id'),
+  lastStatus: text('last_status').$type<ChatStatus>(),
+  createdAt: integer('created_at').notNull(),
+  updatedAt: integer('updated_at').notNull(),
+  revision: integer('revision').notNull().default(0)
+}, (table) => [index('chat_schedules_due').on(table.status, table.nextRunAt), index('chat_schedules_project').on(table.projectId)])
+
+export const chatApprovals = sqliteTable('chat_approvals', {
+  id: text('id').primaryKey(),
+  projectId: text('project_id').notNull().references(() => projects.id, { onDelete: 'cascade' }),
+  messageId: text('message_id').notNull(),
+  title: text('title').notNull(),
+  reason: text('reason').notNull(),
+  action: text('action', { mode: 'json' }).$type<ChatApproval['action']>().notNull(),
+  preview: text('preview').notNull(),
+  fingerprint: text('fingerprint').notNull(),
+  status: text('status').$type<ChatApproval['status']>().notNull(),
+  result: text('result'),
+  continueAfter: integer('continue_after', { mode: 'boolean' }).notNull().default(true),
+  createdAt: integer('created_at').notNull(),
+  decidedAt: integer('decided_at'),
+  finishedAt: integer('finished_at'),
+  expiresAt: integer('expires_at').notNull(),
+  revision: integer('revision').notNull().default(0)
+}, (table) => [index('chat_approvals_project').on(table.projectId, table.status)])
+
+export const chatAutonomousRuns = sqliteTable('chat_autonomous_runs', {
+  id: text('id').primaryKey(),
+  projectId: text('project_id').notNull().references(() => projects.id, { onDelete: 'cascade' }),
+  messageId: text('message_id').notNull(),
+  source: text('source').$type<Exclude<ChatSource, 'user'>>().notNull(),
+  triggerKey: text('trigger_key').notNull(),
+  taskIds: text('task_ids', { mode: 'json' }).$type<string[]>().notNull().default([]),
+  createdAt: integer('created_at').notNull()
+}, (table) => [uniqueIndex('chat_autonomous_trigger').on(table.projectId, table.triggerKey), index('chat_autonomous_runs_budget').on(table.projectId, table.createdAt)])
 
 export const remoteDevices = sqliteTable('remote_devices', {
   id: text('id').primaryKey(),
@@ -118,6 +185,69 @@ export const remoteNotifications = sqliteTable('remote_notifications', {
 })
 
 export const DDL = `
+CREATE TABLE IF NOT EXISTS chat_schedules (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  purpose TEXT NOT NULL,
+  title TEXT NOT NULL,
+  prompt TEXT NOT NULL,
+  spec TEXT NOT NULL,
+  mode TEXT NOT NULL,
+  status TEXT NOT NULL,
+  created_by TEXT NOT NULL,
+  depth INTEGER NOT NULL DEFAULT 0,
+  approval_id TEXT,
+  next_run_at INTEGER,
+  last_run_at INTEGER,
+  last_message_id TEXT,
+  last_status TEXT,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  revision INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE INDEX IF NOT EXISTS chat_schedules_due
+  ON chat_schedules(status, next_run_at);
+
+CREATE INDEX IF NOT EXISTS chat_schedules_project
+  ON chat_schedules(project_id);
+
+CREATE TABLE IF NOT EXISTS chat_approvals (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  message_id TEXT NOT NULL,
+  title TEXT NOT NULL,
+  reason TEXT NOT NULL,
+  action TEXT NOT NULL,
+  preview TEXT NOT NULL,
+  fingerprint TEXT NOT NULL,
+  status TEXT NOT NULL,
+  result TEXT,
+  continue_after INTEGER NOT NULL DEFAULT 1,
+  created_at INTEGER NOT NULL,
+  decided_at INTEGER,
+  finished_at INTEGER,
+  expires_at INTEGER NOT NULL,
+  revision INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE INDEX IF NOT EXISTS chat_approvals_project
+  ON chat_approvals(project_id, status);
+
+CREATE TABLE IF NOT EXISTS chat_autonomous_runs (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  message_id TEXT NOT NULL,
+  source TEXT NOT NULL,
+  trigger_key TEXT NOT NULL,
+  task_ids TEXT NOT NULL DEFAULT '[]',
+  created_at INTEGER NOT NULL,
+  UNIQUE(project_id, trigger_key)
+);
+
+CREATE INDEX IF NOT EXISTS chat_autonomous_runs_budget
+  ON chat_autonomous_runs(project_id, created_at);
+
 -- Independent of projects/runs: deletion must never erase billing history.
 CREATE TABLE IF NOT EXISTS openrouter_requests (
   id TEXT PRIMARY KEY,
@@ -196,6 +326,7 @@ CREATE TABLE IF NOT EXISTS tasks (
   parent_id TEXT,
   skip_review INTEGER NOT NULL DEFAULT 0,
   direct INTEGER NOT NULL DEFAULT 0,
+  agent_guard INTEGER NOT NULL DEFAULT 0,
   branch TEXT,
   worktree_path TEXT,
   applied_commit TEXT,
@@ -238,7 +369,11 @@ CREATE TABLE IF NOT EXISTS chat_messages (
   activity TEXT NOT NULL,
   created_task_ids TEXT NOT NULL,
   error TEXT,
-  revision INTEGER NOT NULL DEFAULT 0
+  revision INTEGER NOT NULL DEFAULT 0,
+  source TEXT NOT NULL DEFAULT 'user', schedule_id TEXT, approval_id TEXT,
+  mode TEXT NOT NULL DEFAULT 'consult', actions TEXT NOT NULL DEFAULT '[]',
+  changes TEXT NOT NULL DEFAULT '[]', changes_truncated INTEGER NOT NULL DEFAULT 0,
+  checkpoints TEXT NOT NULL DEFAULT '[]', undone_at INTEGER
 );
 CREATE UNIQUE INDEX IF NOT EXISTS chat_project_sequence ON chat_messages(project_id, sequence);
 CREATE INDEX IF NOT EXISTS chat_status ON chat_messages(status);

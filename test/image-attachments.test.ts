@@ -96,7 +96,7 @@ describe('per-session image fingerprinting and delta selection', () => {
 const att = (path: string, mimeType = 'image/png', name = 'n'): TaskAttachment => ({ id: 'i', name, path, mimeType, size: 1, createdAt: 0 })
 const task = (attachments: TaskAttachment[]): Task => ({
   id: 't', projectId: 'p', title: 'T', description: 'D', mode: 'implement', documentPath: null, column: 'backlog', runState: 'idle', statusText: null,
-  order: 0, repo: null, dispatchPlan: null, parentId: null, skipReview: false, direct: false, branch: null, worktreePath: null, appliedCommit: null, attachments, createdAt: 0, updatedAt: 0
+  order: 0, repo: null, dispatchPlan: null, parentId: null, agentGuard: false, skipReview: false, direct: false, branch: null, worktreePath: null, appliedCommit: null, attachments, createdAt: 0, updatedAt: 0
 })
 
 describe('attachment type normalization', () => {

@@ -1,12 +1,20 @@
 import { and, asc, desc, eq, sql } from 'drizzle-orm'
 import { randomBytes } from 'node:crypto'
 import { getGlobalRoleDefaults } from './agents/workers'
+import { MAX_AUTONOMOUS_TURNS_PER_DAY, WATCH_TURNS_PER_HOUR, WATCH_MAX_PER_TASK_PER_DAY, APPROVAL_TTL_MS } from '@shared/agentTools'
 import { getDb, schema } from './db'
 import { emit } from './events'
 import {
   DEFAULT_SETTINGS,
   type AgentConfig,
   type AgentEvent,
+  type ChatAction,
+  type ChatChange,
+  type ChatMode,
+  type ChatSource,
+  type ChatSchedule,
+  type ChatApproval,
+  type ChatApprovalStatus,
   type ChatActivity,
   type ChatMessage,
   type ChatStatus,
@@ -20,7 +28,7 @@ import {
   type TaskMode
 } from '@shared/types'
 
-const { projects, tasks, runs, runEvents, chatMessages } = schema
+const { projects, tasks, runs, runEvents, chatMessages, chatSchedules, chatApprovals, chatAutonomousRuns } = schema
 
 const ALPHABET = '0123456789abcdefghijklmnopqrstuvwxyz'
 function nanoid(size: number): string {
@@ -107,7 +115,7 @@ export function removeProject(id: string): void {
 
 /** The JSON column may be null or garbage in old/damaged rows; always expose an array. */
 function normalizeTask(t: Task): Task {
-  return { ...t, skipReview: !!t.skipReview, direct: !!t.direct, attachments: Array.isArray(t.attachments) ? t.attachments : [] }
+  return { ...t, agentGuard: !!t.agentGuard, skipReview: !!t.skipReview, direct: !!t.direct, attachments: Array.isArray(t.attachments) ? t.attachments : [] }
 }
 
 export function listTasks(projectId: string): Task[] {
@@ -135,6 +143,7 @@ export interface NewTask {
   repo?: string | null
   parentId?: string | null
   skipReview?: boolean
+  agentGuard?: boolean
   direct?: boolean
   dispatchPlan?: DispatchPlan | null
 }
@@ -169,6 +178,7 @@ function insertTask(input: NewTask, db: DbOrTx = getDb()): Task {
     dispatchPlan: input.dispatchPlan ?? null,
     parentId: input.parentId ?? null,
     skipReview: input.skipReview ?? false,
+    agentGuard: input.agentGuard ?? false,
     direct: input.direct ?? false,
     branch: null,
     worktreePath: null,
@@ -364,38 +374,99 @@ export function latestSessionAttempt(
 
 // ---------- project chat ----------
 
+export interface StartChatTurnMeta {
+  source: ChatSource
+  scheduleId?: string
+  approvalId?: string
+  mode?: ChatMode
+  depth?: number
+  triggerKey?: string
+  triggerTaskIds?: string[]
+}
+
+type ChatRow = typeof chatMessages.$inferSelect
+
+/** Deliberately enumerate public fields: checkpoint metadata never crosses transports. */
+function chatMessage(row: ChatRow): ChatMessage {
+  return {
+    id: row.id, projectId: row.projectId, sequence: row.sequence, role: row.role,
+    content: row.content, status: row.status, provider: row.provider, model: row.model,
+    createdAt: row.createdAt, updatedAt: row.updatedAt, activity: row.activity,
+    createdTaskIds: row.createdTaskIds, error: row.error, revision: row.revision,
+    source: row.source, scheduleId: row.scheduleId, approvalId: row.approvalId, mode: row.mode,
+    actions: row.actions, changes: row.changes.slice(0, 200),
+    changesTruncated: row.changesTruncated || row.changes.length > 200,
+    undoable: row.undoneAt === null && row.changes.length > 0 && row.checkpoints.length > 0 &&
+      row.checkpoints.every((checkpoint) => checkpoint.expiresAt > Date.now()),
+    undoneAt: row.undoneAt
+  }
+}
+
+function mappedMessage(row: ChatRow | undefined): ChatMessage | undefined {
+  return row && chatMessage(row)
+}
+
+export function getChatMessage(id: string): ChatMessage | undefined {
+  return mappedMessage(getDb().select().from(chatMessages).where(eq(chatMessages.id, id)).get())
+}
+
+/** Main-process-only access to the complete Undo manifest. */
+export function getChatTurnState(id: string): Pick<ChatRow, 'changes' | 'checkpoints' | 'undoneAt'> | undefined {
+  return getDb().select({ changes: chatMessages.changes, checkpoints: chatMessages.checkpoints, undoneAt: chatMessages.undoneAt })
+    .from(chatMessages).where(eq(chatMessages.id, id)).get()
+}
+
 export function listChatMessages(projectId: string): ChatMessage[] {
   return getDb().select().from(chatMessages).where(eq(chatMessages.projectId, projectId))
-    .orderBy(asc(chatMessages.sequence)).all()
+    .orderBy(asc(chatMessages.sequence)).all().map(chatMessage)
 }
 
 export function clearChatMessages(projectId: string): void {
   getDb().delete(chatMessages).where(eq(chatMessages.projectId, projectId)).run()
 }
 
-export function recordChatTurn(projectId: string, content: string, agent: AgentConfig): ChatMessage[] {
+export function recordChatTurn(projectId: string, content: string, agent: AgentConfig, meta?: StartChatTurnMeta): ChatMessage[] {
   return getDb().transaction((tx) => {
     const last = tx.select().from(chatMessages).where(eq(chatMessages.projectId, projectId))
       .orderBy(desc(chatMessages.sequence)).limit(1).get()
     const now = Date.now()
-    const messages: ChatMessage[] = (['user', 'assistant'] as const).map((role, i) => ({
+    const messages: ChatRow[] = (['user', 'assistant'] as const).map((role, i) => ({
       id: nanoid(16), projectId, sequence: (last?.sequence ?? 0) + i + 1,
       role, content: role === 'user' ? content : '', status: role === 'user' ? 'completed' : 'running',
       provider: agent.provider, model: agent.model, createdAt: now, updatedAt: now,
-      activity: [], createdTaskIds: [], error: null, revision: 0
+      activity: [], createdTaskIds: [], error: null, revision: 0,
+      source: meta?.source ?? 'user', mode: meta?.mode ?? 'consult',
+      scheduleId: meta?.scheduleId ?? null, approvalId: meta?.approvalId ?? null,
+      actions: [], changes: [], changesTruncated: false, checkpoints: [], undoneAt: null
     }))
+    if (meta && meta.source !== 'user') {
+      if (!meta.triggerKey) throw new Error('Autonomous turns require a stable trigger key')
+      const duplicate = tx.select().from(chatAutonomousRuns).where(and(
+        eq(chatAutonomousRuns.projectId, projectId), eq(chatAutonomousRuns.triggerKey, meta.triggerKey)
+      )).get()
+      if (duplicate) throw new AutonomousReservationError('duplicate')
+      const budget = autonomousBudget(projectId, now, tx)
+      if (budget.turns >= MAX_AUTONOMOUS_TURNS_PER_DAY || (meta.source === 'watch' && (
+        budget.watchTurns >= WATCH_TURNS_PER_HOUR || (meta.triggerTaskIds ?? []).some((id) =>
+          (budget.watchTaskTurns[id] ?? 0) >= WATCH_MAX_PER_TASK_PER_DAY)
+      ))) throw new AutonomousReservationError('budget')
+      tx.insert(chatAutonomousRuns).values({
+        id: nanoid(16), projectId, messageId: messages[1].id, source: meta.source,
+        triggerKey: meta.triggerKey, taskIds: [...new Set(meta.triggerTaskIds ?? [])], createdAt: now
+      }).run()
+    }
     tx.insert(chatMessages).values(messages).run()
-    return messages
-  })
+    return messages.map(chatMessage)
+  }, { behavior: 'immediate' })
 }
 
 export function addChatActivity(id: string, activity: ChatActivity, allowFinished = false): ChatMessage | undefined {
   const db = getDb()
   const message = db.select().from(chatMessages).where(eq(chatMessages.id, id)).get()
   if (!message || (!allowFinished && message.status !== 'running')) return
-  return db.update(chatMessages).set({
-    activity: [...message.activity, activity].slice(-100), updatedAt: Date.now(), revision: message.revision + 1
-  }).where(and(eq(chatMessages.id, id), ...(allowFinished ? [] : [eq(chatMessages.status, 'running')]))).returning().get()
+  return mappedMessage(db.update(chatMessages).set({
+    activity: [...message.activity, activity].slice(-100), updatedAt: Date.now(), revision: sql`${chatMessages.revision} + 1`
+  }).where(and(eq(chatMessages.id, id), ...(allowFinished ? [] : [eq(chatMessages.status, 'running')]))).returning().get())
 }
 
 /** Task inserts and the completed reply commit together. Repeated/late completions are no-ops. */
@@ -412,12 +483,12 @@ export function completeChatTurn(id: string, reply: string, requests: { title: s
   })
   // Emit only committed tasks, using the board's normal subscription.
   for (const task of created) emit.taskChanged(task)
-  return message
+  return mappedMessage(message)
 }
 
 export function endChatTurn(id: string, status: Exclude<ChatStatus, 'running' | 'completed'>, error: string): ChatMessage | undefined {
-  return getDb().update(chatMessages).set({ status, error, updatedAt: Date.now(), revision: sql`${chatMessages.revision} + 1` })
-    .where(and(eq(chatMessages.id, id), eq(chatMessages.status, 'running'))).returning().get()
+  return mappedMessage(getDb().update(chatMessages).set({ status, error, updatedAt: Date.now(), revision: sql`${chatMessages.revision} + 1` })
+    .where(and(eq(chatMessages.id, id), eq(chatMessages.status, 'running'))).returning().get())
 }
 
 export function recoverStaleChatTurns(): void {
@@ -425,4 +496,232 @@ export function recoverStaleChatTurns(): void {
     status: 'interrupted', error: 'Interrupted: the app closed before this reply finished.',
     updatedAt: Date.now(), revision: sql`${chatMessages.revision} + 1`
   }).where(eq(chatMessages.status, 'running')).run()
+}
+
+export function addChatAction(messageId: string, action: ChatAction): ChatMessage | undefined {
+  return getDb().transaction((tx) => {
+    const row = tx.select().from(chatMessages).where(eq(chatMessages.id, messageId)).get()
+    if (!row || row.role !== 'assistant' || row.status !== 'running') return
+    // Enumerate fields so callers cannot persist private/transport metadata by accident.
+    const saved: ChatAction = {
+      ts: action.ts, tool: action.tool, ok: action.ok, summary: action.summary.slice(0, 500),
+      ...(action.taskId === undefined ? {} : { taskId: action.taskId }),
+      ...(action.scheduleId === undefined ? {} : { scheduleId: action.scheduleId }),
+      ...(action.approvalId === undefined ? {} : { approvalId: action.approvalId })
+    }
+    return mappedMessage(tx.update(chatMessages).set({
+      actions: [...row.actions, saved].slice(-100), updatedAt: Date.now(), revision: sql`${chatMessages.revision} + 1`
+    }).where(and(eq(chatMessages.id, messageId), eq(chatMessages.status, 'running'))).returning().get())
+  })
+}
+
+/** Keep the full changes in storage; only the public mapper truncates them. */
+export function setChatTurnChanges(messageId: string, changes: ChatChange[], checkpoints: schema.ChatCheckpoint[]): ChatMessage | undefined {
+  return mappedMessage(getDb().update(chatMessages).set({
+    changes, checkpoints, changesTruncated: changes.length > 200,
+    updatedAt: Date.now(), revision: sql`${chatMessages.revision} + 1`
+  }).where(and(eq(chatMessages.id, messageId), eq(chatMessages.role, 'assistant'))).returning().get())
+}
+
+/** Pruning checkpoints invalidates Undo without destroying the change manifest. */
+export function setChatTurnCheckpoints(messageId: string, checkpoints: schema.ChatCheckpoint[]): ChatMessage | undefined {
+  return getDb().transaction((tx) => {
+    const row = tx.select().from(chatMessages).where(and(eq(chatMessages.id, messageId), eq(chatMessages.role, 'assistant'))).get()
+    if (!row) return
+    const retainedIds = new Set(checkpoints.map((checkpoint) => checkpoint.id))
+    // Keep unavailable entries so a partial or repeated prune cannot offer incomplete Undo.
+    const pruned = row.checkpoints.filter((checkpoint) => !retainedIds.has(checkpoint.id))
+      .map((checkpoint) => ({ ...checkpoint, expiresAt: 0 }))
+    return mappedMessage(tx.update(chatMessages).set({
+      checkpoints: [...checkpoints, ...pruned], updatedAt: Date.now(), revision: sql`${chatMessages.revision} + 1`
+    }).where(eq(chatMessages.id, messageId)).returning().get())
+  }, { behavior: 'immediate' })
+}
+
+export function markChatTurnUndone(messageId: string, timestamp: number): ChatMessage | undefined {
+  return mappedMessage(getDb().update(chatMessages).set({
+    undoneAt: timestamp, updatedAt: Date.now(), revision: sql`${chatMessages.revision} + 1`
+  }).where(and(eq(chatMessages.id, messageId), eq(chatMessages.role, 'assistant'), sql`${chatMessages.undoneAt} IS NULL`)).returning().get())
+}
+
+export type NewChatSchedule = Pick<ChatSchedule, 'projectId' | 'title' | 'prompt' | 'spec'> &
+  Partial<Omit<ChatSchedule, 'id' | 'projectId' | 'title' | 'prompt' | 'spec' | 'createdAt' | 'updatedAt' | 'revision'>>
+export type ChatSchedulePatch = Partial<Omit<ChatSchedule, 'id' | 'projectId' | 'createdAt' | 'updatedAt' | 'revision'>>
+
+export function listChatSchedules(projectId: string): ChatSchedule[] {
+  return getDb().select().from(chatSchedules).where(eq(chatSchedules.projectId, projectId)).orderBy(asc(chatSchedules.createdAt)).all()
+}
+
+export function getChatSchedule(id: string): ChatSchedule | undefined {
+  return getDb().select().from(chatSchedules).where(eq(chatSchedules.id, id)).get()
+}
+
+export function createChatSchedule(input: NewChatSchedule): ChatSchedule {
+  const now = Date.now()
+  const row = getDb().insert(chatSchedules).values({
+    id: nanoid(16), projectId: input.projectId, title: input.title, prompt: input.prompt, spec: input.spec,
+    purpose: input.purpose ?? 'recurring', mode: input.mode ?? 'consult', status: input.status ?? 'active',
+    createdBy: input.createdBy ?? 'user', depth: input.depth ?? 0, approvalId: input.approvalId ?? null,
+    nextRunAt: input.nextRunAt ?? null, lastRunAt: input.lastRunAt ?? null,
+    lastMessageId: input.lastMessageId ?? null, lastStatus: input.lastStatus ?? null,
+    createdAt: now, updatedAt: now, revision: 0
+  }).returning().get()!
+  emit.chatScheduleChanged(row)
+  return row
+}
+
+function schedulePatch(patch: ChatSchedulePatch): ChatSchedulePatch {
+  const { purpose, title, prompt, spec, mode, status, createdBy, depth, approvalId, nextRunAt, lastRunAt, lastMessageId, lastStatus } = patch
+  return { purpose, title, prompt, spec, mode, status, createdBy, depth, approvalId, nextRunAt, lastRunAt, lastMessageId, lastStatus }
+}
+
+export function updateChatSchedule(id: string, patch: ChatSchedulePatch): ChatSchedule | undefined {
+  const row = getDb().update(chatSchedules).set({ ...schedulePatch(patch), updatedAt: Date.now(), revision: sql`${chatSchedules.revision} + 1` })
+    .where(eq(chatSchedules.id, id)).returning().get()
+  if (row) emit.chatScheduleChanged(row)
+  return row
+}
+
+export function removeChatSchedule(id: string): void {
+  const row = getDb().delete(chatSchedules).where(eq(chatSchedules.id, id)).returning().get()
+  if (row) emit.chatScheduleRemoved(id, row.projectId)
+}
+
+function chatApproval(row: typeof chatApprovals.$inferSelect): ChatApproval {
+  return {
+    id: row.id, projectId: row.projectId, messageId: row.messageId, title: row.title, reason: row.reason,
+    action: row.action, preview: row.preview, status: row.status, result: row.result, continueAfter: row.continueAfter,
+    createdAt: row.createdAt, decidedAt: row.decidedAt, finishedAt: row.finishedAt, expiresAt: row.expiresAt, revision: row.revision
+  }
+}
+
+export function listChatApprovals(projectId: string): ChatApproval[] {
+  return getDb().select().from(chatApprovals).where(eq(chatApprovals.projectId, projectId)).orderBy(asc(chatApprovals.createdAt)).all().map(chatApproval)
+}
+
+export function getChatApproval(id: string): ChatApproval | undefined {
+  const row = getDb().select().from(chatApprovals).where(eq(chatApprovals.id, id)).get()
+  return row && chatApproval(row)
+}
+
+/** Fingerprints are only available to the main-process approval executor. */
+export function getChatApprovalFingerprint(id: string): string | undefined {
+  return getDb().select({ fingerprint: chatApprovals.fingerprint }).from(chatApprovals).where(eq(chatApprovals.id, id)).get()?.fingerprint
+}
+
+function approvalPreview(preview: string, action: ChatApproval['action']): string {
+  if (action.kind !== 'command') return preview.slice(0, 20_000)
+  if (action.command.length > 20_000) throw new Error('Approved command exceeds preview limit')
+  // Always retain the complete command, even if the explanatory preview is truncated.
+  if (preview.slice(0, 20_000).includes(action.command)) return preview.slice(0, 20_000)
+  return `${action.command}\n${preview}`.slice(0, 20_000)
+}
+
+function approvalResult(result: string | null | undefined): string | null | undefined {
+  if (result == null) return result
+  const bytes = Buffer.from(result)
+  let start = Math.max(0, bytes.length - 64 * 1024)
+  while (start < bytes.length && (bytes[start] & 0xc0) === 0x80) start++
+  return bytes.subarray(start).toString('utf8')
+}
+
+export type NewChatApproval = Pick<ChatApproval, 'projectId' | 'messageId' | 'title' | 'reason' | 'action' | 'preview'> & {
+  fingerprint: string
+  continueAfter?: boolean
+  expiresAt?: number
+}
+
+export function createChatApproval(input: NewChatApproval): ChatApproval {
+  const now = Date.now()
+  const row = getDb().insert(chatApprovals).values({
+    id: nanoid(16), projectId: input.projectId, messageId: input.messageId, title: input.title, reason: input.reason,
+    action: input.action, preview: approvalPreview(input.preview, input.action), fingerprint: input.fingerprint,
+    status: 'pending', result: null, continueAfter: input.continueAfter ?? true,
+    createdAt: now, decidedAt: null, finishedAt: null, expiresAt: input.expiresAt ?? now + APPROVAL_TTL_MS, revision: 0
+  }).returning().get()!
+  const approval = chatApproval(row)
+  emit.chatApprovalChanged(approval)
+  return approval
+}
+
+// Identity, action, fingerprint, status and revision cannot be patched by callers.
+function approvalPatch(id: string, patch: Partial<ChatApproval>): Partial<typeof chatApprovals.$inferInsert> {
+  const action = patch.preview === undefined ? undefined : getChatApproval(id)?.action
+  return { title: patch.title, reason: patch.reason,
+    preview: action && patch.preview !== undefined ? approvalPreview(patch.preview, action) : undefined,
+    result: approvalResult(patch.result), continueAfter: patch.continueAfter,
+    decidedAt: patch.decidedAt, finishedAt: patch.finishedAt, expiresAt: patch.expiresAt }
+}
+
+export function updateChatApproval(id: string, patch: Partial<ChatApproval>): ChatApproval | undefined {
+  const row = getDb().update(chatApprovals).set({ ...approvalPatch(id, patch), revision: sql`${chatApprovals.revision} + 1` })
+    .where(eq(chatApprovals.id, id)).returning().get()
+  if (!row) return
+  const approval = chatApproval(row)
+  emit.chatApprovalChanged(approval)
+  return approval
+}
+
+/** Compare-and-set: only one click/process can claim a decision or execution. */
+export function transitionChatApproval(id: string, from: ChatApprovalStatus, to: ChatApprovalStatus, patch: Partial<ChatApproval> = {}): ChatApproval | undefined {
+  const row = getDb().update(chatApprovals).set({ ...approvalPatch(id, patch), status: to, revision: sql`${chatApprovals.revision} + 1` })
+    .where(and(eq(chatApprovals.id, id), eq(chatApprovals.status, from))).returning().get()
+  if (!row) return
+  const approval = chatApproval(row)
+  emit.chatApprovalChanged(approval)
+  return approval
+}
+
+export function removeChatApproval(id: string): void {
+  getDb().delete(chatApprovals).where(eq(chatApprovals.id, id)).run()
+}
+
+export interface ChatAutonomousBudget {
+  turns: number
+  watchTurns: number
+  watchTaskTurns: Record<string, number>
+}
+
+function autonomousBudget(projectId: string, now: number, db: Pick<DbOrTx, 'select'>): ChatAutonomousBudget {
+  const rows = db.select().from(chatAutonomousRuns).where(and(
+    eq(chatAutonomousRuns.projectId, projectId), sql`${chatAutonomousRuns.createdAt} > ${now - 24 * 3_600_000}`
+  )).all()
+  const budget: ChatAutonomousBudget = { turns: rows.length, watchTurns: 0, watchTaskTurns: {} }
+  for (const row of rows) {
+    if (row.source !== 'watch') continue
+    if (row.createdAt > now - 3_600_000) budget.watchTurns++
+    for (const id of row.taskIds) budget.watchTaskTurns[id] = (budget.watchTaskTurns[id] ?? 0) + 1
+  }
+  return budget
+}
+
+export function getChatAutonomousBudget(projectId: string, now = Date.now()): ChatAutonomousBudget {
+  return autonomousBudget(projectId, now, getDb())
+}
+
+class AutonomousReservationError extends Error {}
+
+/** A refusal leaves no messages, budget entry or schedule advancement behind. */
+export function reserveAutonomousChatTurn(projectId: string, content: string, agent: AgentConfig,
+  meta: StartChatTurnMeta & { source: Exclude<ChatSource, 'user'> },
+  schedule?: { revision: number; patch: ChatSchedulePatch }
+): ChatMessage[] | undefined {
+  let changed: ChatSchedule | undefined
+  try {
+    const messages = getDb().transaction((tx) => {
+      if (schedule) {
+        if (!meta.scheduleId) throw new Error('Schedule reservation requires scheduleId')
+        changed = tx.update(chatSchedules).set({ ...schedulePatch(schedule.patch), updatedAt: Date.now(), revision: sql`${chatSchedules.revision} + 1` })
+          .where(and(eq(chatSchedules.id, meta.scheduleId), eq(chatSchedules.projectId, projectId), eq(chatSchedules.revision, schedule.revision)))
+          .returning().get()
+        if (!changed) throw new AutonomousReservationError('schedule conflict')
+      }
+      return recordChatTurn(projectId, content, agent, meta)
+    }, { behavior: 'immediate' })
+    if (changed) emit.chatScheduleChanged(changed)
+    return messages
+  } catch (error) {
+    if (error instanceof AutonomousReservationError) return
+    throw error
+  }
 }

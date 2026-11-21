@@ -48,6 +48,8 @@ export interface ProjectSettings {
   codexApps?: boolean
   /** Overrides the global MCP server defaults for this project. */
   mcpOverrides?: Record<string, boolean>
+  chatMode?: ChatMode
+  agentWatch?: boolean
   /** Chat model override; defaults to the orchestrator when unset. */
   chatAgent?: AgentConfig
   agents: {
@@ -308,6 +310,7 @@ export interface DispatchPlan {
 }
 
 export interface Task {
+  agentGuard: boolean
   mode: TaskMode
   /** Plan file relative to the project folder, with POSIX separators. */
   documentPath: string | null
@@ -343,6 +346,119 @@ export interface Task {
   updatedAt: number
 }
 
+export type ChatMode = 'consult' | 'agent'
+export type ChatSource = 'user' | 'schedule' | 'follow_up' | 'watch'
+
+export interface ChatAction {
+  ts: number
+  tool: import('./agentTools').AgentToolName
+  ok: boolean
+  summary: string
+  taskId?: string
+  scheduleId?: string
+  approvalId?: string
+}
+
+export interface ChatChange {
+  repo: string
+  path: string
+  status: 'added' | 'modified' | 'deleted'
+}
+
+export interface ChatAgentMessageFields {
+  source: ChatSource
+  scheduleId: string | null
+  approvalId: string | null
+  mode: ChatMode
+  actions: ChatAction[]
+  changes: ChatChange[]
+  changesTruncated: boolean
+  undoable: boolean
+  undoneAt: number | null
+}
+
+export type ChatScheduleSpec =
+  | { kind: 'once'; at: number }
+  | { kind: 'interval'; everyMinutes: number }
+  | { kind: 'daily'; time: string; weekdays?: number[] }
+  | { kind: 'onTaskSettled'; taskId: string; startedAt: number }
+
+export type ChatScheduleStatus =
+  | 'active'
+  | 'pending_approval'
+  | 'paused'
+  | 'finished'
+
+export interface ChatSchedule {
+  id: string
+  projectId: string
+  purpose: 'recurring' | 'follow_up'
+  title: string
+  prompt: string
+  spec: ChatScheduleSpec
+  mode: ChatMode
+  status: ChatScheduleStatus
+  createdBy: 'user' | 'agent' | 'system'
+  depth: number
+  approvalId: string | null
+  nextRunAt: number | null
+  lastRunAt: number | null
+  lastMessageId: string | null
+  lastStatus: ChatStatus | null
+  createdAt: number
+  updatedAt: number
+  revision: number
+}
+
+export type ChatApprovalAction =
+  | {
+      kind: 'command'
+      command: string
+      cwd: string
+      timeoutSec: number
+    }
+  | {
+      kind: 'repo_commit'
+      repo: string
+      message: string
+      files: string[]
+    }
+  | { kind: 'repo_push'; repo: string }
+  | { kind: 'repo_deploy'; repo: string }
+  | { kind: 'task_apply'; taskId: string; stash: boolean }
+  | { kind: 'task_copy_to_main'; taskId: string; stash: boolean }
+  | { kind: 'task_discard'; taskId: string }
+  | { kind: 'task_remove'; taskId: string }
+  | { kind: 'schedule_activate'; scheduleId: string }
+
+export type ChatApprovalStatus =
+  | 'pending'
+  | 'approved'
+  | 'running'
+  | 'succeeded'
+  | 'failed'
+  | 'rejected'
+  | 'stale'
+  | 'expired'
+
+export interface ChatApproval {
+  id: string
+  projectId: string
+  messageId: string
+  title: string
+  reason: string
+  action: ChatApprovalAction
+  preview: string
+  status: ChatApprovalStatus
+  result: string | null
+  continueAfter: boolean
+  createdAt: number
+  decidedAt: number | null
+  finishedAt: number | null
+  expiresAt: number
+  revision: number
+}
+
 export type ChatStatus = 'running' | 'completed' | 'failed' | 'cancelled' | 'interrupted'
 
 export interface ChatActivity {
@@ -352,7 +468,7 @@ export interface ChatActivity {
 }
 
 /** One saved conversation per project; assistant messages also identify a turn. */
-export interface ChatMessage {
+export interface ChatMessage extends ChatAgentMessageFields {
   id: string
   projectId: string
   sequence: number
