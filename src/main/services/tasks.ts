@@ -6,6 +6,7 @@ import { fallbackTitle, generateTitle } from '../orchestration/titles'
 import { isBlankTitle } from '../orchestration/titleText'
 import { isImageAttachment, MAX_ATTACHMENTS_PER_TASK, WORKSPACE_TARGET, type AttachmentUpload, type Column, type Task, type TaskAttachment } from '@shared/types'
 import * as repo from '../repo'
+import { finishTaskFollowUps } from '../chat/schedules'
 import { readAsDataUrl, removeAttachmentFile, removeTaskAttachments, saveAttachments, validateAttachments } from '../attachments'
 import { cancelTask, isRunning, startTask, steerTask } from '../orchestration/pipeline'
 import { appliedDiff, applyToMain, assertWorktree, checkConflicts, copyToMain, diffSummary, fullDiff, mergeMainIntoWorktree, parseNumstat, removeWorktree } from '../git/worktrees'
@@ -88,6 +89,7 @@ const operations: Service<Omit<AideApi['tasks'], 'start' | 'requestChanges' | 's
     }
     killTerminal(`worktree:${id}`)
     repo.removeTask(id)
+    finishTaskFollowUps(task.projectId, id)
     removeTaskAttachments(id)
   },
   move: (id: string, column: Column, orderedIds: string[]) => {

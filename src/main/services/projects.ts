@@ -11,6 +11,7 @@ import { listProjectFilesCached } from '../files/projectFiles'
 import { rankFiles } from '@shared/fileSearch'
 import { killTerminal } from '../terminal/ptyManager'
 import { cancelChat } from '../chat/service'
+import { pauseAgentFollowUps } from '../chat/schedules'
 
 export const projects: Service<Omit<AideApi['projects'], 'create'>> = {
   list: () => repo.listProjects(),
@@ -18,7 +19,9 @@ export const projects: Service<Omit<AideApi['projects'], 'create'>> = {
     if (patch.settings) patch = { ...patch, settings: validateProjectSettings(patch.settings) }
     // The repo list is owned by the main process; a stale renderer copy must not overwrite it.
     if (patch.settings) patch = { ...patch, settings: { ...patch.settings, repos: repo.getProject(id).settings.repos, hiddenRepos: repo.getProject(id).settings.hiddenRepos, repoScanDepth: repo.getProject(id).settings.repoScanDepth } }
-    return repo.updateProject(id, patch)
+    const project = repo.updateProject(id, patch)
+    if (project.settings.chatMode !== 'agent') pauseAgentFollowUps(id)
+    return project
   },
   remove: (id: string) => {
     cancelChat(id)
