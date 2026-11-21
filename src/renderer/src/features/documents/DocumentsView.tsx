@@ -105,7 +105,7 @@ export function DocumentsView({ project }: { project: Project }) {
           ) : !documents.length ? (
             <div className="space-y-3 p-4 text-[12px] leading-relaxed text-muted">
               <FileText size={24} className="text-faint" />
-              <p>Turn on “Make plan” when creating a task. The agent saves a Markdown plan in <span className="font-mono">{docsDir(project.settings)}/</span>.</p>
+              <p>Choose “Create plan” when creating a task. The agent saves a Markdown plan in <span className="font-mono">{docsDir(project.settings)}/</span>.</p>
               <Button variant="secondary" size="sm" onClick={newPlan}>New plan</Button>
             </div>
           ) : documents.map((doc) => (

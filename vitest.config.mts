@@ -7,7 +7,7 @@ export default defineConfig({
     include: ['test/**/*.test.ts'],
     environment: 'node',
     setupFiles: ['test/setup.ts'],
-    // Pipeline tests spawn git and fake agents; unbounded parallelism makes them miss their 5s limits.
-    maxWorkers: 3
+    // Pipeline tests spawn many Git processes; serial files avoid contention with their timing limits.
+    maxWorkers: 1
   }
 })

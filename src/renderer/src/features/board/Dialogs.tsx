@@ -1,4 +1,3 @@
-import { docsDir } from '@shared/types'
 import { useEffect, useRef, useState } from 'react'
 import { toast } from 'sonner'
 import { ArrowUpRight, GitBranch, Trash2 } from 'lucide-react'
@@ -16,8 +15,6 @@ export function NewTaskDialog() {
   const [description, setDescription] = useState('')
   const [startNow, setStartNow] = useState(false)
   const [makePlan, setMakePlan] = useState(false)
-  const [noReview, setNoReview] = useState(false)
-  const [direct, setDirect] = useState(false)
   const descRef = useRef<HTMLTextAreaElement>(null)
   const pending = usePendingImages()
   const drop = useImageDropHandlers(pending.add)
@@ -28,8 +25,6 @@ export function NewTaskDialog() {
       setTitle(prefill?.title ?? '')
       setDescription(prefill?.description ?? '')
       setMakePlan(prefill?.mode === 'plan')
-      setNoReview(false)
-      setDirect(false)
       set({ newTaskPrefill: null })
       pending.clear()
       setTimeout(() => descRef.current?.focus(), 30)
@@ -37,11 +32,11 @@ export function NewTaskDialog() {
   }, [open])
 
   const close = () => set({ newTaskOpen: false })
-  const submit = async () => {
+  const submit = async (mode: 'implement' | 'plan', skipReview: boolean) => {
     if (!project || (!title.trim() && !description.trim())) return
     try {
       const images = await pending.toUploads()
-      const task = await window.aide.tasks.create({ projectId: project.id, title: title.trim(), description: description.trim(), images, mode: makePlan ? 'plan' : 'implement', skipReview: !makePlan && noReview, direct: !makePlan && direct })
+      const task = await window.aide.tasks.create({ projectId: project.id, title: title.trim(), description: description.trim(), images, mode, skipReview })
       close()
       if (startNow) void window.aide.tasks.start(task.id)
     } catch (e) {
@@ -56,7 +51,10 @@ export function NewTaskDialog() {
         onDragOver={drop.onDragOver}
         onDrop={drop.onDrop}
         onKeyDown={(e) => {
-          if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) void submit()
+          if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
+            e.preventDefault()
+            void submit(makePlan ? 'plan' : 'implement', false)
+          }
         }}
       >
         <div>
@@ -78,39 +76,26 @@ export function NewTaskDialog() {
             value={title}
             onChange={(e) => setTitle(e.target.value)}
             placeholder="Leave empty to generate"
-            onKeyDown={(e) => e.key === 'Enter' && !e.metaKey && !e.ctrlKey && void submit()}
+            onKeyDown={(e) => e.key === 'Enter' && !e.metaKey && !e.ctrlKey && void submit(makePlan ? 'plan' : 'implement', false)}
           />
         </div>
         <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
           <div className="flex flex-wrap items-center gap-2">
             <AttachButton onFiles={pending.add} title="Attach images or documents (or paste images / drop files)" />
-            <label className="flex items-center gap-2 text-[12px] text-muted" title={`Agent only writes a Markdown plan into ${docsDir(project?.settings ?? {})}/, no code changes`}>
-              <input type="checkbox" role="switch" checked={makePlan} onChange={(e) => setMakePlan(e.target.checked)} className="accent-[#8b7bff]" />
-              Make plan
-            </label>
-            {!makePlan && (
-              <label className="flex items-center gap-2 text-[12px] text-muted" title="Skip the AI reviewer — the worker's result goes straight to Review. Good for simple tasks.">
-                <input type="checkbox" checked={noReview} onChange={(e) => setNoReview(e.target.checked)} className="accent-[#8b7bff]" />
-                No AI review
-              </label>
-            )}
-            {!makePlan && (
-              <label className="flex items-center gap-2 text-[12px] text-muted" title="Use a light worker for small, clear edits. In a workspace, the orchestrator still selects repositories before the workers start.">
-                <input type="checkbox" checked={direct} onChange={(e) => setDirect(e.target.checked)} className="accent-[#8b7bff]" />
-                Direct — light worker (repo dispatcher may still run)
-              </label>
-            )}
             <label className="flex items-center gap-2 text-[12px] text-muted">
               <input type="checkbox" checked={startNow} onChange={(e) => setStartNow(e.target.checked)} className="accent-[#8b7bff]" />
-              Start agents right away
+              Start right away
             </label>
           </div>
-          <div className="flex items-center gap-2">
-            <Button variant="ghost" onClick={close}>
-              Cancel
+          <div className="flex flex-wrap items-center gap-2">
+            <Button variant="gradient" onClick={() => void submit('implement', false)} disabled={!project || (!title.trim() && !description.trim())}>
+              Create task {!makePlan && <Kbd className="border-white/25 bg-white/10 text-white/80">{mod}↵</Kbd>}
             </Button>
-            <Button variant="gradient" onClick={() => void submit()} disabled={!title.trim() && !description.trim()}>
-              {makePlan ? 'Create plan' : 'Create task'} <Kbd className="border-white/25 bg-white/10 text-white/80">{mod}↵</Kbd>
+            <Button variant="secondary" onClick={() => void submit('plan', false)} disabled={!project || (!title.trim() && !description.trim())}>
+              Create plan {makePlan && <Kbd>{mod}↵</Kbd>}
+            </Button>
+            <Button variant="secondary" onClick={() => void submit('implement', true)} disabled={!project || (!title.trim() && !description.trim())}>
+              Create task without review
             </Button>
           </div>
         </div>
