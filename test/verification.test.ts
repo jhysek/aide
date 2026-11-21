@@ -1,5 +1,5 @@
-import { execFileSync, spawnSync } from 'node:child_process'
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { execFileSync } from 'node:child_process'
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
@@ -83,23 +83,27 @@ describe('stack detection', () => {
     file(manifest)
     expect(detect().map((c) => c.command)).toEqual(commands)
   })
-  it('detects Ruby tools from declarations, lockfiles, and binstubs without matching comments or partial names', () => {
+  it('detects Ruby tools only from Gemfile declarations, ignoring lockfiles, binstubs, comments, and partial names', () => {
     file('Gemfile', "# gem 'rubocop'\ngem 'not-rubocop'\ngem 'brakeman-extra'\ngem 'rspecish'\n")
     mkdirSync(join(dir, 'config'))
     file('config/application.rb')
     mkdirSync(join(dir, 'spec'))
     expect(detect()).toEqual([])
     file('Gemfile.lock', 'GEM\n  specs:\n    rubocop-rails (2.0)\n    brakeman (6.0)\n    rspec-core (3.0)\n')
-    expect(detect().map((c) => c.command)).toEqual(['bundle exec rubocop --format simple', 'bundle exec brakeman --quiet --no-pager', 'bundle exec rspec'])
-    file('Gemfile.lock')
     mkdirSync(join(dir, 'bin'))
     for (const name of ['rubocop', 'brakeman', 'rspec']) file(`bin/${name}`)
+    expect(detect()).toEqual([])
+    file('Gemfile', "gem 'rubocop-rails'\ngem 'brakeman'\ngem 'rspec-core'\n")
     expect(detect().map((c) => c.command)).toEqual(['bundle exec rubocop --format simple', 'bundle exec brakeman --quiet --no-pager', 'bundle exec rspec'])
     rmSync(join(dir, 'config/application.rb'))
     expect(detect().map((c) => c.command)).not.toContain('bundle exec brakeman --quiet --no-pager')
   })
+  it('detects gems declared inside indented group blocks', () => {
+    file('Gemfile', "group :development do\n  gem 'rubocop', require: false\nend\n")
+    expect(detect().map((c) => c.command)).toEqual(['bundle exec rubocop --format simple'])
+  })
   it('chooses one Ruby test runner using conventional evidence', () => {
-    file('Gemfile', "gem 'rspec-rails'\ngem 'rubocop-performance'\ngem 'brakeman'\n")
+    file('Gemfile', "gem 'rails'\ngem 'rake'\ngem 'rspec-rails'\ngem 'rubocop-performance'\ngem 'brakeman'\n")
     mkdirSync(join(dir, 'spec'))
     mkdirSync(join(dir, 'test'))
     mkdirSync(join(dir, 'config'))
@@ -108,8 +112,16 @@ describe('stack detection', () => {
     expect(detect().map((c) => c.command)).toEqual(['bundle exec rubocop --format simple', 'bundle exec brakeman --quiet --no-pager', 'bundle exec rspec'])
     rmSync(join(dir, 'spec'), { recursive: true })
     expect(detect().at(-1)?.command).toBe('bundle exec rails test')
+    file('Gemfile', "gem 'rake'\ngem 'rubocop-performance'\ngem 'brakeman'\n")
+    expect(detect().map((c) => c.command)).not.toContain('bundle exec rails test')
+    file('Gemfile', "gem 'railties'\ngem 'rake'\ngem 'rubocop-performance'\ngem 'brakeman'\n")
+    expect(detect().at(-1)?.command).toBe('bundle exec rails test')
+    file('Gemfile', "gem 'rails'\ngem 'rake'\ngem 'rspec-rails'\ngem 'rubocop-performance'\ngem 'brakeman'\n")
     rmSync(join(dir, 'config/application.rb'))
     expect(detect().at(-1)?.command).toBe('bundle exec rake test')
+    file('Gemfile', "gem 'rails'\ngem 'rubocop-performance'\ngem 'brakeman'\n")
+    expect(detect().map((c) => c.command)).not.toContain('bundle exec rake test')
+    file('Gemfile', "gem 'rails'\ngem 'rake'\ngem 'rspec-rails'\ngem 'rubocop-performance'\ngem 'brakeman'\n")
     file('Rakefile', '# task :test\ntask :testing\n')
     expect(detect().map((c) => c.command)).toEqual(['bundle exec rubocop --format simple'])
     file('Rakefile', 'require "rake/testtask"\n')
@@ -135,19 +147,10 @@ describe('stack detection', () => {
     file('Rakefile', 'task :test do\nend\n')
     expect(detect().at(-1)?.command).toBe('bundle exec rake test')
   })
-  it('quotes and groups Ruby syntax checks and propagates a failure', () => {
+  it('emits no Ruby commands for an empty Gemfile with changed Ruby files', () => {
     file('Gemfile')
-    file("first's.rb")
-    file('second file.rb')
-    file('third.rb')
-    mkdirSync(join(dir, 'bin'))
-    file('bin/ruby', '#!/bin/sh\nprintf "%s\\n" "$2" >> calls\ncase "$2" in *second*) exit 7;; esac\n')
-    chmodSync(join(dir, 'bin/ruby'), 0o755)
-    const commands = detect(["first's.rb", 'second file.rb', 'third.rb', '../outside.rb', 'deleted.rb'])
-    expect(commands).toEqual([{ command: "ruby -c './first'\\''s.rb' && ruby -c './second file.rb' && ruby -c './third.rb'" }])
-    const result = spawnSync('/bin/sh', ['-c', commands[0].command], { cwd: dir, env: { ...process.env, PATH: `${join(dir, 'bin')}:${process.env.PATH}` } })
-    expect(result.status).toBe(7)
-    expect(readFileSync(join(dir, 'calls'), 'utf8')).toBe("./first's.rb\n./second file.rb\n")
+    file('a.rb')
+    expect(detect(['a.rb'])).toEqual([])
   })
   it('keeps Node and Rails checks within the pipeline command limit', () => {
     file('package.json', JSON.stringify({ scripts: { typecheck: 'tsc', test: 'test' } }))
@@ -156,9 +159,9 @@ describe('stack detection', () => {
     file('config/application.rb')
     mkdirSync(join(dir, 'spec'))
     for (const name of ['a.rb', 'b.rb', 'c.rb']) file(name)
-    expect(detect(['a.rb', 'b.rb', 'c.rb']).slice(0, 6).map((c) => c.command)).toEqual([
+    expect(detect(['a.rb', 'b.rb', 'c.rb']).map((c) => c.command)).toEqual([
       'npm run -s typecheck', 'npm run -s test', 'bundle exec rubocop --format simple',
-      'bundle exec brakeman --quiet --no-pager', 'bundle exec rspec', "ruby -c './a.rb' && ruby -c './b.rb' && ruby -c './c.rb'"
+      'bundle exec brakeman --quiet --no-pager', 'bundle exec rspec'
     ])
   })
   it.each([
@@ -233,7 +236,7 @@ describe('stack detection', () => {
     file('changed.rb')
     expect(detect()).toEqual([])
     const commands = detect(["a'b.py", 'deleted.py', '../outside.py', 'changed.rb']).map((c) => c.command)
-    expect(commands).toEqual(["python3 -m py_compile './a'\\''b.py'", "ruby -c './changed.rb'"])
+    expect(commands).toEqual(["python3 -m py_compile './a'\\''b.py'"])
     file('pubspec.yaml', 'dependencies:\n  flutter:\n    sdk: flutter\n')
     expect(detect().at(-1)?.command).toBe('flutter analyze')
   })

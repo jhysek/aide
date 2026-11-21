@@ -83,26 +83,23 @@ export function detectDefaultVerifyCommands(worktree: string, changedFiles: stri
     if (files.length) commands.push({ command: `python3 -m py_compile ${files.map((f) => quote(`./${f}`)).join(' ')}` })
   }
   if (has('Gemfile')) {
+    // Ruby tools are used only when declared in the Gemfile (never Gemfile.lock or bin/ binstubs) and always run via bundle exec.
     const gems = new Set<string>()
     for (const match of read('Gemfile').matchAll(/^\s*gem\s*\(?\s*['"]([^'"]+)['"]/gm)) gems.add(match[1])
-    for (const match of read('Gemfile.lock').matchAll(/^ {4}([\w-]+) \([^)]+\)/gm)) gems.add(match[1])
+    const declares = (name: string) => gems.has(name) || [...gems].some((gem) => gem.startsWith(`${name}-`))
     const rails = has('config/application.rb')
     const rakefile = read('Rakefile')
     // Without evaluating Ruby, a namespace can make even an unindented test task non-root.
     const hasRakeNamespace = rakefile.split('\n').some((line) => !/^\s*#/.test(line) && /\b(?:namespace|in_namespace)\b/.test(line))
-    if ([...gems].some((gem) => gem === 'rubocop' || gem.startsWith('rubocop-')) || has('bin/rubocop')) {
-      commands.push({ command: 'bundle exec rubocop --format simple' })
-    }
-    if (rails && (gems.has('brakeman') || has('bin/brakeman'))) commands.push({ command: 'bundle exec brakeman --quiet --no-pager' })
-    if (has('spec') && ([...gems].some((gem) => gem === 'rspec' || gem.startsWith('rspec-')) || has('bin/rspec'))) {
+    if (declares('rubocop')) commands.push({ command: 'bundle exec rubocop --format simple' })
+    if (rails && gems.has('brakeman')) commands.push({ command: 'bundle exec brakeman --quiet --no-pager' })
+    if (has('spec') && declares('rspec')) {
       commands.push({ command: 'bundle exec rspec' })
-    } else if (rails && has('test')) {
+    } else if (rails && has('test') && (gems.has('rails') || gems.has('railties'))) {
       commands.push({ command: 'bundle exec rails test' })
-    } else if (has('test') && !hasRakeNamespace && /^\s*(?:task\s*(?:\(?\s*:test\b|['"]test['"])|Rake::TestTask\.new(?:[ \t]*\([ \t]*(?:(?::test|['"]test['"])[ \t]*)?\)|[ \t]+(?::test|['"]test['"])(?=[ \t,{]|$)|(?=[ \t]*(?:do\b|\{|#|$)))|(?:require|load)\s*\(?\s*['"](?:\.\/)?(?:lib\/)?tasks\/test(?:\.rake|\.rb)?['"])/m.test(rakefile)) {
+    } else if (gems.has('rake') && has('test') && !hasRakeNamespace && /^\s*(?:task\s*(?:\(?\s*:test\b|['"]test['"])|Rake::TestTask\.new(?:[ \t]*\([ \t]*(?:(?::test|['"]test['"])[ \t]*)?\)|[ \t]+(?::test|['"]test['"])(?=[ \t,{]|$)|(?=[ \t]*(?:do\b|\{|#|$)))|(?:require|load)\s*\(?\s*['"](?:\.\/)?(?:lib\/)?tasks\/test(?:\.rake|\.rb)?['"])/m.test(rakefile)) {
       commands.push({ command: 'bundle exec rake test' })
     }
-    const files = changed.filter((file) => file.endsWith('.rb'))
-    if (files.length) commands.push({ command: files.map((file) => `ruby -c ${quote(`./${file}`)}`).join(' && ') })
   }
   if (has('Package.swift')) {
     commands.push({ command: 'swift build' })
