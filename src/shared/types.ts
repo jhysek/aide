@@ -191,24 +191,83 @@ export interface Project {
 export interface TaskAttachment {
   id: string
   name: string
-  /** Absolute path of the stored image. */
+  /** Absolute path of the stored attachment. */
   path: string
   mimeType: string
   size: number
   createdAt: number
 }
 
-/** An image sent from the renderer to the main process. */
-export interface ImageUpload {
+/** An attachment sent from the renderer or remote client to the main process. */
+export interface AttachmentUpload {
   name: string
   mimeType: string
   data: Uint8Array
 }
 
+/** Compatible alias for callers using the previous name. */
+export type ImageUpload = AttachmentUpload
+
 export const IMAGE_MIME_TYPES = ['image/png', 'image/jpeg', 'image/gif', 'image/webp'] as const
-export const MAX_IMAGE_BYTES = 10 * 1024 * 1024
-export const MAX_IMAGES_PER_PROMPT = 10
+export const DOCUMENT_MIME_TYPES = ['text/markdown', 'text/plain', 'application/pdf'] as const
+export const ATTACHMENT_MIME_TYPES = [...IMAGE_MIME_TYPES, ...DOCUMENT_MIME_TYPES] as const
+export const ATTACHMENT_EXTENSIONS = ['.png', '.jpg', '.jpeg', '.gif', '.webp', '.md', '.markdown', '.txt', '.pdf'] as const
+export const ATTACHMENT_ACCEPT = [...ATTACHMENT_MIME_TYPES, '.md', '.markdown', '.txt', '.pdf'].join(',')
+
+export const MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024
+export const MAX_ATTACHMENTS_PER_PROMPT = 10
 export const MAX_ATTACHMENTS_PER_TASK = 20
+
+/** Compatible aliases for callers using the previous image-specific constant names. */
+export const MAX_IMAGE_BYTES = MAX_ATTACHMENT_BYTES
+export const MAX_IMAGES_PER_PROMPT = MAX_ATTACHMENTS_PER_PROMPT
+
+const ATTACHMENT_EXT_TO_MIME: Record<string, (typeof ATTACHMENT_MIME_TYPES)[number]> = {
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.gif': 'image/gif',
+  '.webp': 'image/webp',
+  '.md': 'text/markdown',
+  '.markdown': 'text/markdown',
+  '.txt': 'text/plain',
+  '.pdf': 'application/pdf'
+}
+
+export function attachmentExtension(name: string): string {
+  const m = String(name ?? '').trim().toLowerCase().match(/(\.[a-z0-9]+)$/)
+  return m ? m[1] : ''
+}
+
+/** Resolves a supported attachment upload to its canonical MIME type, or null if unsupported. */
+export function normalizeAttachmentMimeType(name: string, mimeType: string): (typeof ATTACHMENT_MIME_TYPES)[number] | null {
+  const ext = attachmentExtension(name)
+  const raw = String(mimeType ?? '').trim().toLowerCase().split(';')[0].trim()
+  if (!raw || raw === 'application/octet-stream') {
+    return ATTACHMENT_EXT_TO_MIME[ext] ?? null
+  }
+  if (raw === 'text/plain' && (ext === '.md' || ext === '.markdown')) {
+    return 'text/markdown'
+  }
+  if (raw === 'text/x-markdown') {
+    return 'text/markdown'
+  }
+  if ((ATTACHMENT_MIME_TYPES as readonly string[]).includes(raw)) {
+    return raw as (typeof ATTACHMENT_MIME_TYPES)[number]
+  }
+  return null
+}
+
+export function isImageMimeType(mimeType: string): boolean {
+  const raw = String(mimeType ?? '').trim().toLowerCase().split(';')[0].trim()
+  return (IMAGE_MIME_TYPES as readonly string[]).includes(raw)
+}
+
+export function isImageAttachment(att: { name?: string; mimeType: string }): boolean {
+  if (isImageMimeType(att.mimeType)) return true
+  const normalized = normalizeAttachmentMimeType(att.name ?? '', att.mimeType)
+  return normalized !== null && isImageMimeType(normalized)
+}
 
 export interface ImageRequest {
   /** Relative to the task's worktree (or project folder for workspace tasks). */
@@ -278,7 +337,7 @@ export interface Task {
   worktreePath: string | null
   /** Set once the worktree changes were applied to the main branch. */
   appliedCommit: string | null
-  /** Images (e.g. screenshots) attached to the task description. */
+  /** Files (images, Markdown, text, PDF) attached to the task description. */
   attachments: TaskAttachment[]
   createdAt: number
   updatedAt: number

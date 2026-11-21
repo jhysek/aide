@@ -4,9 +4,9 @@ import { relative } from 'node:path'
 import type { Service } from './types'
 import { fallbackTitle, generateTitle } from '../orchestration/titles'
 import { isBlankTitle } from '../orchestration/titleText'
-import { MAX_ATTACHMENTS_PER_TASK, WORKSPACE_TARGET, type Column, type ImageUpload, type Task } from '@shared/types'
+import { isImageAttachment, MAX_ATTACHMENTS_PER_TASK, WORKSPACE_TARGET, type AttachmentUpload, type Column, type Task, type TaskAttachment } from '@shared/types'
 import * as repo from '../repo'
-import { readAsDataUrl, removeAttachmentFile, removeTaskAttachments, saveImages, validateImages } from '../attachments'
+import { readAsDataUrl, removeAttachmentFile, removeTaskAttachments, saveAttachments, validateAttachments } from '../attachments'
 import { cancelTask, isRunning, startTask, steerTask } from '../orchestration/pipeline'
 import { appliedDiff, applyToMain, assertWorktree, checkConflicts, copyToMain, diffSummary, fullDiff, mergeMainIntoWorktree, parseNumstat, removeWorktree } from '../git/worktrees'
 import { projectPath } from '../git/paths'
@@ -42,19 +42,19 @@ const operations: Service<Omit<AideApi['tasks'], 'start' | 'requestChanges' | 's
     repo.getProject(fields.projectId)
     const hasTitle = !!fields.title?.trim()
     if (!hasTitle && !fields.description?.trim()) throw new ServiceError('invalid_request', 'A task needs a title or a description')
-    if (images?.length) validateImages(images) // before creating, so a bad image leaves no half-made task
+    if (images?.length) validateAttachments(images) // before creating, so a bad attachment leaves no half-made task
     let task = repo.createTask(hasTitle ? fields : { ...fields, title: fallbackTitle(fields.description) })
     checkpointOperation({ taskId: task.id })
-    if (images?.length) task = repo.updateTask(task.id, { attachments: saveImages(task.id, images, 'task') })
+    if (images?.length) task = repo.updateTask(task.id, { attachments: saveAttachments(task.id, images, 'task') })
     if (!hasTitle) generateTitle(task.id)
     return task
   },
-  addAttachments: (id: string, images: ImageUpload[]) => {
+  addAttachments: (id: string, images: AttachmentUpload[]) => {
     const task = repo.getTask(id)
     if (task.attachments.length + images.length > MAX_ATTACHMENTS_PER_TASK) {
-      throw new Error(`A task can have at most ${MAX_ATTACHMENTS_PER_TASK} images.`)
+      throw new Error(`A task can have at most ${MAX_ATTACHMENTS_PER_TASK} attachments.`)
     }
-    return repo.updateTask(id, { attachments: [...task.attachments, ...saveImages(id, images, 'task')] })
+    return repo.updateTask(id, { attachments: [...task.attachments, ...saveAttachments(id, images, 'task')] })
   },
   removeAttachment: (id: string, attachmentId: string) => {
     const task = repo.getTask(id)
@@ -140,29 +140,35 @@ const operations: Service<Omit<AideApi['tasks'], 'start' | 'requestChanges' | 's
     return result
   },
   cancel: (id: string) => cancelTask(id),
-  requestChanges: (id: string, comment: string, images?: ImageUpload[]) => {
+  requestChanges: (id: string, comment: string, images?: AttachmentUpload[]) => {
     assertIdle(id)
-    if (images) validateImages(images)
+    if (images) validateAttachments(images)
     const task = repo.getTask(id)
-    const saved = images?.length ? saveImages(id, images, 'followup') : []
+    const saved = images?.length ? saveAttachments(id, images, 'followup') : []
+    const feedbackImages = saved.filter(isImageAttachment).map((a) => a.path)
+    const feedbackDocuments = saved.filter((a) => !isImageAttachment(a)).map((a) => a.path)
     const startedAt = Date.now()
-    const answer = comment?.trim() || 'See the attached image(s).'
+    const answer = comment?.trim() || 'See the attached file(s).'
     startTask(id, {
       // When the agent asked a question, let it see its own question next to the answer.
       feedback: task.runState === 'needs_input' ? `You asked:\n${task.statusText ?? ''}\n\nThe user answered:\n${answer}` : answer,
-      feedbackImages: saved.map((a) => a.path)
+      feedbackImages,
+      ...(feedbackDocuments.length ? { feedbackDocuments } : {}),
+      ...(saved.length ? { feedbackAttachments: saved } : {})
     })
     const result = { taskId: id, startedAt, runState: repo.getTask(id).runState }
     checkpointOperation(result)
     return result
   },
-  steer: (id: string, comment: string, images?: ImageUpload[]) => {
+  steer: (id: string, comment: string, images?: AttachmentUpload[]) => {
     if (!isRunning(id)) return operations.requestChanges(id, comment, images)
-    if (images) validateImages(images)
-    const saved = images?.length ? saveImages(id, images, 'followup') : []
+    if (images) validateAttachments(images)
+    const saved: TaskAttachment[] = images?.length ? saveAttachments(id, images, 'followup') : []
+    const imagePaths = saved.filter(isImageAttachment).map((a) => a.path)
+    const docPaths = saved.filter((a) => !isImageAttachment(a)).map((a) => a.path)
     const startedAt = Date.now()
-    const text = comment?.trim() || 'See the attached image(s).'
-    if (!steerTask(id, text, saved.map((a) => a.path))) return operations.requestChanges(id, comment, images)
+    const text = comment?.trim() || 'See the attached file(s).'
+    if (!steerTask(id, text, imagePaths, docPaths, saved)) return operations.requestChanges(id, comment, images)
     const result = { taskId: id, startedAt, runState: repo.getTask(id).runState }
     checkpointOperation(result)
     return result

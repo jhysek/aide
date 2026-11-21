@@ -83,7 +83,7 @@ export function NewTaskDialog() {
         </div>
         <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
           <div className="flex flex-wrap items-center gap-2">
-            <AttachButton onFiles={pending.add} title="Attach images (or paste / drop them)" />
+            <AttachButton onFiles={pending.add} title="Attach images or documents (or paste images / drop files)" />
             <label className="flex items-center gap-2 text-[12px] text-muted" title={`Agent only writes a Markdown plan into ${docsDir(project?.settings ?? {})}/, no code changes`}>
               <input type="checkbox" role="switch" checked={makePlan} onChange={(e) => setMakePlan(e.target.checked)} className="accent-[#8b7bff]" />
               Make plan

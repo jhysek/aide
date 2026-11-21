@@ -1,6 +1,6 @@
 import { existsSync, readdirSync } from 'node:fs'
 import { isAbsolute, join, win32 } from 'node:path'
-import { TIERS, WORKSPACE_TARGET, type AgentConfig, type DispatchPlan, type FileAnchor, type ImageRequest, type RepoAssignment, type Task, type Tier } from '@shared/types'
+import { isImageAttachment, normalizeAttachmentMimeType, TIERS, WORKSPACE_TARGET, type AgentConfig, type DispatchPlan, type FileAnchor, type ImageRequest, type RepoAssignment, type Task, type Tier } from '@shared/types'
 import { getRepoDescription } from '@shared/repoDescriptions'
 import type { RepoOverview } from '../git/repos'
 import { projectPath } from '../git/paths'
@@ -244,15 +244,42 @@ export function extractTaskRequests(text: string): { markdown: string; tasks: Ta
   return { markdown, tasks }
 }
 
+function partitionAttachmentPaths(paths: string[]): { images: string[]; documents: string[] } {
+  const images: string[] = []
+  const documents: string[] = []
+  for (const p of paths) {
+    const mime = normalizeAttachmentMimeType(p, '')
+    if (mime && !isImageAttachment({ name: p, mimeType: mime })) documents.push(p)
+    else images.push(p)
+  }
+  return { images, documents }
+}
+
+export function attachmentsBlock(
+  images: string[],
+  documents: string[] = [],
+  imageLabel = 'Attached images (inspect before starting):',
+  documentLabel = 'Attached documents (Markdown/text/PDF — read with file tools):'
+): string {
+  const parts: string[] = []
+  if (images.length) parts.push(`${imageLabel}\n${images.map((p) => `- ${p}`).join('\n')}`)
+  if (documents.length) parts.push(`${documentLabel}\n${documents.map((p) => `- ${p}`).join('\n')}`)
+  if (!parts.length) return ''
+  return `\n\n<attachments>\n${parts.join('\n')}\n</attachments>`
+}
+
 export function imagesBlock(
   paths: string[],
   label = 'Attached images (inspect before starting):'
 ): string {
-  if (!paths.length) return ''
-  return `\n\n<attachments>\n${label}\n${paths.map((p) => `- ${p}`).join('\n')}\n</attachments>`
+  const { images, documents } = partitionAttachmentPaths(paths)
+  return attachmentsBlock(images, documents, label)
 }
 
 const FOLLOWUP_IMAGES_LABEL = 'Follow-up attached images (inspect):'
+const FOLLOWUP_DOCUMENTS_LABEL = 'Follow-up attached documents (Markdown/text/PDF — read with file tools):'
+const UPDATED_IMAGES_LABEL = 'Updated or newly attached images (inspect):'
+const UPDATED_DOCUMENTS_LABEL = 'Updated or newly attached documents (Markdown/text/PDF — read with file tools):'
 
 const URL_RE = /https?:\/\/\S/i
 
@@ -274,7 +301,10 @@ function taskBlock(task: Task, feedback?: string): string {
     ? '\n\n(@path is relative to the project folder; inside a repo worktree drop the leading `<repo>/`.)'
     : ''
   const urlNote = taskHasUrl(task, feedback) ? `\n\n${URL_GUIDANCE}` : ''
-  return `<task>\nTitle: ${task.title}\n\n${task.description || '(no description)'}${atNote}${urlNote}\n</task>${imagesBlock((task.attachments ?? []).map((a) => a.path))}`
+  const atts = task.attachments ?? []
+  const imgs = atts.filter(isImageAttachment).map((a) => a.path)
+  const docs = atts.filter((a) => !isImageAttachment(a)).map((a) => a.path)
+  return `<task>\nTitle: ${task.title}\n\n${task.description || '(no description)'}${atNote}${urlNote}\n</task>${attachmentsBlock(imgs, docs)}`
 }
 
 const MAX_REPO_DESCRIPTION = 4000
@@ -296,6 +326,7 @@ export interface PromptMode {
   fresh?: boolean
   continuation?: boolean
   images?: string[]
+  documents?: string[]
   review?: string
 }
 
@@ -341,10 +372,12 @@ Work only in repository \`${ctx.repo}\`, branch \`${ctx.branch ?? 'unknown'}\`; 
 </repository>\n`
 }
 
-function followup(feedback?: string, images?: string[]): string {
-  const imgs = imagesBlock(images ?? [], FOLLOWUP_IMAGES_LABEL)
-  if (!feedback && !imgs) return ''
-  return `${feedback ? `\n\n<user_followup>\n${feedback}\n</user_followup>` : ''}${imgs}`
+function followup(feedback?: string, images?: string[], documents?: string[]): string {
+  const partitioned = partitionAttachmentPaths(images ?? [])
+  const docs = [...new Set([...partitioned.documents, ...(documents ?? [])])]
+  const atts = attachmentsBlock(partitioned.images, docs, FOLLOWUP_IMAGES_LABEL, FOLLOWUP_DOCUMENTS_LABEL)
+  if (!feedback && !atts) return ''
+  return `${feedback ? `\n\n<user_followup>\n${feedback}\n</user_followup>` : ''}${atts}`
 }
 
 function followUpParagraph(f: { applied: boolean }): string {
@@ -371,11 +404,12 @@ export function orchestratorPrompt(
   feedbackImages?: string[],
   repoDescription?: RepoDescription | null,
   followUp?: { applied: boolean },
-  mode?: PromptMode
+  mode?: PromptMode,
+  feedbackDocuments?: string[]
 ): string {
-  const followUpNote = followUp && (feedback || feedbackImages?.length) ? `\n\n${followUpParagraph(followUp)}` : ''
+  const followUpNote = followUp && (feedback || feedbackImages?.length || feedbackDocuments?.length) ? `\n\n${followUpParagraph(followUp)}` : ''
   return `Role: read-only orchestrator. Investigate, write independently executable instructions, pick the cheapest capable worker.
-${taskBlock(task, feedback)}${descriptionFor(repoDescription, mode)}${followup(feedback, feedbackImages)}${followUpNote}${contextGuidance(mode)}
+${taskBlock(task, feedback)}${descriptionFor(repoDescription, mode)}${followup(feedback, feedbackImages, feedbackDocuments)}${followUpNote}${contextGuidance(mode)}
 
 Tiers:
 ${formatTiers()}
@@ -446,27 +480,30 @@ export function workerPrompt(
   feedbackImages?: string[],
   repoCtx?: RepoContext | null,
   repoDescription?: RepoDescription | null,
-  mode?: PromptMode
+  mode?: PromptMode,
+  feedbackDocuments?: string[]
 ): string {
   const intro = repoCtx?.repo === WORKSPACE_TARGET
     ? 'Role: workspace coding agent. Edit files in place without git; changes are reviewed directly.'
     : 'Role: coding agent in a dedicated git worktree. Implement and verify. Never commit, switch branches, push, or create .git; aIDE commits and reviews.'
   return `${intro}
 ${repoBlock(repoCtx)}
-${taskBlock(task, feedback)}${descriptionFor(repoDescription, mode)}${followup(feedback, feedbackImages)}
+${taskBlock(task, feedback)}${descriptionFor(repoDescription, mode)}${followup(feedback, feedbackImages, feedbackDocuments)}
 ${planBlock(plan, true)}${contextGuidance(mode)}
 ${WORKER_ASK}
 Reply with concise evidence of changes and verification.`
 }
 
-export function fixPrompt(review: ReviewResult, updatedImages: string[] = []): string {
+export function fixPrompt(review: ReviewResult, updatedImages: string[] = [], updatedDocuments: string[] = []): string {
   const comments = review.comments.map((c, i) => `${i + 1}. ${c}`).join('\n')
-  const imgs = imagesBlock(updatedImages, 'Updated or newly attached images (inspect):')
+  const partitioned = partitionAttachmentPaths(updatedImages)
+  const docs = [...new Set([...partitioned.documents, ...updatedDocuments])]
+  const atts = attachmentsBlock(partitioned.images, docs, UPDATED_IMAGES_LABEL, UPDATED_DOCUMENTS_LABEL)
   return `Reviewer requested changes:
 
 ${review.summary}
 
-${comments}${imgs}
+${comments}${atts}
 
 Address every point and reply with concise evidence of changes and verification.
 ${WORKER_ASK}`
@@ -483,7 +520,7 @@ export interface EscalationPacket {
   resolved: string[]
 }
 
-export function escalationFixPrompt(review: ReviewResult, packet: EscalationPacket, updatedImages: string[] = []): string {
+export function escalationFixPrompt(review: ReviewResult, packet: EscalationPacket, updatedImages: string[] = [], updatedDocuments: string[] = []): string {
   const maxFiles = 50
   const files = packet.changedFiles.slice(0, maxFiles).map((f) =>
     f.binary ? `- ${f.path} binary` : f.insertions !== undefined || f.deletions !== undefined ? `- ${f.path} +${f.insertions ?? 0} -${f.deletions ?? 0}` : `- ${f.path}`
@@ -496,7 +533,9 @@ export function escalationFixPrompt(review: ReviewResult, packet: EscalationPack
     .map((e, i) => `${i + 1}. [${e.status === 'repeated' ? `repeated since round ${e.firstSeenRound}` : 'new'}] ${e.text}`)
     .join('\n')
   const resolved = packet.resolved.length ? `\n\nResolved earlier:\n${packet.resolved.map((r) => `- ${r}`).join('\n')}` : ''
-  const imgs = imagesBlock(updatedImages, 'Updated or newly attached images (inspect):')
+  const partitioned = partitionAttachmentPaths(updatedImages)
+  const docs = [...new Set([...partitioned.documents, ...updatedDocuments])]
+  const atts = attachmentsBlock(partitioned.images, docs, UPDATED_IMAGES_LABEL, UPDATED_DOCUMENTS_LABEL)
   return `This task was escalated from ${packet.fromTier} (${packet.fromLabel}) to ${packet.toTier} after ${packet.fixRounds} fix round(s) still drew requested changes. The worktree already contains the earlier attempts; inspect \`git diff\` and the files before editing.
 
 Current diff summary:
@@ -509,7 +548,7 @@ Findings ledger:
 ${ledger}${resolved}
 
 Reviewer summary:
-${review.summary}${imgs}
+${review.summary}${atts}
 
 Address every point and reply with concise evidence of changes and verification.
 ${WORKER_ASK}`
@@ -523,7 +562,8 @@ export function humanFeedbackPrompt(
   repoCtx?: RepoContext | null,
   repoDescription?: RepoDescription | null,
   plan?: OrchestratorPlan | null,
-  mode?: PromptMode
+  mode?: PromptMode,
+  feedbackDocuments?: string[]
 ): string {
   const isContinuation = !!mode?.continuation
   const notes = [
@@ -534,35 +574,46 @@ export function humanFeedbackPrompt(
   ].filter(Boolean)
 
   if (isContinuation) {
-    const imgs = imagesBlock(mode?.images ?? images ?? [], FOLLOWUP_IMAGES_LABEL)
+    const partitioned = partitionAttachmentPaths(mode?.images ?? images ?? [])
+    const docs = [...new Set([...partitioned.documents, ...(feedbackDocuments ?? []), ...(mode?.documents ?? [])])]
+    const atts = attachmentsBlock(partitioned.images, docs, FOLLOWUP_IMAGES_LABEL, FOLLOWUP_DOCUMENTS_LABEL)
     const urlNote = hasUrl(comment) ? `\n\n${URL_GUIDANCE}` : ''
     return `User follow-up:${notes.length ? `\n${notes.join('\n')}` : ''}
 
-${comment}${urlNote}${imgs}
+${comment}${urlNote}${atts}
 ${planBlock(plan)}
 ${WORKER_ASK}
 Apply the follow-up and reply with concise evidence of changes and verification.`
   }
 
+  const partitioned = partitionAttachmentPaths(images ?? [])
+  const docs = [...new Set([...partitioned.documents, ...(feedbackDocuments ?? [])])]
   return `User follow-up on the task below:
 
 ${taskBlock(task, comment)}${descriptionFor(repoDescription, mode)}
 ${repoBlock(repoCtx)}${notes.length ? `\n${notes.join('\n')}\n` : ''}
-${comment}${imagesBlock(images ?? [], FOLLOWUP_IMAGES_LABEL)}
+${comment}${attachmentsBlock(partitioned.images, docs, FOLLOWUP_IMAGES_LABEL, FOLLOWUP_DOCUMENTS_LABEL)}
 ${planBlock(plan)}${contextGuidance(mode)}
 ${WORKER_ASK}
 Apply the follow-up and reply with concise evidence of changes and verification.`
 }
 
 /** Guidance the user sent while the task was running; the worker keeps going with it. */
-export function steeringPrompt(messages: { text: string; images: string[] }[], imagesOverride?: string[]): string {
-  const list = messages.map((m, i) => `${i + 1}. ${m.text.trim() || '(see attached image(s))'}`).join('\n')
-  const imgs = imagesBlock(imagesOverride ?? messages.flatMap((m) => m.images), FOLLOWUP_IMAGES_LABEL)
+export function steeringPrompt(
+  messages: { text: string; images: string[]; documents?: string[] }[],
+  imagesOverride?: string[],
+  documentsOverride?: string[]
+): string {
+  const list = messages.map((m, i) => `${i + 1}. ${m.text.trim() || '(see attached file(s))'}`).join('\n')
+  const partitioned = partitionAttachmentPaths(messages.flatMap((m) => m.images))
+  const imgs = imagesOverride ?? partitioned.images
+  const docs = [...new Set([...partitioned.documents, ...messages.flatMap((m) => m.documents ?? []), ...(documentsOverride ?? [])])]
+  const atts = attachmentsBlock(imgs, docs, FOLLOWUP_IMAGES_LABEL, FOLLOWUP_DOCUMENTS_LABEL)
   return `User steering in order:
 
 <user_steering>
 ${list || '(none)'}
-</user_steering>${imgs}
+</user_steering>${atts}
 
 Continue from existing work, incorporating this guidance.
 ${WORKER_ASK}`
@@ -587,13 +638,15 @@ function harnessVerification(commands: ReviewerVerification[] = []): string {
     : commands.every((r) => r.status === 'passed') ? 'Harness results are ground truth; do not spend effort re-running these commands.' : 'Skipped checks were not verified.'}`
 }
 
-export function verificationFailurePrompt(results: VerifyCommandResult[], images?: string[]): string {
+export function verificationFailurePrompt(results: VerifyCommandResult[], images?: string[], documents?: string[]): string {
+  const partitioned = partitionAttachmentPaths(images ?? [])
+  const docs = [...new Set([...partitioned.documents, ...(documents ?? [])])]
   return `aIDE ran these checks in the worktree and they failed. Fix the root cause in the code (do not weaken, skip or delete tests/checks unless the task requires it), rerun the failing command yourself, then reply briefly. aIDE commits automatically.
 
 <verification_failures>
 ${results.map((r) => `Command: ${r.command} (${r.status === 'timeout' ? 'timeout' : `exit ${r.exitCode}`})\n${r.summary}\n${r.output}`).join('\n\n')}
 </verification_failures>
-${imagesBlock(images ?? [])}
+${attachmentsBlock(partitioned.images, docs)}
 ${WORKER_ASK}`
 }
 
@@ -619,7 +672,8 @@ export function reviewerPrompt(
   repoCtx?: RepoContext | null,
   repoDescription?: RepoDescription | null,
   mode?: PromptMode,
-  info: ReviewerPlanInfo = {}
+  info: ReviewerPlanInfo = {},
+  feedbackDocuments?: string[]
 ): string {
   const workspace = repoCtx?.repo === WORKSPACE_TARGET
   const scope = workspace
@@ -641,7 +695,7 @@ export function reviewerPrompt(
     : ''
   return `Role: read-only senior code reviewer. ${scope}
 ${repoBlock(repoCtx)}
-${taskBlock(task, feedback)}${descriptionFor(repoDescription, mode)}${followup(feedback, feedbackImages)}${contextGuidance(mode)}
+${taskBlock(task, feedback)}${descriptionFor(repoDescription, mode)}${followup(feedback, feedbackImages, feedbackDocuments)}${contextGuidance(mode)}
 ${applied ? '\nOriginal task is already on main; review only the follow-up changes.\n' : ''}${planPart}${anchors ? `\n${anchors}\n` : ''}${ac ? `\n${ac}\n` : ''}
 <diff>
 ${mode?.review ?? diff}
@@ -662,13 +716,14 @@ export function reviewerFixPrompt(opts: {
   acceptanceCriteria?: string[]
   verificationCommands?: ReviewerVerification[]
   outstandingFindings: string[]
+  documents?: string[]
   delivery: string
 }): string {
   const harness = harnessVerification(opts.verificationCommands)
   const findings = opts.outstandingFindings.length
     ? opts.outstandingFindings.map((f, i) => `${i + 1}. ${f}`).join('\n')
     : '(none)'
-  return `Fix round review (${opts.fixRange.baseCommit}..${opts.fixRange.headCommit}; complete cumulative range ${opts.cumulativeRange.baseCommit}..${opts.cumulativeRange.headCommit} remains accessible).
+  return `Fix round review (${opts.fixRange.baseCommit}..${opts.fixRange.headCommit}; complete cumulative range ${opts.cumulativeRange.baseCommit}..${opts.cumulativeRange.headCommit} remains accessible).${attachmentsBlock([], opts.documents)}
 
 <outstanding_findings>
 ${findings}
@@ -732,7 +787,8 @@ export function dispatchPrompt(
   feedback?: string,
   feedbackImages?: string[],
   descriptions?: Record<string, string>,
-  mode?: PromptMode
+  mode?: PromptMode,
+  feedbackDocuments?: string[]
 ): string {
   return `Role: read-only multi-repo orchestrator in a non-git project workspace. Choose only targets requiring changes.
 <repositories>
@@ -741,7 +797,7 @@ ${repos.length ? repos.map((r) => mode?.tools ? `- ${r.path}${r.hasCommits ? '' 
 Hidden repos are omitted and must not be changed.
 Use "repo": "${WORKSPACE_TARGET}" (newRepo:false) for loose workspace files outside all repos (edited in place, no git). Combine with repo assignments when needed.
 Inspect candidates read-only via ${mode?.tools ? 'project_overview, project_instructions and selective repository_info' : 'repository descriptions, project instructions, README, manifests and code'}.
-${taskBlock(task, feedback)}${followup(feedback, feedbackImages)}${contextGuidance(mode)}
+${taskBlock(task, feedback)}${followup(feedback, feedbackImages, feedbackDocuments)}${contextGuidance(mode)}
 
 Each assignment becomes an independent task/worktree (workers never share conversations).
 ${COST_PLANNING}${task.skipReview ? '\nAI review is disabled by the user; review is ignored.' : ''}
@@ -877,6 +933,7 @@ export function planPrompt(task: Task, opts: {
   createdTasks?: string[]
   feedback?: string
   feedbackImages?: string[]
+  feedbackDocuments?: string[]
   /** Load project context with the built-in tools instead of inline descriptions. */
   tools?: boolean
   fresh?: boolean
@@ -889,7 +946,7 @@ Do not implement anything, edit files, initialize repos, create worktrees, gener
 ${opts.repos.length ? opts.repos.map((path) => `- ${path}${!opts.tools && getRepoDescription(opts.repoDescriptions, path) ? `: ${getRepoDescription(opts.repoDescriptions, path)}` : ''}`).join('\n') : '(none discovered; inspect project files)'}
 </repositories>
 
-${taskBlock(task, opts.feedback)}${followup(opts.feedback, opts.feedbackImages)}${contextGuidance(opts)}
+${taskBlock(task, opts.feedback)}${followup(opts.feedback, opts.feedbackImages, opts.feedbackDocuments)}${contextGuidance(opts)}
 ${opts.existingPlan ? `\n<current_document>\n${opts.existingPlan}\n</current_document>\nRevise with feedback; return the full revised document, not a diff.\n` : ''}
 Study code and project instructions. Give concrete paths, patterns, identical shared contracts, steps, risks and verification commands detailed enough to implement without re-investigating. State assumptions and open questions.
 Output ONLY Markdown (plus optional trailing <${CREATE_TASKS_TAG}> block below; no preamble or outer code fence), starting with \`# ${task.title}\` and sections:

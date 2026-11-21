@@ -66,7 +66,7 @@ export function FollowUpComposer({
             if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) void send()
           }}
         />
-        <AttachButton onFiles={pending.add} title="Attach images (or paste / drop them)" />
+        <AttachButton onFiles={pending.add} title="Attach images or documents (or paste images / drop files)" />
         <Button
           disabled={!text.trim() && !pending.items.length}
           onClick={() => void send()}

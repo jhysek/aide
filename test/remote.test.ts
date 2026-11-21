@@ -607,3 +607,66 @@ it('keeps OpenRouter chat providers/exact model IDs on the existing remote contr
   expect(view.chat[project.id].messages.every((m) => m.provider === 'openrouter' && m.model === agent.model)).toBe(true)
   expect(JSON.stringify(view)).not.toMatch(/openrouter\.credentials|limitUsd|reservedUsd/)
 })
+
+describe('mixed image and document attachments', () => {
+  const mdEmpty = { name: 'README.MD', mimeType: '', data: new TextEncoder().encode('# Hello') }
+  const mdPlain = { name: 'guide.markdown', mimeType: 'text/plain', data: new TextEncoder().encode('Guide') }
+  const txtOctet = { name: 'notes.TXT', mimeType: 'application/octet-stream', data: new TextEncoder().encode('Notes') }
+  const pdfDoc = { name: 'spec.PDF', mimeType: 'application/pdf', data: new Uint8Array([0x25, 0x50, 0x44, 0x46]) }
+
+  it('creates tasks with mixed attachments, normalizes MIME types, reloads metadata, and returns document data URLs', async () => {
+    const created = await call('tasks.create', { ...input(), images: [image, mdEmpty, mdPlain, txtOctet, pdfDoc] }, 'mixed-create')
+    expect(created).toMatchObject({
+      ok: true,
+      result: {
+        attachments: [
+          { name: 'a.png', mimeType: 'image/png' },
+          { name: 'README.MD', mimeType: 'text/markdown' },
+          { name: 'guide.markdown', mimeType: 'text/markdown' },
+          { name: 'notes.TXT', mimeType: 'text/plain' },
+          { name: 'spec.PDF', mimeType: 'application/pdf' }
+        ]
+      }
+    })
+    const task = (created as { ok: true; result: import('../src/shared/types').Task }).result
+    expect(task.attachments[1].path.endsWith('.md')).toBe(true)
+    expect(task.attachments[2].path.endsWith('.markdown')).toBe(true)
+    expect(task.attachments[3].path.endsWith('.txt')).toBe(true)
+    expect(task.attachments[4].path.endsWith('.pdf')).toBe(true)
+
+    const fetched = await call('tasks.get', taskParams(task.id))
+    expect(fetched).toMatchObject({ ok: true, result: { attachments: task.attachments } })
+
+    const pdfData = await call('tasks.attachmentData', { ...taskParams(task.id), attachmentId: task.attachments[4].id })
+    expect(pdfData).toMatchObject({ ok: true, result: expect.stringMatching(/^data:application\/pdf;base64,/) })
+  })
+
+  it('delivers document follow-ups via requestChanges and enforces mixed 20-attachment task limits', async () => {
+    const task = repo.createTask(input())
+    const res = await call('tasks.requestChanges', { ...taskParams(task.id), comment: '', images: [pdfDoc, mdEmpty] }, 'doc-followup')
+    expect(res).toMatchObject({ ok: true })
+    expect(startTask).toHaveBeenCalledWith(task.id, expect.objectContaining({
+      feedback: 'See the attached file(s).',
+      feedbackImages: [],
+      feedbackDocuments: [expect.stringMatching(/followup-.*\.pdf$/), expect.stringMatching(/followup-.*\.md$/)]
+    }))
+
+    const batch1 = Array.from({ length: 10 }, (_, i) => ({ name: `d${i}.txt`, mimeType: 'text/plain', data: new Uint8Array([1]) }))
+    const batch2 = Array.from({ length: 10 }, (_, i) => ({ name: `p${i}.png`, mimeType: 'image/png', data: new Uint8Array([1]) }))
+    await tasks.addAttachments(task.id, batch1)
+    await tasks.addAttachments(task.id, batch2)
+    expect(repo.getTask(task.id).attachments).toHaveLength(20)
+    await expect(tasks.addAttachments(task.id, [pdfDoc])).rejects.toThrow(/at most 20/)
+  })
+
+  it.each([
+    { name: 'bad.exe', mimeType: '', data: new Uint8Array([1]) },
+    { name: 'bad.bin', mimeType: 'application/octet-stream', data: new Uint8Array([1]) },
+    { name: 'page.html', mimeType: 'text/html', data: new Uint8Array([1]) },
+    { name: 'empty.pdf', mimeType: 'application/pdf', data: new Uint8Array() }
+  ])('rejects unsupported or empty remote uploads before creating task: %j', async (badDoc) => {
+    expect(await call('tasks.create', { ...input(), images: [badDoc] }, 'bad-doc')).toMatchObject({ error: { code: 'invalid_request' } })
+    expect(repo.listTasks(project.id)).toEqual([])
+    expect(readdirSync(join(dir, 'attachments'))).toEqual([])
+  })
+})

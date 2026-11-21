@@ -22,9 +22,9 @@ import { cn } from '@/lib/cn'
 import { Button, Dialog, ProviderDot, RunStateBadge } from '@/components/ui'
 import { Markdown } from '@/components/Markdown'
 import { FileMentionTextarea } from '@/components/FileMentionTextarea'
-import { AttachButton, filesToUploads, ThumbStrip, useImageDropHandlers } from '@/components/ImageAttachments'
+import { AttachButton, downloadDataUrl, filesToUploads, filterAttachments, ThumbStrip, useAttachmentDropHandlers } from '@/components/ImageAttachments'
 import { useStore } from '@/store/useStore'
-import { WORKSPACE_TARGET, type Task } from '@shared/types'
+import { isImageAttachment, WORKSPACE_TARGET, type Task } from '@shared/types'
 import { Timeline } from './Timeline'
 import { TaskSummary } from './TaskSummary'
 import { FollowUpComposer, errorText } from './FollowUpComposer'
@@ -80,14 +80,30 @@ function DrawerContent({ task, expanded }: { task: Task; expanded: boolean }) {
   const summary = diff.summary
   const [thumbs, setThumbs] = useState<Record<string, string>>({})
   const [viewing, setViewing] = useState<string | null>(null)
+  const [downloadingId, setDownloadingId] = useState<string | null>(null)
   const addToTask = async (files: File[]) => {
+    const ok = filterAttachments(files)
+    if (!ok.length) return
     try {
-      await window.aide.tasks.addAttachments(task.id, await filesToUploads(files))
+      await window.aide.tasks.addAttachments(task.id, await filesToUploads(ok))
     } catch (e) {
       toast.error(errorText(e))
     }
   }
-  const descDrop = useImageDropHandlers((files) => !running && void addToTask(files))
+  const downloadDocument = async (attachmentId: string) => {
+    const att = task.attachments.find((a) => a.id === attachmentId)
+    if (!att || isImageAttachment(att)) return
+    setDownloadingId(att.id)
+    try {
+      const dataUrl = await window.aide.tasks.attachmentData(task.id, att.id)
+      downloadDataUrl(dataUrl, att.name, att.mimeType)
+    } catch (e) {
+      toast.error(errorText(e))
+    } finally {
+      setDownloadingId((cur) => (cur === att.id ? null : cur))
+    }
+  }
+  const descDrop = useAttachmentDropHandlers((files) => !running && void addToTask(files))
   const done = task.column === 'done'
   const finished = !running && (task.column === 'review' || task.column === 'done' || task.runState === 'failed')
   const [tab, setTab] = useState<DrawerTab>(() => (finished ? 'summary' : 'output'))
@@ -128,10 +144,10 @@ function DrawerContent({ task, expanded }: { task: Task; expanded: boolean }) {
   }, [task.id, task.worktreePath, task.runState, task.column, task.statusText, running, done])
 
   useEffect(() => {
-    // Load thumbnails for attachments we have not fetched yet (cached by attachment id).
+    // Load thumbnails for image attachments we have not fetched yet; documents load only on download click.
     let live = true
     for (const a of task.attachments) {
-      if (thumbs[a.id] !== undefined) continue
+      if (!isImageAttachment(a) || thumbs[a.id] !== undefined) continue
       window.aide.tasks.attachmentData(task.id, a.id).then(
         (url) => live && setThumbs((t) => ({ ...t, [a.id]: url })),
         () => live && setThumbs((t) => ({ ...t, [a.id]: '' }))
@@ -249,15 +265,26 @@ function DrawerContent({ task, expanded }: { task: Task; expanded: boolean }) {
           {(task.attachments.length > 0 || !running) && (
             <div className="mt-1 flex flex-wrap items-center gap-2">
               <ThumbStrip
-                items={task.attachments.map((a) => ({ id: a.id, url: thumbs[a.id] ?? '', name: a.name }))}
-                onOpen={setViewing}
+                items={task.attachments.map((a) => ({
+                  id: a.id,
+                  url: isImageAttachment(a) ? (thumbs[a.id] ?? '') : '',
+                  name: a.name,
+                  mimeType: a.mimeType,
+                  isImage: isImageAttachment(a)
+                }))}
+                onOpen={(id) => {
+                  const att = task.attachments.find((a) => a.id === id)
+                  if (att && isImageAttachment(att)) setViewing(id)
+                }}
+                onDownload={(id) => void downloadDocument(id)}
+                downloadingId={downloadingId}
                 onRemove={
                   running
                     ? undefined
                     : (id) => void window.aide.tasks.removeAttachment(task.id, id).catch((e) => toast.error(errorText(e)))
                 }
               />
-              {!running && <AttachButton onFiles={(f) => void addToTask(f)} title="Attach images to the task (or paste into the description)" />}
+              {!running && <AttachButton onFiles={(f) => void addToTask(f)} title="Attach images or documents to the task (or paste images / drop files)" />}
             </div>
           )}
           {task.statusText && task.runState === 'needs_input' && (
@@ -402,11 +429,17 @@ function DrawerContent({ task, expanded }: { task: Task; expanded: boolean }) {
         </div>
       </div>
 
-      <Dialog open={!!viewing && !!thumbs[viewing]} onClose={() => setViewing(null)} className="w-auto max-w-[90vw]">
-        {viewing && thumbs[viewing] && (
-          <img src={thumbs[viewing]} alt="attachment" className="max-h-[75vh] max-w-full rounded-lg object-contain" />
-        )}
-      </Dialog>
+      {(() => {
+        const viewingAtt = viewing ? task.attachments.find((a) => a.id === viewing) : null
+        const canPreview = !!viewingAtt && isImageAttachment(viewingAtt) && !!thumbs[viewingAtt.id]
+        return (
+          <Dialog open={canPreview} onClose={() => setViewing(null)} className="w-auto max-w-[90vw]">
+            {canPreview && viewingAtt && (
+              <img src={thumbs[viewingAtt.id]} alt={viewingAtt.name || 'attachment'} className="max-h-[75vh] max-w-full rounded-lg object-contain" />
+            )}
+          </Dialog>
+        )
+      })()}
 
       {isPlan ? (
         <div className="min-h-0 flex-1"><Timeline taskId={task.id} /></div>

@@ -1,13 +1,13 @@
 import type {
   AgentConfig,
   ApplyResult,
+  AttachmentUpload,
   CopyResult,
   Column,
   ChatMessage,
   ChatSnapshot,
   ModelOption,
   DiffSummary,
-  ImageUpload,
   Project,
   RepoActionResult,
   RepoStatus,
@@ -84,20 +84,20 @@ export interface AideApi {
   tasks: {
     list(projectId: string): Promise<Task[]>
     /** `title` may be empty; an AI then generates it from the description. */
-    create(input: { projectId: string; title: string; description: string; images?: ImageUpload[]; mode?: TaskMode; skipReview?: boolean; direct?: boolean }): Promise<Task>
+    create(input: { projectId: string; title: string; description: string; images?: AttachmentUpload[]; mode?: TaskMode; skipReview?: boolean; direct?: boolean }): Promise<Task>
     update(id: string, patch: { title?: string; description?: string }): Promise<Task>
     remove(id: string): Promise<void>
     /** Moves a task to `column`; `orderedIds` is the full new order of that column. */
     move(id: string, column: Column, orderedIds: string[]): Promise<Task>
     start(id: string, opts?: { workerIndex?: number }): Promise<void>
     cancel(id: string): Promise<void>
-    /** Sends the task back to the worker with a human comment. */
-    requestChanges(id: string, comment: string, images?: ImageUpload[]): Promise<void>
+    /** Sends the task back to the worker with a human comment and optional attachments. */
+    requestChanges(id: string, comment: string, images?: AttachmentUpload[]): Promise<void>
     /** Sends guidance to a running task (delivered to the worker right away); falls back to requestChanges when idle. */
-    steer(id: string, comment: string, images?: ImageUpload[]): Promise<void>
-    addAttachments(id: string, images: ImageUpload[]): Promise<Task>
+    steer(id: string, comment: string, images?: AttachmentUpload[]): Promise<void>
+    addAttachments(id: string, images: AttachmentUpload[]): Promise<Task>
     removeAttachment(id: string, attachmentId: string): Promise<Task>
-    /** Returns a `data:` URL of the attachment, for thumbnails. */
+    /** Returns a `data:` URL of the attachment, for image thumbnails or on-demand document downloads. */
     attachmentData(id: string, attachmentId: string): Promise<string>
     diffSummary(id: string): Promise<DiffSummary>
     diff(id: string): Promise<string>

@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -12,6 +12,7 @@ vi.mock('../src/main/agents/registry', () => ({ getAdapter: vi.fn() }))
 import { getDb, initDb } from '../src/main/db'
 import * as repo from '../src/main/repo'
 import { getAdapter } from '../src/main/agents/registry'
+import { initAttachments } from '../src/main/attachments'
 import { emit } from '../src/main/events'
 import { cancelTask, isRunning, startTask, steerTask } from '../src/main/orchestration/pipeline'
 import { tasks } from '../src/main/services/tasks'
@@ -214,5 +215,114 @@ describe('plan mode pipeline', () => {
   it('defaults task mode and validates new requests', () => {
     expect(repo.createTask({ projectId: project.id, title: 'Normal task', description: '' }).mode).toBe('implement')
     expect(() => tasks.create({ projectId: project.id, title: 'Bad', description: '', mode: 'other' as any })).toThrow('Invalid task mode')
+  })
+
+  it.each([19, 20])('validates deduplicated planner inheritance before creating children (%i parent attachments plus steering)', async (count) => {
+    const attachmentsDir = join(root, 'attachments')
+    initAttachments(attachmentsDir)
+    const uploads = Array.from({ length: count }, (_, i) => ({
+      name: `spec-${i}.${i % 2 ? 'png' : 'md'}`,
+      mimeType: i % 2 ? 'image/png' : 'text/markdown',
+      data: new TextEncoder().encode(`spec ${i}`)
+    }))
+    let task = tasks.create({ projectId: project.id, title: 'Plan', description: 'Create tasks', mode: 'plan', images: uploads.slice(0, 10) })
+    task = await tasks.addAttachments(task.id, uploads.slice(10))
+    output = `# Plan\n<create_tasks>${JSON.stringify([
+      { title: 'One', description: 'First task' },
+      { title: 'Two', description: 'Second task' }
+    ])}</create_tasks>`
+    let complete!: (value: AgentResult) => void
+    vi.mocked(getAdapter).mockImplementation(() => ({ provider: 'claude', run(opts) {
+      calls.push(opts)
+      return { result: calls.length === 1 ? new Promise((resolve) => { complete = resolve }) : Promise.resolve(result()), cancel: vi.fn() }
+    } }))
+    // Parent paths repeated as feedback must count only once when inherited.
+    startTask(task.id, { feedbackDocuments: task.attachments.filter((a) => a.mimeType === 'text/markdown').map((a) => a.path) })
+    await vi.waitFor(() => expect(calls).toHaveLength(1))
+    await tasks.steer(task.id, 'Also follow this PDF', [{ name: 'new-spec.pdf', mimeType: '', data: new TextEncoder().encode('%PDF-1.4 new') }])
+    complete(result())
+    const saved = await wait(task)
+    const children = repo.listTasks(project.id).filter((t) => t.parentId === task.id)
+    if (count === 20) {
+      expect(saved.runState).toBe('failed')
+      expect(saved.statusText).toContain('at most 20 attachments')
+      expect(children).toEqual([])
+      expect(readdirSync(attachmentsDir)).toEqual([task.id])
+      expect(saved.documentPath).toBeNull()
+      expect(existsSync(join(project.path, 'design'))).toBe(false)
+    } else {
+      expect(saved.column).toBe('done')
+      expect(children).toHaveLength(2)
+      for (const child of children) {
+        expect(child.attachments).toHaveLength(20)
+        expect(child.attachments.at(-1)).toMatchObject({ name: 'new-spec.pdf', mimeType: 'application/pdf' })
+        expect(child.attachments.every((a) => existsSync(a.path))).toBe(true)
+      }
+    }
+    expect(saved.attachments).toEqual(task.attachments)
+    expect(readdirSync(join(attachmentsDir, task.id))).toHaveLength(count + 1)
+  })
+
+  it('copies parent attachments to tasks created by planner and preserves them after removing the parent', async () => {
+    const attachmentsDir = join(root, 'attachments')
+    initAttachments(attachmentsDir)
+    for (const name of ['app', 'api']) {
+      execFileSync('git', ['init', '-q', join(project.path, name)])
+      writeFileSync(join(project.path, name, 'README.md'), `# ${name}\n`)
+      execFileSync('git', ['add', '-A'], { cwd: join(project.path, name) })
+      execFileSync('git', ['-c', 'user.name=T', '-c', 'user.email=t@example.com', 'commit', '-q', '-m', 'init'], { cwd: join(project.path, name) })
+    }
+    output = `# Plan\n<create_tasks>${JSON.stringify([
+      { title: 'App work', description: 'Update app', repo: 'app', tier: 'light', review: false },
+      { title: 'API work', description: 'Update api', repo: 'api', tier: 'light', review: false }
+    ])}</create_tasks>`
+
+    const planTask = tasks.create({
+      projectId: project.id,
+      title: 'Dark mode plan',
+      description: 'Plan dark mode',
+      mode: 'plan',
+      images: [
+        { name: 'spec.pdf', mimeType: 'application/pdf', data: new TextEncoder().encode('%PDF-1.4 plan') },
+        { name: 'notes.md', mimeType: '', data: new TextEncoder().encode('# Notes') }
+      ]
+    })
+    startTask(planTask.id)
+    expect((await wait(planTask)).column).toBe('done')
+
+    const children = repo.listTasks(project.id).filter((t) => t.parentId === planTask.id)
+    expect(children).toHaveLength(2)
+    for (const child of children) {
+      expect(child.attachments).toHaveLength(2)
+      expect(child.attachments.map((a) => ({ name: a.name, mimeType: a.mimeType }))).toEqual([
+        { name: 'spec.pdf', mimeType: 'application/pdf' },
+        { name: 'notes.md', mimeType: 'text/markdown' }
+      ])
+      expect(child.attachments.every((a) => a.path.includes(child.id) && existsSync(a.path))).toBe(true)
+    }
+
+    // Removing the parent deletes parent's folder while keeping child attachments intact and runnable.
+    await tasks.remove(planTask.id)
+    expect(existsSync(join(attachmentsDir, planTask.id))).toBe(false)
+    for (const child of children) {
+      expect(child.attachments.every((a) => existsSync(a.path))).toBe(true)
+      expect(tasks.attachmentData(child.id, child.attachments[0].id)).toMatch(/^data:application\/pdf;base64,/)
+    }
+
+    calls.length = 0
+    vi.mocked(getAdapter).mockImplementation(() => ({
+      provider: 'claude',
+      run(opts) {
+        calls.push(opts)
+        writeFileSync(join(opts.cwd, 'work.txt'), 'done\n')
+        return { result: Promise.resolve(result()), cancel: vi.fn() }
+      }
+    }))
+    startTask(children[0].id)
+    await wait(children[0])
+    expect(calls[0].images ?? []).toEqual([])
+    expect(calls[0].readablePaths).toEqual(children[0].attachments.map((a) => a.path))
+    expect(calls[0].prompt).toContain(children[0].attachments[0].path)
+    expect(calls[0].prompt).toContain(children[0].attachments[1].path)
   })
 })

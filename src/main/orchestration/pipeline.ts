@@ -1,10 +1,11 @@
 import { resolveMcpForRun, mcpRunMessage } from '../mcp/inject'
+import { randomBytes } from 'node:crypto'
 import { existsSync, lstatSync, statSync, unlinkSync } from 'node:fs'
-import { dirname, join, relative } from 'node:path'
+import { basename, dirname, join, relative } from 'node:path'
 import { getVerifyCommands } from '@shared/deployCommands'
 import { detectDefaultVerifyCommands, prepareVerifyDependencies, runVerifyCommands, type VerifyCommandResult } from './verification'
 import { getRepoDescription } from '@shared/repoDescriptions'
-import { TIERS, WORKSPACE_TARGET, repoScanDepth, type AgentConfig, type AgentEvent, type AgentRole, type AttemptMetrics, type FileAnchor, type ImageRequest, type ModelOption, type Project, type Provider, type Task, type Tier } from '@shared/types'
+import { isImageAttachment, MAX_ATTACHMENTS_PER_TASK, normalizeAttachmentMimeType, TIERS, WORKSPACE_TARGET, repoScanDepth, type AgentConfig, type AgentEvent, type AgentRole, type AttemptMetrics, type FileAnchor, type ImageRequest, type ModelOption, type Project, type Provider, type Task, type TaskAttachment, type Tier } from '@shared/types'
 import { classifyFallbackFailure, exhaustionKey, fallbackChain, isExhausted, modelExhaustionKey } from '../agents/fallback'
 import { cachedQuotaExhausted } from '../agents/quota'
 import { resolveWorkers } from '../agents/workers'
@@ -113,6 +114,116 @@ interface Control {
 interface SteeringMessage {
   text: string
   images: string[]
+  documents: string[]
+  attachments: TaskAttachment[]
+}
+
+function splitAttachmentPaths(paths: string[]): { images: string[]; documents: string[] } {
+  const images: string[] = []
+  const documents: string[] = []
+  for (const p of paths) {
+    const mime = normalizeAttachmentMimeType(p, '')
+    if (mime && !isImageAttachment({ name: p, mimeType: mime })) documents.push(p)
+    else images.push(p)
+  }
+  return { images, documents }
+}
+
+function dedupExisting(paths: string[]): string[] {
+  const out: string[] = []
+  const seen = new Set<string>()
+  for (const p of paths) {
+    if (!seen.has(p) && existsSync(p)) {
+      seen.add(p)
+      out.push(p)
+    }
+  }
+  return out
+}
+
+function attachmentFromPath(path: string, byPath: Map<string, TaskAttachment>): TaskAttachment | null {
+  const existing = byPath.get(path)
+  if (existing) return existing
+  if (!existsSync(path)) return null
+  const mimeType = normalizeAttachmentMimeType(path, '')
+  if (!mimeType) return null
+  try {
+    const stat = statSync(path)
+    if (!stat.isFile()) return null
+    return {
+      id: randomBytes(6).toString('hex'),
+      name: basename(path),
+      path,
+      mimeType,
+      size: stat.size,
+      createdAt: Date.now()
+    }
+  } catch {
+    return null
+  }
+}
+
+/** Resolve and validate the inherited set before creating any child records or files. */
+function prepareChildAttachments(
+  parentTask: Task,
+  extraPaths: string[],
+  knownAttachments: TaskAttachment[] = []
+): TaskAttachment[] {
+  const byPath = new Map<string, TaskAttachment>()
+  for (const a of [...parentTask.attachments, ...knownAttachments]) byPath.set(a.path, a)
+
+  const toCopy: TaskAttachment[] = []
+  const seen = new Set<string>()
+  for (const a of parentTask.attachments) {
+    if (!seen.has(a.path)) {
+      seen.add(a.path)
+      toCopy.push(a)
+    }
+  }
+  for (const p of extraPaths) {
+    if (seen.has(p)) continue
+    const att = attachmentFromPath(p, byPath)
+    if (att) {
+      seen.add(p)
+      toCopy.push(att)
+    }
+  }
+
+  if (toCopy.length > MAX_ATTACHMENTS_PER_TASK) {
+    throw new Error(`A task can have at most ${MAX_ATTACHMENTS_PER_TASK} attachments.`)
+  }
+  return toCopy
+}
+
+/** Copy the validated set into an independent folder and forward uncopied external paths. */
+function inheritChildAttachments(
+  childId: string,
+  toCopy: TaskAttachment[],
+  extraPaths: string[]
+): { copied: TaskAttachment[]; uncopiedImages: string[]; uncopiedDocuments: string[] } {
+  const copied = toCopy.length ? copyAttachments(childId, toCopy) : []
+  const copiedNames = new Set(copied.map((c) => basename(c.path)))
+  const uncopiedPaths = [...new Set(extraPaths)].filter((p) => existsSync(p) && !copiedNames.has(basename(p)))
+  const split = splitAttachmentPaths(uncopiedPaths)
+  return { copied, uncopiedImages: split.images, uncopiedDocuments: split.documents }
+}
+
+function partitionTaskAttachments(
+  task: Task,
+  rawFeedbackImages: string[] = [],
+  rawFeedbackDocuments: string[] = []
+): { images: string[]; documents: string[]; feedbackImages: string[]; feedbackDocuments: string[] } {
+  const taskImages = task.attachments.filter(isImageAttachment).map((a) => a.path)
+  const taskDocs = task.attachments.filter((a) => !isImageAttachment(a)).map((a) => a.path)
+  const splitFeedback = splitAttachmentPaths(rawFeedbackImages)
+  const feedbackImages = dedupExisting(splitFeedback.images)
+  const feedbackDocuments = dedupExisting([...splitFeedback.documents, ...rawFeedbackDocuments])
+  return {
+    images: dedupExisting([...taskImages, ...feedbackImages]),
+    documents: dedupExisting([...taskDocs, ...feedbackDocuments]),
+    feedbackImages,
+    feedbackDocuments
+  }
 }
 
 const active = new Map<string, Control>()
@@ -135,15 +246,25 @@ export function cancelTask(taskId: string): void {
  * is resumed with the message); orchestrator and reviewer finish first and the worker gets the
  * message on its next turn. Returns false when the task is not running.
  */
-export function steerTask(taskId: string, text: string, images: string[] = []): boolean {
+export function steerTask(
+  taskId: string,
+  text: string,
+  images: string[] = [],
+  documents: string[] = [],
+  attachments: TaskAttachment[] = []
+): boolean {
   const ctl = active.get(taskId)
   if (!ctl || ctl.cancelled) return false
-  ctl.steering.push({ text, images })
+  const split = splitAttachmentPaths(images)
+  const imgPaths = split.images
+  const docPaths = [...new Set([...split.documents, ...documents])]
+  ctl.steering.push({ text, images: imgPaths, documents: docPaths, attachments })
   const lastRun = repo.listRuns(taskId).at(-1)
+  const totalAttached = imgPaths.length + docPaths.length
   if (lastRun) {
     repo.addRunEvent(lastRun.id, taskId, {
       type: 'system',
-      text: `You (steering): ${text}${images.length ? `\n📎 ${images.length} image(s) attached` : ''}`
+      text: `You (steering): ${text}${totalAttached ? `\n📎 ${totalAttached} attachment(s)` : ''}`
     })
   }
   if (ctl.currentRole === 'worker' && ctl.current) {
@@ -189,6 +310,8 @@ type RunOpts = Omit<AgentRunOptions, 'model' | 'prompt'> & {
   /** The orchestrator plan the run follows; served by the project tools' task_details. */
   planInstructions?: string
   acceptanceCriteria?: string[]
+  /** Absolute paths of attached documents (Markdown, text, PDF) readable via native file tools. */
+  documents?: string[]
 }
 
 /**
@@ -309,6 +432,7 @@ async function runOnce(
     repoDesc,
     planInstructions,
     acceptanceCriteria,
+    documents,
     ...baseAgentOpts
   } = opts
   const agentOpts: Omit<AgentRunOptions, 'model' | 'prompt'> & { prompt?: string } = { ...baseAgentOpts }
@@ -492,19 +616,33 @@ async function runOnce(
     }
 
     const allImages = agentOpts.images ?? []
+    const allDocuments = documents ?? []
     const fingerprints = imageFingerprints(allImages, task.attachments)
+    const mergePaths = (...lists: (string[] | undefined)[]): string[] | undefined => {
+      const merged = [...new Set(lists.flatMap((l) => l ?? []))]
+      return merged.length ? merged : undefined
+    }
+    const prevStartedAt = prevAttempt?.run?.startedAt ?? 0
+    const newlyAttachedTaskDocs = prevAttempt
+      ? task.attachments
+          .filter((a) => !isImageAttachment(a) && existsSync(a.path) && a.createdAt > prevStartedAt && allDocuments.includes(a.path))
+          .map((a) => a.path)
+      : []
+    if (newlyAttachedTaskDocs.length) mode.documents = newlyAttachedTaskDocs
 
     if (role === 'worker') {
       if (compatible) {
         const deltaImages = newImages(allImages, fingerprints, prevAttempt?.metrics?.confirmedImages, task.attachments)
-        agentOpts.readablePaths = allImages.length ? [...allImages] : undefined
+        agentOpts.readablePaths = mergePaths(agentOpts.readablePaths, allImages, allDocuments)
         agentOpts.images = deltaImages
         agentOpts.prompt = promptFor({ ...mode, continuation: true, images: deltaImages })
       } else {
+        agentOpts.readablePaths = mergePaths(agentOpts.readablePaths, allDocuments)
         agentOpts.images = allImages
         agentOpts.prompt = (freshPromptFor ?? promptFor)({ ...mode, fresh: true, images: allImages })
       }
     } else if (role === 'reviewer') {
+      agentOpts.readablePaths = mergePaths(agentOpts.readablePaths, allDocuments)
       if (compatible) {
         agentOpts.prompt = promptFor({ ...mode, continuation: true })
       } else {
@@ -513,6 +651,7 @@ async function runOnce(
         agentOpts.prompt = (freshPromptFor ?? promptFor)({ ...mode, fresh: true })
       }
     } else {
+      agentOpts.readablePaths = mergePaths(agentOpts.readablePaths, allDocuments)
       agentOpts.prompt = promptFor(mode)
     }
 
@@ -631,6 +770,10 @@ export interface StartOptions {
   feedback?: string
   /** Absolute paths of images attached to the human feedback. */
   feedbackImages?: string[]
+  /** Absolute paths of documents (Markdown, text, PDF) attached to the human feedback. */
+  feedbackDocuments?: string[]
+  /** Saved attachment metadata for human follow-up files so task splits preserve original names. */
+  feedbackAttachments?: TaskAttachment[]
   /** Merge main into the worktree and resolve conflicts with the last worker. */
   resolveConflicts?: boolean
   /** Evaluation/test override for T12 bounded reviewer reuse (production defaults to REVIEWER_REUSE_BY_PROVIDER, all false). */
@@ -648,9 +791,12 @@ export function startTask(taskId: string, opts: StartOptions = {}): void {
     // A steering message that arrived as the pipeline ended starts a follow-up instead of being lost.
     if (!ctl.cancelled && ctl.steering.length) {
       const left = ctl.steering
+      const leftAtts = left.flatMap((m) => m.attachments)
       startTask(taskId, {
         feedback: left.map((m) => m.text).join('\n\n'),
-        feedbackImages: left.flatMap((m) => m.images)
+        feedbackImages: left.flatMap((m) => m.images),
+        feedbackDocuments: left.flatMap((m) => m.documents),
+        ...(leftAtts.length ? { feedbackAttachments: leftAtts } : {})
       })
     }
   })
@@ -686,10 +832,14 @@ async function runPipeline(ctl: Control, taskId: string, opts: StartOptions): Pr
       task = repo.getTask(taskId)
     }
 
-    const images = [...task.attachments.map((a) => a.path), ...(opts.feedbackImages ?? [])].filter((p) => existsSync(p))
+    const { images, documents, feedbackImages, feedbackDocuments } = partitionTaskAttachments(
+      task,
+      opts.feedbackImages,
+      opts.feedbackDocuments
+    )
 
     if (task.mode === 'plan') {
-      await runPlanPipeline(ctl, task, project, opts, images)
+      await runPlanPipeline(ctl, task, project, opts, images, documents, feedbackImages, feedbackDocuments)
       return
     }
 
@@ -725,7 +875,7 @@ async function runPipeline(ctl: Control, taskId: string, opts: StartOptions): Pr
         task = repo.updateTask(taskId, { repo: targets.repo })
       } else {
         visibleRepos = targets.kind === 'multi' ? targets.repos : [targets.repo]
-        const result = await dispatchTask(ctl, task, project, visibleRepos, images, opts, previousFailure)
+        const result = await dispatchTask(ctl, task, project, visibleRepos, images, documents, opts, previousFailure, feedbackImages, feedbackDocuments)
         if ('needsInput' in result) {
           finishNeedsInput(taskId, result.needsInput)
           return
@@ -782,13 +932,16 @@ async function runPipeline(ctl: Control, taskId: string, opts: StartOptions): Pr
 
     const previous = lastWorker(taskId, workers)
     // Targeted follow-ups can resume a warm worker; applied work and architectural pivots need planning.
-    const isFollowUp = !!(opts.feedback || opts.feedbackImages?.length) && !opts.resolveConflicts
+    const isFollowUp = !!(opts.feedback || feedbackImages.length || feedbackDocuments.length) && !opts.resolveConflicts
     const questionRole = wasNeedsInput ? repo.listRuns(taskId).at(-1)?.role : undefined
     // Answering a worker's own question is not a new prompt: resume that worker directly.
     const answersWorker = isFollowUp && !!previous && questionRole === 'worker'
     // The orchestrator frames a follow-up only when earlier work exists; an answer to its first-planning question is the whole task.
     const hasEarlierWork = !!previous || wasApplied
-    const feedbackNote = opts.feedback ? `You: ${opts.feedback}${opts.feedbackImages?.length ? `\n📎 ${opts.feedbackImages.length} image(s) attached` : ''}` : undefined
+    const totalFeedbackFiles = feedbackImages.length + feedbackDocuments.length
+    const feedbackNote = opts.feedback
+      ? `You: ${opts.feedback}${totalFeedbackFiles ? `\n📎 ${totalFeedbackFiles} attachment(s)` : ''}`
+      : undefined
     let noteShown = false
     let workerRouteNote: string | undefined
     if (opts.resolveConflicts && !isWorkspace) {
@@ -807,12 +960,12 @@ async function runPipeline(ctl: Control, taskId: string, opts: StartOptions): Pr
     } else if (answersWorker && previous && !dispatched) {
       worker = previous.worker
       sessionId = previous.sessionId
-      workerTurnPromptFor = (m) => humanFeedbackPrompt(task, opts.feedback ?? '', { applied: wasApplied, resumed: !!previous.sessionId && !m.fresh }, opts.feedbackImages, repoCtx, repoDesc, null, m)
+      workerTurnPromptFor = (m) => humanFeedbackPrompt(task, opts.feedback ?? '', { applied: wasApplied, resumed: !!previous.sessionId && !m.fresh }, feedbackImages, repoCtx, repoDesc, null, m, feedbackDocuments)
     } else if (dispatched) {
       orchestratorExecutor = dispatched.executor === 'orchestrator'
       worker = dispatched.executor === 'orchestrator' ? agents.orchestrator : pickWorker(workers, dispatched.tier, dispatched.workerIndex).worker
       reviewEnabled = !task.skipReview && dispatched.review !== false
-      workerTurnPromptFor = (m) => workerPrompt(task, dispatched, opts.feedback, opts.feedbackImages, repoCtx, repoDesc, m)
+      workerTurnPromptFor = (m) => workerPrompt(task, dispatched, opts.feedback, feedbackImages, repoCtx, repoDesc, m, feedbackDocuments)
       imageRequests = dispatched.images
       planInstructions = dispatched.instructions
       planCriteria = dispatched.acceptanceCriteria ?? []
@@ -822,20 +975,20 @@ async function runPipeline(ctl: Control, taskId: string, opts: StartOptions): Pr
     } else if (opts.workerIndex !== undefined && !isFollowUp && workers[opts.workerIndex]) {
       manualWorker = true
       worker = workers[opts.workerIndex]
-      workerTurnPromptFor = (m) => workerPrompt(task, null, opts.feedback, opts.feedbackImages, repoCtx, repoDesc, m)
+      workerTurnPromptFor = (m) => workerPrompt(task, null, opts.feedback, feedbackImages, repoCtx, repoDesc, m, feedbackDocuments)
       imageRequests = parseImageRequests(opts.imageRequests)
     } else if (task.direct && !isFollowUp && !dispatched) {
       worker = pickWorker(workers, 'light').worker
-      workerTurnPromptFor = (m) => workerPrompt(task, null, opts.feedback, opts.feedbackImages, repoCtx, repoDesc, m)
+      workerTurnPromptFor = (m) => workerPrompt(task, null, opts.feedback, feedbackImages, repoCtx, repoDesc, m, feedbackDocuments)
       workerRouteNote = `Direct: orchestrator skipped · light → ${label(worker)}`
-    } else if (isFollowUp && previous?.sessionId && !wasApplied && questionRole !== 'orchestrator' && followUpRoute(opts.feedback ?? '', opts.feedbackImages?.length ?? 0) === 'resume') {
+    } else if (isFollowUp && previous?.sessionId && !wasApplied && questionRole !== 'orchestrator' && followUpRoute(opts.feedback ?? '', feedbackImages.length + feedbackDocuments.length) === 'resume') {
       worker = previous.worker
       sessionId = previous.sessionId
-      workerTurnPromptFor = (m) => humanFeedbackPrompt(task, opts.feedback ?? '', { applied: false, resumed: !m.fresh }, opts.feedbackImages, repoCtx, repoDesc, null, m)
+      workerTurnPromptFor = (m) => humanFeedbackPrompt(task, opts.feedback ?? '', { applied: false, resumed: !m.fresh }, feedbackImages, repoCtx, repoDesc, null, m, feedbackDocuments)
       workerRouteNote = `Follow-up sent to warm session · ${label(worker)} (orchestrator skipped)`
     } else {
       const orchPromptFor = (m: PromptMode) =>
-        orchestratorPrompt(task, workers, opts.feedback, opts.feedbackImages, repoDesc, isFollowUp && hasEarlierWork ? { applied: wasApplied } : undefined, m)
+        orchestratorPrompt(task, workers, opts.feedback, feedbackImages, repoDesc, isFollowUp && hasEarlierWork ? { applied: wasApplied } : undefined, m, feedbackDocuments)
       const { res } = await runAgent(ctl, task, 'orchestrator', agents.orchestrator, {
         cwd,
         promptKind: 'orchestrator',
@@ -846,6 +999,7 @@ async function runPipeline(ctl: Control, taskId: string, opts: StartOptions): Pr
         systemAppendFor: (a, m) => instructionsFor(a, m, false),
         webSearch: true,
         images,
+        documents,
         repoCtx,
         repoDesc,
         note: isFollowUp ? feedbackNote : undefined,
@@ -872,9 +1026,9 @@ async function runPipeline(ctl: Control, taskId: string, opts: StartOptions): Pr
         // Reuse only a writable worker session; planning sessions retain read-only context.
         if (previous.sessionId && agentKey(previous.worker) === agentKey(worker)) sessionId = previous.sessionId
         const resumed = !!sessionId
-        workerTurnPromptFor = (m) => humanFeedbackPrompt(task, opts.feedback ?? '', { applied: wasApplied, resumed: resumed && !m.fresh }, opts.feedbackImages, repoCtx, repoDesc, plan, m)
+        workerTurnPromptFor = (m) => humanFeedbackPrompt(task, opts.feedback ?? '', { applied: wasApplied, resumed: resumed && !m.fresh }, feedbackImages, repoCtx, repoDesc, plan, m, feedbackDocuments)
       } else {
-        workerTurnPromptFor = (m) => workerPrompt(task, plan, opts.feedback, opts.feedbackImages, repoCtx, repoDesc, m)
+        workerTurnPromptFor = (m) => workerPrompt(task, plan, opts.feedback, feedbackImages, repoCtx, repoDesc, m, feedbackDocuments)
       }
       imageRequests = plan.images
       planInstructions = plan.instructions
@@ -889,13 +1043,29 @@ async function runPipeline(ctl: Control, taskId: string, opts: StartOptions): Pr
       generatedSuffix = await generateImages(ctl, task, agents.imageGenerator, cwd, imageRequests, repoCtx, (a, m) => instructionsFor(a, m, true), wantTools)
     }
 
-    const takeSteering = (): SteeringMessage[] => {
+    const steeredImages: string[] = []
+    const steeredDocuments: string[] = []
+    const laterSteeredImages: string[] = []
+    const laterSteeredDocuments: string[] = []
+    const pushUnique = (target: string[], paths: string[]) => {
+      for (const p of paths) if (existsSync(p) && !target.includes(p)) target.push(p)
+    }
+    const takeSteering = (isInitial = false): SteeringMessage[] => {
       const msgs = ctl.steering.splice(0)
-      images.push(...msgs.flatMap((m) => m.images).filter((p) => existsSync(p)))
+      const imgs = msgs.flatMap((m) => m.images)
+      const docs = msgs.flatMap((m) => m.documents)
+      pushUnique(images, imgs)
+      pushUnique(documents, docs)
+      pushUnique(steeredImages, imgs)
+      pushUnique(steeredDocuments, docs)
+      if (!isInitial) {
+        pushUnique(laterSteeredImages, imgs)
+        pushUnique(laterSteeredDocuments, docs)
+      }
       return msgs
     }
     // Guidance sent during planning or image generation goes into the first worker prompt.
-    const initialSteeringMsgs = ctl.steering.length ? takeSteering() : []
+    const initialSteeringMsgs = ctl.steering.length ? takeSteering(true) : []
     const initialSteering = initialSteeringMsgs.length ? `\n\n${steeringPrompt(initialSteeringMsgs)}` : ''
     const firstTurnFor = workerTurnPromptFor
     workerTurnPromptFor = (m) => `${firstTurnFor(m)}${generatedSuffix}${initialSteering}`
@@ -911,10 +1081,11 @@ async function runPipeline(ctl: Control, taskId: string, opts: StartOptions): Pr
         task,
         planInstructions ? { tier: 'standard', workerIndex: 0, review: true, executor: 'worker', summary: '', instructions: planInstructions, acceptanceCriteria: planCriteria, verificationCommands: planVerification, targetFiles: planTargets, referenceFiles: planRefs, images: [], question: '' } : null,
         opts.feedback,
-        opts.feedbackImages,
+        [...feedbackImages, ...laterSteeredImages],
         repoCtx,
         repoDesc,
-        m
+        m,
+        [...feedbackDocuments, ...laterSteeredDocuments]
       )}${generatedSuffix}${initialSteering}`
 
     let previousReview: ReviewContext | undefined
@@ -944,6 +1115,7 @@ async function runPipeline(ctl: Control, taskId: string, opts: StartOptions): Pr
         systemAppendFor: (a, m) => instructionsFor(a, m, false),
         webSearch: true,
         images,
+        documents,
         planInstructions,
         resumeSessionId: sessionId,
         repoCtx,
@@ -1030,7 +1202,7 @@ async function runPipeline(ctl: Control, taskId: string, opts: StartOptions): Pr
           verifyRetries++
           workerIsVerificationRetry = true
           workerIsBootstrap = false
-          workerTurnPromptFor = (m) => verificationFailurePrompt(failed, m.continuation ? m.images : undefined)
+          workerTurnPromptFor = (m) => verificationFailurePrompt(failed, m.continuation ? m.images : undefined, m.continuation ? m.documents : undefined)
           continue
         }
       }
@@ -1086,7 +1258,7 @@ async function runPipeline(ctl: Control, taskId: string, opts: StartOptions): Pr
           workerReport,
           opts.feedback,
           wasApplied,
-          opts.feedbackImages,
+          [...feedbackImages, ...steeredImages],
           repoCtx,
           repoDesc,
           m,
@@ -1099,7 +1271,8 @@ async function runPipeline(ctl: Control, taskId: string, opts: StartOptions): Pr
             changedFiles: isWorkspace
               ? changedFiles?.map((path) => ({ path }))
               : captured?.files.map((f) => ({ path: f.path, insertions: f.insertions, deletions: f.deletions, binary: f.binary }))
-          }
+          },
+          [...feedbackDocuments, ...steeredDocuments]
         )
       }
       const fixReviewFor = (m: PromptMode) =>
@@ -1111,6 +1284,7 @@ async function runPipeline(ctl: Control, taskId: string, opts: StartOptions): Pr
               acceptanceCriteria: planCriteria,
               verificationCommands: verificationResults,
               outstandingFindings: findings,
+              documents,
               delivery: m.review ?? (fixInline?.inline ? fixInline.patch : '')
             })
           : freshReviewFor(m)
@@ -1130,6 +1304,7 @@ async function runPipeline(ctl: Control, taskId: string, opts: StartOptions): Pr
         reviewRange: selectedRange,
         resumeSessionId: tryReuseReviewer ? lastReviewer!.sessionId : null,
         images,
+        documents,
         planInstructions,
         acceptanceCriteria: planCriteria,
         repoCtx,
@@ -1196,9 +1371,9 @@ async function runPipeline(ctl: Control, taskId: string, opts: StartOptions): Pr
           type: 'system',
           text: `Escalating worker: ${escalated.from} → ${escalated.to} · ${label(worker)} (after ${fixesCompleted} failed fix round(s)${repeated ? `, ${repeated} repeated finding(s)` : ''})`
         })
-        workerTurnPromptFor = (m) => escalationFixPrompt(review, packet, m.continuation ? (m.images ?? []) : [])
+        workerTurnPromptFor = (m) => escalationFixPrompt(review, packet, m.continuation ? (m.images ?? []) : [], m.continuation ? (m.documents ?? []) : [])
       } else {
-        workerTurnPromptFor = (m) => fixPrompt(review, m.continuation ? (m.images ?? []) : [])
+        workerTurnPromptFor = (m) => fixPrompt(review, m.continuation ? (m.images ?? []) : [], m.continuation ? (m.documents ?? []) : [])
       }
       findingsHistory.push(review.comments)
     }
@@ -1219,7 +1394,16 @@ async function runPipeline(ctl: Control, taskId: string, opts: StartOptions): Pr
 }
 
 /** Planning stays in the project folder and never enters the implementation pipeline. */
-async function runPlanPipeline(ctl: Control, task: Task, project: Project, opts: StartOptions, images: string[]): Promise<void> {
+async function runPlanPipeline(
+  ctl: Control,
+  task: Task,
+  project: Project,
+  opts: StartOptions,
+  images: string[],
+  documents: string[],
+  feedbackImages: string[],
+  feedbackDocuments: string[]
+): Promise<void> {
   const ctx = await loadProjectContext(project.path, { withRepos: true, scanDepth: repoScanDepth(project.settings) })
   const repos = (ctx.repos ?? []).filter((path) => !(project.settings.hiddenRepos ?? []).includes(path))
   const wantTools = projectToolsEnabled(project)
@@ -1233,17 +1417,20 @@ async function runPlanPipeline(ctl: Control, task: Task, project: Project, opts:
   }
   const revising = existingPlan !== undefined
   let feedback = opts.feedback
-  let feedbackImages = opts.feedbackImages ?? []
   let planner = project.settings.agents.orchestrator
+  const steeredAttachments: TaskAttachment[] = []
   for (;;) {
     const steering = ctl.steering.splice(0)
     if (steering.length) {
       feedback = [feedback, ...steering.map((m) => m.text)].filter(Boolean).join('\n\n')
       feedbackImages = [...feedbackImages, ...steering.flatMap((m) => m.images)]
-      images.push(...steering.flatMap((m) => m.images).filter((p) => existsSync(p)))
+      feedbackDocuments = [...feedbackDocuments, ...steering.flatMap((m) => m.documents)]
+      images.push(...steering.flatMap((m) => m.images).filter((p) => existsSync(p) && !images.includes(p)))
+      documents.push(...steering.flatMap((m) => m.documents).filter((p) => existsSync(p) && !documents.includes(p)))
+      steeredAttachments.push(...steering.flatMap((m) => m.attachments))
     }
     const planPromptFor = (m: PromptMode) =>
-      planPrompt(task, { repos, repoDescriptions: project.settings.repoDescriptions, existingPlan, documentPath: task.documentPath, revising, createdTasks: repo.listTasks(task.projectId).filter((t) => t.parentId === task.id).map((t) => t.title), feedback, feedbackImages, tools: !!m.tools })
+      planPrompt(task, { repos, repoDescriptions: project.settings.repoDescriptions, existingPlan, documentPath: task.documentPath, revising, createdTasks: repo.listTasks(task.projectId).filter((t) => t.parentId === task.id).map((t) => t.title), feedback, feedbackImages, feedbackDocuments, tools: !!m.tools })
     const ran = await runAgent(ctl, task, 'orchestrator', planner, {
       cwd: project.path,
       promptKind: 'planner',
@@ -1253,6 +1440,7 @@ async function runPlanPipeline(ctl: Control, task: Task, project: Project, opts:
       freshPromptFor: planPromptFor,
       systemAppendFor: instructionsFor,
       images,
+      documents,
       readOnly: true,
       webSearch: true,
       note: feedback ? `You: ${feedback}` : undefined
@@ -1272,6 +1460,10 @@ async function runPlanPipeline(ctl: Control, task: Task, project: Project, opts:
     }
     if (ctl.cancelled) throw new CancelledError()
     const requests = extractTaskRequests(ran.res.finalText)
+    const parentExtraPaths = [...feedbackImages, ...feedbackDocuments]
+    const inherited = requests.tasks?.length
+      ? prepareChildAttachments(task, parentExtraPaths, [...(opts.feedbackAttachments ?? []), ...steeredAttachments])
+      : []
     const documentPath = savePlan(project, task, requests.markdown)
     if (ctl.cancelled) throw new CancelledError()
     const targets = requests.tasks?.length
@@ -1290,6 +1482,12 @@ async function runPlanPipeline(ctl: Control, task: Task, project: Project, opts:
         return { title: t.title, description: t.description, projectId: task.projectId, mode: 'implement' as const, parentId: task.id, dispatchPlan }
       }))
       : []
+    if (created.length) {
+      for (const c of created) {
+        const { copied } = inheritChildAttachments(c.id, inherited, parentExtraPaths)
+        if (copied.length) repo.updateTask(c.id, { attachments: copied })
+      }
+    }
     const text = `Plan saved to ${documentPath}${created.length ? ` · Created ${created.length} task${created.length === 1 ? '' : 's'}` : ''}`
     repo.updateTask(task.id, { documentPath, column: 'done', runState: 'idle', statusText: text })
     const runId = repo.listRuns(task.id).at(-1)!.id
@@ -1314,13 +1512,16 @@ async function dispatchTask(
   project: Project,
   repos: string[],
   images: string[],
+  documents: string[],
   opts: StartOptions,
-  previousFailure: string | null
+  previousFailure: string | null,
+  feedbackImages: string[],
+  feedbackDocuments: string[]
 ): Promise<{ needsInput: string } | { split: true } | { split: false; task: Task; plan: OrchestratorPlan; created: boolean }> {
   const { agents } = project.settings
   const workers = resolveWorkers(agents.workers)
   let plan = task.dispatchPlan
-  if (plan && (opts.feedback?.trim() || opts.feedbackImages?.length)) {
+  if (plan && (opts.feedback?.trim() || feedbackImages.length || feedbackDocuments.length)) {
     repo.updateTask(task.id, { dispatchPlan: null })
     plan = null
   }
@@ -1331,7 +1532,7 @@ async function dispatchTask(
       mode.tools ? toolsInstructions(rootCtx.isGitRepo, { includeContract: false }) : projectInstructions(a.provider, rootCtx, project.path)
     const overviews = await describeRepos(project.path, repos)
     const dispatchPromptFor = (m: PromptMode) =>
-      dispatchPrompt(task, overviews, workers, [previousFailure, opts.feedback].filter(Boolean).join('\n\n'), opts.feedbackImages, project.settings.repoDescriptions, m)
+      dispatchPrompt(task, overviews, workers, [previousFailure, opts.feedback].filter(Boolean).join('\n\n'), feedbackImages, project.settings.repoDescriptions, m, feedbackDocuments)
     setStatus(task.id, `Orchestrator · ${label(agents.orchestrator)} is choosing repositories…`)
     const { res } = await runAgent(ctl, task, 'orchestrator', agents.orchestrator, {
       cwd: project.path,
@@ -1342,6 +1543,7 @@ async function dispatchTask(
       freshPromptFor: dispatchPromptFor,
       systemAppendFor: instructionsFor,
       images,
+      documents,
       webSearch: true,
       jsonSchema: dispatchSchema(),
       readOnly: true
@@ -1407,12 +1609,27 @@ async function dispatchTask(
       dispatchPlan: { summary: a.summary, assignments: [{ ...a, newRepo: false, instructions: '', targetFiles: [], referenceFiles: [] }], question: '' }
     }
   })
+  const steered = ctl.steering.splice(0)
+  const extraPaths = [
+    ...feedbackImages,
+    ...feedbackDocuments,
+    ...steered.flatMap((m) => [...m.images, ...m.documents])
+  ]
+  const knownAtts = [...(opts.feedbackAttachments ?? []), ...steered.flatMap((m) => m.attachments)]
+  const inherited = prepareChildAttachments(task, extraPaths, knownAtts)
   const children = repo.splitTask(task.id, inputs, `Split into ${inputs.length} repository tasks: ${plan.assignments.map((a) => `${a.repo}${a.newRepo ? ' (new)' : ''}`).join(', ')}`.slice(0, 300))
   note(`Plan: ${plan.summary}\nSplit into ${children.length} tasks, one per repository:\n${lines.join('\n')}`)
+  const steeredText = steered.map((m) => m.text).filter(Boolean).join('\n\n')
   // The workers run side by side, each in its own repo worktree.
   for (const c of children) {
-    if (task.attachments.length) repo.updateTask(c.id, { attachments: copyAttachments(c.id, task.attachments) })
-    startTask(c.id)
+    const { copied, uncopiedImages, uncopiedDocuments } = inheritChildAttachments(c.id, inherited, extraPaths)
+    if (copied.length) repo.updateTask(c.id, { attachments: copied })
+    const childOpts: StartOptions = {
+      ...(steeredText ? { feedback: steeredText } : {}),
+      ...(uncopiedImages.length ? { feedbackImages: uncopiedImages } : {}),
+      ...(uncopiedDocuments.length ? { feedbackDocuments: uncopiedDocuments } : {})
+    }
+    startTask(c.id, Object.keys(childOpts).length ? childOpts : undefined)
   }
   return { split: true }
 }
