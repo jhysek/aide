@@ -1203,11 +1203,17 @@ async function runPipeline(ctl: Control, taskId: string, opts: StartOptions): Pr
       findingsHistory.push(review.comments)
     }
   } catch (e) {
+    // The task may have been deleted while the pipeline was running; there is nothing left to update then.
+    const settle = (patch: Parameters<typeof repo.updateTask>[1]) => {
+      try { repo.updateTask(taskId, patch) } catch (error) {
+        if (!(error instanceof Error && error.message === `Task ${taskId} not found`)) throw error
+      }
+    }
     if (e instanceof CancelledError || ctl.cancelled) {
-      repo.updateTask(taskId, { runState: 'idle', statusText: 'Stopped' })
+      settle({ runState: 'idle', statusText: 'Stopped' })
     } else {
       const message = e instanceof Error ? e.message : String(e)
-      repo.updateTask(taskId, { runState: 'failed', statusText: message.slice(0, 1000) })
+      settle({ runState: 'failed', statusText: message.slice(0, 1000) })
     }
   }
 }

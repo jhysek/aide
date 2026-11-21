@@ -5,6 +5,7 @@ import { toast } from 'sonner'
 import type { AgentConfig, ChatMessage, Project } from '@shared/types'
 import { Button } from '@/components/ui'
 import { FileMentionTextarea } from '@/components/FileMentionTextarea'
+import { Markdown } from '@/components/Markdown'
 import { ModelPicker } from '@/components/ModelPicker'
 import { useStore } from '@/store/useStore'
 import { cn } from '@/lib/cn'
@@ -136,7 +137,9 @@ function Message({ message, openTask }: { message: ChatMessage; openTask: (id: s
         {!user && <span>{message.provider} · {message.model}</span>}
         <time className="ml-auto" dateTime={new Date(message.createdAt).toISOString()}>{new Date(message.createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</time>
       </div>
-      {message.content && <Answer content={message.content} />}
+      {message.content && (user ?
+        <div className="selectable whitespace-pre-wrap break-words text-[13px] leading-relaxed">{message.content}</div> :
+        <Markdown className="markdown-compact selectable break-words">{message.content}</Markdown>)}
       {!user && message.status === 'running' && <div role="status" className="flex items-center gap-2 text-[12px] text-muted">
         <LoaderCircle size={13} className="shrink-0 animate-spin" /> <span className="min-w-0 break-words">{message.activity.at(-1)?.text || 'Starting agent…'}</span>
       </div>}
@@ -158,23 +161,4 @@ function Message({ message, openTask }: { message: ChatMessage; openTask: (id: s
       </div>}
     </article>
   )
-}
-
-/** Render text and fenced code as React text nodes; never inject model HTML. */
-function Answer({ content }: { content: string }) {
-  return <div className="selectable space-y-2 text-[13px] leading-relaxed break-words">
-    {content.split(/(```[\s\S]*?```)/g).map((part, i) => part.startsWith('```') && part.endsWith('```') && part.length >= 6 ?
-      <pre key={i} className="overflow-x-auto rounded-lg border border-line bg-black/30 p-3 font-mono text-[12px]"><code>{part.slice(3, -3).replace(/^[\w+-]*\n/, '')}</code></pre> :
-      <div key={i} className="whitespace-pre-wrap"><Inline text={part} /></div>)}
-  </div>
-}
-
-function Inline({ text }: { text: string }) {
-  return text.split(/(`[^`\n]+`|\*\*[^*\n]+\*\*|\[[^\]\n]+\]\(https?:\/\/[^\s)]+\)|https?:\/\/[^\s<>]+)/g).map((part, i) => {
-    if (part.startsWith('`') && part.endsWith('`') && part.length > 2) return <code key={i} className="rounded bg-white/[0.07] px-1 font-mono text-[12px]">{part.slice(1, -1)}</code>
-    if (part.startsWith('**') && part.endsWith('**') && part.length > 4) return <strong key={i}>{part.slice(2, -2)}</strong>
-    const link = part.match(/^\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)$/)
-    if (link || /^https?:\/\//.test(part)) return <a key={i} href={link ? link[2] : part} target="_blank" rel="noreferrer" className="text-accent underline">{link ? link[1] : part}</a>
-    return part
-  })
 }
