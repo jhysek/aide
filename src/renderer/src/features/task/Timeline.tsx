@@ -5,8 +5,10 @@ import { AlertCircle, Brain, ChevronRight, CircleCheck, CircleX, Info, Loader2, 
 import { cn } from '@/lib/cn'
 import { duration } from '@/lib/format'
 import { AgentChip } from '@/components/ui'
+import { Markdown } from '@/components/Markdown'
 import { useStore } from '@/store/useStore'
 import type { AgentEvent, AgentRole, Run } from '@shared/types'
+import { groupTimelineEvents } from './timelineEvents'
 
 export const ROLE_TITLE: Record<AgentRole, string> = {
   orchestrator: 'Orchestrator',
@@ -72,7 +74,7 @@ export function Timeline({ taskId }: { taskId: string }) {
               </span>
             </div>
             <div className="mt-2 space-y-1.5">
-              {(events[run.id] ?? []).map((ev) => (
+              {groupTimelineEvents(events[run.id] ?? [], run.provider).map((ev) => (
                 <EventRow key={ev.id} event={ev.event} />
               ))}
             </div>
@@ -84,37 +86,15 @@ export function Timeline({ taskId }: { taskId: string }) {
   )
 }
 
-/** Minimal inline markdown: `code` and **bold**, enough for agent summaries. */
-function Inline({ text }: { text: string }) {
-  const parts = text.split(/(`[^`\n]+`|\*\*[^*\n]+\*\*)/g)
-  return (
-    <>
-      {parts.map((p, i) =>
-        p.startsWith('`') && p.endsWith('`') && p.length > 2 ? (
-          <code key={i} className="rounded bg-white/[0.07] px-1 py-px font-mono text-[11.5px] text-[#d8d2ff]">
-            {p.slice(1, -1)}
-          </code>
-        ) : p.startsWith('**') && p.endsWith('**') && p.length > 4 ? (
-          <strong key={i} className="font-semibold text-fg">
-            {p.slice(2, -2)}
-          </strong>
-        ) : (
-          p
-        )
-      )}
-    </>
-  )
-}
-
 function EventRow({ event }: { event: AgentEvent }) {
   const [open, setOpen] = useState(false)
   switch (event.type) {
     case 'text':
       return (
-        <div className="selectable flex gap-2 text-[12.5px] leading-relaxed whitespace-pre-wrap text-fg/90">
+        <div className="selectable flex gap-2 text-[12.5px] leading-relaxed text-fg/90">
           <MessageSquare size={12} className="mt-1 shrink-0 text-muted" />
-          <div className="min-w-0">
-            <Inline text={event.text} />
+          <div className="min-w-0 flex-1">
+            <Markdown className="markdown-compact break-words">{event.text}</Markdown>
           </div>
         </div>
       )
