@@ -16,6 +16,7 @@ import { withRepositoryLock, withTaskLock } from './taskLock'
 import { ServiceError } from './errors'
 import { killTerminal } from '../terminal/ptyManager'
 import { repoRoot } from '../git/repos'
+import type { ChatApprovalAction } from '@shared/types'
 
 /** The git repo a task works in (its project folder for tasks that never ran). */
 function taskRepo(task: Pick<Task, 'projectId' | 'repo'>): string {
@@ -321,19 +322,37 @@ export function assertRunInTask(runId: string, taskId: string) {
   return run
 }
 
-function serialized<A extends [string, ...any[]], R>(fn: (...args: A) => R, writesMain = false) {
+function serialized<A extends [string, ...any[]], R>(fn: (...args: A) => R, writesMain = false, validate?: () => Promise<void>) {
   return (...args: A): Promise<Awaited<R>> => withTaskLock(args[0], () => {
     authorizeOperation()
-    const run = () => {
+    const run = async () => {
       authorizeOperation()
       // Recheck after every lock: the device, project or task may have changed.
       repo.getProject(repo.getTask(args[0]).projectId)
+      if (validate) {
+        await validate()
+        authorizeOperation()
+      }
       return fn(...args)
     }
-    return writesMain && repo.getTask(args[0]).mode !== 'plan' && repo.getTask(args[0]).repo !== WORKSPACE_TARGET
-      ? withRepositoryLock(taskRepo(repo.getTask(args[0])), run)
+    const task = repo.getTask(args[0])
+    return writesMain && task.mode !== 'plan' && task.repo !== WORKSPACE_TARGET && (task.branch || task.worktreePath)
+      ? withRepositoryLock(taskRepo(task), run)
       : run()
   })
+}
+
+/** Do not call the serialized public methods from this lock. */
+export function executeTaskApproval(action: Extract<ChatApprovalAction, { taskId: string }>, validate: () => Promise<void>) {
+  const run = (_id: string) => {
+    switch (action.kind) {
+      case 'task_apply': return operations.apply(action.taskId, { stash: action.stash })
+      case 'task_copy_to_main': return operations.copyToMain(action.taskId, { stash: action.stash })
+      case 'task_discard': return operations.discard(action.taskId)
+      case 'task_remove': return operations.remove(action.taskId)
+    }
+  }
+  return serialized(run, true, validate)(action.taskId)
 }
 
 export const tasks = {

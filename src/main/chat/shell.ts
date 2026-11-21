@@ -1,0 +1,115 @@
+import { spawn } from 'node:child_process'
+import { StringDecoder } from 'node:string_decoder'
+import { platform } from 'node:os'
+import { relative } from 'node:path'
+import { terminalEnv } from '../env'
+import { canonicalPath, projectPath } from '../git/paths'
+
+export interface ShellResult {
+  ok: boolean
+  exitCode: number | null
+  output: string
+  timedOut: boolean
+}
+
+/** Retain complete UTF-8 characters in a byte-bounded tail. */
+export function outputTail(value: string | Buffer, limit = 64 * 1024): string {
+  const bytes = Buffer.isBuffer(value) ? value : Buffer.from(value)
+  let start = Math.max(0, bytes.length - limit)
+  while (start < bytes.length && (bytes[start] & 0xc0) === 0x80) start++
+  return bytes.subarray(start).toString('utf8')
+}
+
+/** timeoutSec=0 is reserved for the existing, unlimited deploy API. */
+export function runShell(cwd: string, command: string, timeoutSec: number, onOutput?: (chunk: string) => void): Promise<ShellResult> {
+  return runShellProcess(cwd, process.env.SHELL || '/bin/zsh', ['-c', command], timeoutSec, onOutput)
+}
+
+/** Approved commands must never fall back to an unrestricted shell. */
+export function runProjectShell(projectRoot: string, cwd: string, command: string, timeoutSec: number, onOutput?: (chunk: string) => void): Promise<ShellResult> {
+  const root = canonicalPath(projectRoot)
+  const scopedCwd = canonicalPath(projectPath(root, relative(root, canonicalPath(cwd)) || '.'))
+  if (platform() !== 'darwin') {
+    return Promise.resolve({ ok: false, exitCode: null, output: 'Project write sandbox is unavailable; command was not executed.', timedOut: false })
+  }
+  // Default deny also blocks IPC/network delegation to an unsandboxed writer.
+  // Descendants inherit the policy; symlinks are checked by the kernel. No
+  // global temporary directory is writable, and sandbox startup errors fail closed.
+  const profile = `(version 1)
+(deny default)
+(allow file-read* process-exec process-fork sysctl-read)
+(allow signal (target same-sandbox))
+(allow file-write* (subpath ${JSON.stringify(root)}))`
+  return runShellProcess(scopedCwd, '/usr/bin/sandbox-exec', ['-p', profile, process.env.SHELL || '/bin/zsh', '-c', command], timeoutSec, onOutput)
+}
+
+function runShellProcess(cwd: string, executable: string, args: string[], timeoutSec: number, onOutput?: (chunk: string) => void): Promise<ShellResult> {
+  if (!Number.isFinite(timeoutSec) || timeoutSec < 0) throw new Error('Invalid shell timeout')
+  return new Promise((resolve) => {
+    const child = spawn(executable, args, {
+      cwd, env: terminalEnv(), detached: true, stdio: ['ignore', 'pipe', 'pipe']
+    })
+    const limit = 1024 * 1024
+    const chunks: Buffer[] = []
+    let size = 0
+    let truncated = false
+    let timedOut = false
+    let spawnError: Error | undefined
+    let killTimer: ReturnType<typeof setTimeout> | undefined
+    let settled = false
+    const signalGroup = (signal: NodeJS.Signals) => {
+      if (!child.pid) return
+      try { process.kill(-child.pid, signal) } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ESRCH') child.kill(signal)
+      }
+    }
+    const timer = timeoutSec > 0 ? setTimeout(() => {
+      timedOut = true
+      signalGroup('SIGTERM')
+      // Keep this timer even when the shell exits: descendants can ignore TERM
+      // and close their pipes while remaining in the process group.
+      killTimer = setTimeout(finish, 250)
+    }, timeoutSec * 1000) : undefined
+    const retain = (text: string) => {
+      if (!text || settled) return
+      const chunk = Buffer.from(text)
+      chunks.push(chunk)
+      size += chunk.length
+      while (size > limit) {
+        const first = chunks.shift()!
+        const excess = Math.min(first.length, size - limit)
+        if (excess < first.length) chunks.unshift(first.subarray(excess))
+        size -= excess
+        truncated = true
+      }
+      onOutput?.(text)
+    }
+    const stream = (s: NodeJS.ReadableStream) => {
+      const decoder = new StringDecoder('utf8')
+      s.on('data', (chunk: Buffer) => retain(decoder.write(chunk)))
+      s.on('end', () => retain(decoder.end()))
+    }
+    stream(child.stdout)
+    stream(child.stderr)
+    const finish = () => {
+      if (settled) return
+      // A shell can exit while background children keep writing with their
+      // output pipes closed. Kill the remaining group before releasing callers,
+      // including on a successful exit and for unlimited deploy commands.
+      signalGroup('SIGKILL')
+      settled = true
+      clearTimeout(timer)
+      clearTimeout(killTimer)
+      const error = spawnError?.message ?? (timedOut ? `Command timed out after ${timeoutSec} seconds.`
+        : child.signalCode ? `Command terminated by signal ${child.signalCode}.`
+          : child.exitCode !== 0 ? `Command exited with code ${child.exitCode}.` : '')
+      resolve({
+        ok: !spawnError && !timedOut && child.exitCode === 0 && !child.signalCode,
+        exitCode: spawnError ? null : child.exitCode, timedOut,
+        output: [truncated ? 'Earlier output truncated.' : '', outputTail(Buffer.concat(chunks), limit).trim(), error].filter(Boolean).join('\n')
+      })
+    }
+    child.on('error', (error) => { spawnError = error; finish() })
+    child.on('close', () => { if (!timedOut) finish() })
+  })
+}

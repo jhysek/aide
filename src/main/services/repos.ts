@@ -8,6 +8,10 @@ import { emit } from '../events'
 import * as repo from '../repo'
 import * as gitRepos from '../git/repos'
 import { MAX_REPO_SCAN_DEPTH, repoScanDepth } from '@shared/types'
+import type { ChatApprovalAction } from '@shared/types'
+import { canonicalPath } from '../git/paths'
+import { withRepositoryLock } from './taskLock'
+import { authorizeOperation } from './operationContext'
 
 /** Resolve only repositories registered on the project. */
 export function resolveRepo(projectId: string, repoPath: string) {
@@ -59,6 +63,40 @@ export function assertRepoFile(projectId: string, repoPath: string, file?: strin
   }
 }
 
+async function repositoryOperation<T>(projectId: string, p: string, validate: () => Promise<void> | void, run: (r: ReturnType<typeof resolveRepo>) => Promise<T>): Promise<T> {
+  const lockedPath = canonicalPath(resolveRepo(projectId, p).abs)
+  return withRepositoryLock(lockedPath, async () => {
+    authorizeOperation()
+    const r = resolveRepo(projectId, p)
+    if (canonicalPath(r.abs) !== lockedPath) throw new Error('Repository binding changed')
+    await validate()
+    authorizeOperation()
+    return run(r)
+  })
+}
+
+/** Internal entry: validation and side effect share the public service lock. */
+export function executeRepoApproval(projectId: string, action: Extract<ChatApprovalAction, { repo: string }>, validate: () => Promise<void>) {
+  return repositoryOperation(projectId, action.repo, validate, async (r) => {
+    switch (action.kind) {
+      case 'repo_commit': {
+        for (const file of action.files) assertRepoFile(projectId, action.repo, file)
+        const { git } = await import('../git/worktrees')
+        const hasForeignStaged = async () => (await git(r.abs, ['diff', '--cached', '--no-renames', '--name-only', '-z'])).split('\0')
+          .filter(Boolean).some((file) => !action.files.includes(file))
+        if (await hasForeignStaged()) return { ok: false, message: 'Other staged paths are not included in this approval.' }
+        await git(r.abs, ['--literal-pathspecs', 'add', '-A', '--', ...action.files])
+        if (await hasForeignStaged()) return { ok: false, message: 'Other staged paths are not included in this approval.' }
+        return gitRepos.commit(r.abs, action.message)
+      }
+      case 'repo_push': return gitRepos.push(r.abs)
+      case 'repo_deploy': return gitRepos.deploy(projectId, action.repo, r.abs,
+        getDeployCommand(repo.getProject(projectId).settings.deployCommands, action.repo),
+        (data) => emit.deployOutput(projectId, action.repo, data))
+    }
+  })
+}
+
 export const repos: Service<AideApi['repos']> = {
   list: (projectId: string) => {
     const project = repo.getProject(projectId)
@@ -92,15 +130,15 @@ export const repos: Service<AideApi['repos']> = {
     return gitRepos.fileDiff(resolveRepo(projectId, p).abs, opts ?? {})
   },
   stage: (projectId: string, p: string, files) => {
-    const r = resolveRepo(projectId, p)
-    return gitRepos.stage(r.abs, files, r.nested)
+    return repositoryOperation(projectId, p, () => {}, (r) => gitRepos.stage(r.abs, files, r.nested))
   },
-  unstage: (projectId: string, p: string, files) => gitRepos.unstage(resolveRepo(projectId, p).abs, files),
-  commit: (projectId: string, p: string, message: string) => gitRepos.commit(resolveRepo(projectId, p).abs, message),
-  push: (projectId: string, p: string) => gitRepos.push(resolveRepo(projectId, p).abs),
+  unstage: (projectId: string, p: string, files) => repositoryOperation(projectId, p, () => {}, (r) => gitRepos.unstage(r.abs, files)),
+  commit: (projectId: string, p: string, message: string) => repositoryOperation(projectId, p, () => {}, (r) => gitRepos.commit(r.abs, message)),
+  push: (projectId: string, p: string) => repositoryOperation(projectId, p, () => {}, (r) => gitRepos.push(r.abs)),
   deploy: (projectId: string, p: string) => {
-    const r = resolveRepo(projectId, p)
-    const command = getDeployCommand(repo.getProject(projectId).settings.deployCommands, p)
-    return gitRepos.deploy(projectId, p, r.abs, command, (data) => emit.deployOutput(projectId, p, data))
+    return repositoryOperation(projectId, p, () => {}, (r) => {
+      const command = getDeployCommand(repo.getProject(projectId).settings.deployCommands, p)
+      return gitRepos.deploy(projectId, p, r.abs, command, (data) => emit.deployOutput(projectId, p, data))
+    })
   }
 }

@@ -3,9 +3,7 @@ import { basename, join, resolve } from 'node:path'
 import { DEFAULT_REPO_SCAN_DEPTH, WORKSPACE_TARGET, repoScanDepth, type RepoActionResult, type RepoFile, type RepoStatus } from '@shared/types'
 import { GitError, commitArgs, git, isRepositoryRoot } from './worktrees'
 import { projectPath as resolveProjectPath } from './paths'
-import { terminalEnv } from '../env'
-import { spawn } from 'node:child_process'
-import { StringDecoder } from 'node:string_decoder'
+import { runShell } from '../chat/shell'
 
 export const SKIP_DIRS = new Set(['node_modules', '.aide', '.git', 'dist', 'build', 'out', 'vendor', 'Pods', '.venv'])
 
@@ -262,43 +260,8 @@ export async function deploy(projectId: string, repoPath: string, abs: string, c
   deployments.add(key)
   try {
     if (!(await isRepositoryRoot(abs))) return { ok: false, message: 'Repository is unavailable or no longer a git repository.' }
-    return await new Promise<RepoActionResult>((resolve) => {
-      const child = spawn(process.env.SHELL || '/bin/zsh', ['-c', command], { cwd: abs, env: terminalEnv(), stdio: ['ignore', 'pipe', 'pipe'] })
-      const limit = 1024 * 1024
-      const chunks: Buffer[] = []
-      let size = 0
-      let truncated = false
-      let spawnError: Error | undefined
-      const retain = (chunk: Buffer) => {
-        chunks.push(chunk)
-        size += chunk.length
-        while (size > limit) {
-          const excess = size - limit
-          const first = chunks.shift()!
-          if (first.length > excess) chunks.unshift(first.subarray(excess))
-          size -= Math.min(first.length, excess)
-          truncated = true
-        }
-      }
-      const stream = (s: NodeJS.ReadableStream) => {
-        const decoder = new StringDecoder('utf8')
-        s.on('data', (chunk: Buffer) => {
-          retain(chunk)
-          const text = decoder.write(chunk)
-          if (text) onOutput?.(text)
-        })
-        s.on('end', () => { const rest = decoder.end(); if (rest) onOutput?.(rest) })
-      }
-      stream(child.stdout)
-      stream(child.stderr)
-      child.on('error', (err) => { spawnError = err })
-      child.on('close', (code, signal) => {
-        const output = Buffer.concat(chunks).toString('utf8').trim()
-        const error = spawnError?.message ?? (signal ? `Deployment terminated by signal ${signal}.` : code !== 0 ? `Deployment exited with code ${code}.` : '')
-        const message = [truncated ? 'Earlier output truncated.' : '', output, error].filter(Boolean).join('\n') || 'Deployment completed.'
-        resolve({ ok: !spawnError && code === 0 && !signal, message })
-      })
-    })
+    const result = await runShell(abs, command, 0, onOutput)
+    return { ok: result.ok, message: result.output || 'Deployment completed.' }
   } catch (e: any) {
     return { ok: false, message: e.message ?? String(e) }
   } finally {
