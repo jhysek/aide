@@ -3,6 +3,7 @@ import { AnimatePresence, motion } from 'motion/react'
 import { toast } from 'sonner'
 import {
   ArrowUpRight,
+  Check,
   ChevronDown,
   CircleHelp,
   FileText,
@@ -23,12 +24,13 @@ import { Markdown } from '@/components/Markdown'
 import { FileMentionTextarea } from '@/components/FileMentionTextarea'
 import { AttachButton, filesToUploads, ThumbStrip, useImageDropHandlers } from '@/components/ImageAttachments'
 import { useStore } from '@/store/useStore'
-import { WORKSPACE_TARGET, type DiffSummary, type Task } from '@shared/types'
+import { WORKSPACE_TARGET, type Task } from '@shared/types'
 import { Timeline } from './Timeline'
 import { TaskSummary } from './TaskSummary'
 import { FollowUpComposer, errorText } from './FollowUpComposer'
 import { DiffView } from './DiffView'
 import { ConflictPanel } from './ConflictPanel'
+import { approveTask, getReviewAction, useTaskDiffSummary } from './useTaskDiffSummary'
 
 type DrawerTab = 'output' | 'summary' | 'changes'
 
@@ -66,7 +68,6 @@ function DrawerContent({ task, expanded }: { task: Task; expanded: boolean }) {
   const set = useStore((s) => s.set)
   const openWorktreeTerminal = useStore((s) => s.openWorktreeTerminal)
   const project = useStore((s) => s.projects.find((p) => p.id === task.projectId))
-  const [summary, setSummary] = useState<DiffSummary | null>(null)
   const [conflicts, setConflicts] = useState({ withMain: [] as string[], inWorktree: [] as string[] })
   const [title, setTitle] = useState(task.title)
   const [description, setDescription] = useState(task.description)
@@ -75,6 +76,8 @@ function DrawerContent({ task, expanded }: { task: Task; expanded: boolean }) {
   const [workerMenu, setWorkerMenu] = useState(false)
   const isPlan = task.mode === 'plan'
   const running = task.runState === 'running'
+  const diff = useTaskDiffSummary(task, !isPlan && task.repo !== WORKSPACE_TARGET && !!task.worktreePath)
+  const summary = diff.summary
   const [thumbs, setThumbs] = useState<Record<string, string>>({})
   const [viewing, setViewing] = useState<string | null>(null)
   const addToTask = async (files: File[]) => {
@@ -112,11 +115,6 @@ function DrawerContent({ task, expanded }: { task: Task; expanded: boolean }) {
   }, [task.title])
 
   useEffect(() => {
-    if (isPlan || !task.worktreePath) return setSummary(null)
-    window.aide.tasks.diffSummary(task.id).then(setSummary, () => setSummary(null))
-  }, [task.id, task.worktreePath, task.runState, task.column])
-
-  useEffect(() => {
     const empty = { withMain: [], inWorktree: [] }
     if (isPlan || !task.worktreePath || running || done) return setConflicts(empty)
     let live = true
@@ -152,6 +150,7 @@ function DrawerContent({ task, expanded }: { task: Task; expanded: boolean }) {
   }
 
   const hasChanges = !!summary?.hasChanges
+  const reviewAction = getReviewAction(task, diff)
   const globalWorkers = useStore((s) => s.workers)
   const workers = globalWorkers.length ? globalWorkers : (project?.settings.agents.workers ?? [])
 
@@ -294,10 +293,15 @@ function DrawerContent({ task, expanded }: { task: Task; expanded: boolean }) {
                 useStore.getState().setProjectTab(task.projectId, 'documents')
               }}><FileText size={14} /> Open document</Button>
             )}
-            {!isPlan && !done && !running && task.repo === WORKSPACE_TARGET && task.column === 'review' && (
+            {reviewAction === 'mark_done' && (
               <Button variant="gradient" onClick={() => void window.aide.tasks.apply(task.id)}>Mark done</Button>
             )}
-            {!isPlan && !done && !running && (task.column === 'review' ? !!task.worktreePath : hasChanges) && (
+            {reviewAction === 'approve' && (
+              <Button variant="gradient" onClick={() => void approveTask(task.id, task)}>
+                <Check size={14} /> Approve
+              </Button>
+            )}
+            {(reviewAction === 'apply' || (!isPlan && !done && !running && task.column !== 'review' && hasChanges)) && (
               <Button variant="gradient" onClick={() => set({ applyTaskId: task.id })}>
                 <ArrowUpRight size={14} /> Apply to main
                 {summary?.hasChanges && (

@@ -2,12 +2,13 @@ import { forwardRef, type HTMLAttributes } from 'react'
 import { useSortable } from '@dnd-kit/sortable'
 import { CSS } from '@dnd-kit/utilities'
 import { motion } from 'motion/react'
-import { ArrowUpRight, CircleHelp, FileText, FolderGit2, GitBranch, GitCommitHorizontal, Play, Square } from 'lucide-react'
+import { ArrowUpRight, Check, CircleHelp, FileText, FolderGit2, GitBranch, GitCommitHorizontal, Play, Square } from 'lucide-react'
 import { cn } from '@/lib/cn'
 import { timeAgo } from '@/lib/format'
 import { Button, RunStateBadge } from '@/components/ui'
 import { useStore } from '@/store/useStore'
 import { WORKSPACE_TARGET, type Task } from '@shared/types'
+import { approveTask, getReviewAction, useTaskDiffSummary } from '../task/useTaskDiffSummary'
 
 const stop = (e: React.PointerEvent | React.MouseEvent) => e.stopPropagation()
 
@@ -17,7 +18,9 @@ export const TaskCardView = forwardRef<
 >(function TaskCardView({ task, selected, overlay, dragging, className, ...props }, ref) {
   const set = useStore((s) => s.set)
   const running = task.runState === 'running'
-  const canApply = task.mode !== 'plan' && (!!task.worktreePath || task.repo === WORKSPACE_TARGET) && task.column === 'review' && !running
+  const needsDiff = task.mode !== 'plan' && task.repo !== WORKSPACE_TARGET && !!task.worktreePath && task.column === 'review' && !running
+  const diff = useTaskDiffSummary(task, needsDiff)
+  const reviewAction = getReviewAction(task, diff)
 
   return (
     <div
@@ -89,7 +92,7 @@ export const TaskCardView = forwardRef<
         <span className="ml-auto shrink-0">{timeAgo(task.updatedAt)}</span>
       </div>
 
-      {canApply && (
+      {reviewAction && (
         <div className="mt-3 flex gap-1.5" onPointerDown={stop}>
           <Button
             variant="gradient"
@@ -97,11 +100,20 @@ export const TaskCardView = forwardRef<
             className="flex-1"
             onClick={(e) => {
               stop(e)
-              if (task.repo === WORKSPACE_TARGET) void window.aide.tasks.apply(task.id)
+              if (reviewAction === 'mark_done') void window.aide.tasks.apply(task.id)
+              else if (reviewAction === 'approve') void approveTask(task.id, task)
               else set({ applyTaskId: task.id })
             }}
           >
-            <ArrowUpRight size={13} /> {task.repo === WORKSPACE_TARGET ? 'Mark done' : 'Apply to main'}
+            {reviewAction === 'approve' ? (
+              <>
+                <Check size={13} /> Approve
+              </>
+            ) : (
+              <>
+                <ArrowUpRight size={13} /> {reviewAction === 'mark_done' ? 'Mark done' : 'Apply to main'}
+              </>
+            )}
           </Button>
         </div>
       )}
