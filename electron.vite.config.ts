@@ -15,7 +15,8 @@ export default defineConfig({
         input: {
           index: resolve(__dirname, 'src/main/index.ts'),
           projectTools: resolve(__dirname, 'src/main/projectTools/server.ts'),
-          browserTools: resolve(__dirname, 'src/main/browserTools/server.ts')
+          browserTools: resolve(__dirname, 'src/main/browserTools/server.ts'),
+          agentGuard: resolve(__dirname, 'src/main/agentGuard/hook.ts')
         }
       }
     }

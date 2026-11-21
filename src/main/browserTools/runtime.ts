@@ -205,7 +205,7 @@ async function withInstallLock<T>(lockDir: string, fn: () => Promise<T>): Promis
   } catch {
     dir = tmpdir()
   }
-  const lockPath = join(dir, 'aide-playwright-install.lock')
+  let lockPath = join(dir, 'aide-playwright-install.lock')
   const deadline = Date.now() + 180_000
   let fd: number | null = null
   while (fd === null) {
@@ -213,7 +213,20 @@ async function withInstallLock<T>(lockDir: string, fn: () => Promise<T>): Promis
       fd = openSync(lockPath, 'wx')
       writeFileSync(fd, JSON.stringify({ pid: process.pid, ts: Date.now() }))
     } catch (err) {
-      if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err
+      const code = (err as NodeJS.ErrnoException).code
+      if (fd !== null) {
+        try { closeSync(fd) } catch { /* ignore */ }
+        try { unlinkSync(lockPath) } catch { /* ignore */ }
+        fd = null
+      }
+      // mkdir succeeds for an existing cache directory even when it is read-only or
+      // sandboxed. Fall back when creating the lock is denied too, without skipping locking.
+      if (['EACCES', 'EPERM', 'EROFS'].includes(code ?? '') && dir !== tmpdir()) {
+        dir = tmpdir()
+        lockPath = join(dir, 'aide-playwright-install.lock')
+        continue
+      }
+      if (code !== 'EEXIST') throw err
       let stale = false
       try {
         const raw = JSON.parse(readFileSync(lockPath, 'utf8')) as { pid?: number; ts?: number }

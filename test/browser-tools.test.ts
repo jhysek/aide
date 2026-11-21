@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -250,6 +250,8 @@ describe('pipeline browser integration', () => {
     })
     let releaseWorker!: () => void
     const seenOutputDirs: string[] = []
+    let workersReady!: () => void
+    const started = new Promise<void>((resolve) => { workersReady = resolve })
     vi.mocked(getAdapter).mockImplementation((provider) => ({
       provider,
       run(opts: AgentRunOptions, event: (e: AgentEvent) => void) {
@@ -258,6 +260,7 @@ describe('pipeline browser integration', () => {
         if (outDir) {
           seenOutputDirs.push(outDir)
           expect(existsSync(outDir)).toBe(true)
+          if (seenOutputDirs.length === 2) workersReady()
         }
         const props = (opts.jsonSchema as { properties?: Record<string, unknown> })?.properties ?? {}
         if (props.tier) {
@@ -285,7 +288,8 @@ describe('pipeline browser integration', () => {
     const t2 = repo.createTask({ projectId: project.id, title: 'Concurrent 2', description: 'Two' })
     startTask(t1.id)
     startTask(t2.id)
-    await vi.waitFor(() => expect(seenOutputDirs).toHaveLength(2))
+    await started
+    expect(seenOutputDirs).toHaveLength(2)
     expect(new Set(seenOutputDirs).size).toBe(2)
 
     cancelTask(t1.id)
@@ -437,6 +441,22 @@ describe('browser runtime resolution & CLI parsing', () => {
     await expect(
       ensureBrowserExecutable({ deps: failingDeps, env: { [BROWSER_TOOLS_EXECUTABLE_ENV]: join(fakeDir, 'nope') } })
     ).rejects.toThrow(/AIDE_BROWSER_EXECUTABLE_PATH.*missing or non-executable/)
+  })
+
+  it('installs with a temp lock when an existing cache directory is not writable', async () => {
+    const cacheDir = join(fakeDir, 'read-only-cache')
+    mkdirSync(cacheDir)
+    chmodSync(cacheDir, 0o500)
+    const targetPath = join(fakeDir, 'installed-headless-shell')
+    const install = vi.fn(async () => { writeFileSync(targetPath, '#!/bin/sh\n', { mode: 0o755 }) })
+    const deps = makeDeps({ 'chromium-headless-shell': targetPath }, install)
+    deps.defaultCacheDirectory = () => cacheDir
+    try {
+      await expect(ensureBrowserExecutable({ deps, env: {}, platform: 'linux' })).resolves.toMatchObject({ executablePath: targetPath })
+      expect(install).toHaveBeenCalledTimes(1)
+    } finally {
+      chmodSync(cacheDir, 0o700)
+    }
   })
 
   it('redirects install logs and progress bars away from stdout and preserves process.exitCode', async () => {
@@ -615,7 +635,7 @@ Module._load = function(request, parent, isMain) {
         const parsed = JSON.parse(line)
         if (parsed.id === id) replies[id] = parsed
       }
-      expect(replies[id]).toBeDefined()
+      expect(replies[id], `Missing MCP reply ${id}; exit=${child.exitCode}; stderr=${stderrBuf}`).toBeDefined()
       return replies[id]
     }, { timeout: 5000 })
 
