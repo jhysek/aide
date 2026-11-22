@@ -74,6 +74,20 @@ describe('groupTimelineEvents', () => {
     ])
   })
 
+  it('concatenates cursor streaming deltas and stops at a tool event', () => {
+    const input = [
+      ...['Hel', 'lo', ' world'].map((text, i) => makeEvent(i + 1, { type: 'text', text })),
+      makeEvent(4, { type: 'tool', name: 'read', input: 'a.ts' }),
+      makeEvent(5, { type: 'text', text: 'Do' }),
+      makeEvent(6, { type: 'text', text: 'ne' })
+    ]
+    expect(groupTimelineEvents(input, 'cursor')).toEqual([
+      makeEvent(1, { type: 'text', text: 'Hello world' }),
+      makeEvent(4, { type: 'tool', name: 'read', input: 'a.ts' }),
+      makeEvent(5, { type: 'text', text: 'Done' })
+    ])
+  })
+
   it('groups consecutive thinking chunks separately from text chunks', () => {
     const input = [
       makeEvent(10, { type: 'thinking', text: 'Plan ' }),

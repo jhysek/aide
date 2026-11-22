@@ -80,6 +80,7 @@ describe('pipeline fallback', () => {
       if (provider === 'claude') return limitErr('Claude AI usage limit reached')
       if (provider === 'codex') return limitErr("You've hit your usage limit")
       if (provider === 'gemini') return limitErr('RESOURCE_EXHAUSTED: Quota exceeded')
+      if (provider === 'cursor') return limitErr('Cursor usage limit reached')
       if (opts.jsonSchema && 'tier' in ((opts.jsonSchema as any).properties ?? {})) {
         return result({ structured: { tier: 'standard', summary: 'plan', instructions: 'do it' } })
       }
@@ -95,12 +96,13 @@ describe('pipeline fallback', () => {
     const done = await settle(task.id)
     expect(done.runState).toBe('waiting')
 
-    // Orchestrator tried: claude → codex → gemini → openrouter
+    // Orchestrator tried: claude → codex → gemini → cursor → openrouter
     // Worker & reviewer skipped all exhausted subscription providers and went straight to openrouter
     expect(calls.map((c) => `${c.provider}:${c.model}`)).toEqual([
       'claude:claude-opus-5-5',
       'codex:gpt-6.1-sol',
       'gemini:gemini-4-neon-high',
+      'cursor:composer-2.5',
       'openrouter:vendor/or-model',
       'openrouter:vendor/or-model',
       'openrouter:vendor/or-model'
@@ -147,6 +149,7 @@ describe('pipeline fallback', () => {
       if (provider === 'claude') return limitErr()
       if (provider === 'codex') return limitErr()
       if (provider === 'gemini') return result({ isError: true, exitCode: 127, errorMessage: 'Failed to start agy: spawn agy ENOENT' })
+      if (provider === 'cursor') return limitErr('Cursor usage limit reached')
       if (opts.jsonSchema && 'tier' in ((opts.jsonSchema as any).properties ?? {})) {
         return result({ structured: { tier: 'standard', summary: 'plan', instructions: 'do it' } })
       }
@@ -166,6 +169,7 @@ describe('pipeline fallback', () => {
       'claude:claude-opus-5-5',
       'codex:gpt-6.1-sol',
       'gemini:gemini-4-neon-high',
+      'cursor:composer-2.5',
       'openrouter:vendor/or-model',
       'openrouter:vendor/or-model',
       'openrouter:vendor/or-model'
@@ -195,6 +199,7 @@ describe('pipeline fallback', () => {
     handler = (provider, opts) => {
       if (provider === 'claude') return limitErr('Claude AI usage limit reached')
       if (provider === 'gemini') return limitErr('RESOURCE_EXHAUSTED: Quota exceeded')
+      if (provider === 'cursor') return limitErr('Cursor usage limit reached')
       if (opts.jsonSchema && 'tier' in ((opts.jsonSchema as any).properties ?? {})) {
         return result({ structured: { tier: 'hard', workerIndex: 0, summary: 'plan', instructions: 'do it' } })
       }
@@ -353,6 +358,7 @@ describe('pipeline fallback', () => {
     handler = (provider, opts) => {
       if (provider === 'claude') return limitErr('Claude AI usage limit reached')
       if (provider === 'gemini') return limitErr('RESOURCE_EXHAUSTED: Quota exceeded')
+      if (provider === 'cursor') return limitErr('Cursor usage limit reached')
       if (opts.jsonSchema && 'tier' in ((opts.jsonSchema as any).properties ?? {})) {
         return result({ structured: { tier: 'trivial', summary: 'plan', instructions: 'do it' } })
       }
@@ -372,6 +378,7 @@ describe('pipeline fallback', () => {
       'codex:gpt-6.1-sol:read-only:high',
       'codex:gpt-6-luna:worker:low',
       'gemini:gemini-3.8-flash-low:worker:low',
+      'cursor:auto:worker:low',
       'openrouter:vendor/or-model:worker:medium',
       'openrouter:vendor/or-model:read-only:high'
     ])

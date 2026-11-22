@@ -1,9 +1,9 @@
-import { readFileSync, realpathSync, statSync } from 'node:fs'
-import { basename, dirname, join, resolve } from 'node:path'
 import { GUARD_UNAVAILABLE_MESSAGE } from '../agentGuard/compatibility'
+import { dirname } from 'node:path'
 import { parseGeminiLine, type GeminiParseState } from './parsers'
 import { refineErrorMessage } from './diagnostics'
 import { spawnLines } from './process'
+import { readOnlySandboxProfile } from './seatbelt'
 import type { AgentAdapter } from './types'
 
 /**
@@ -56,37 +56,6 @@ const READ_ONLY_SETTINGS = JSON.stringify({
 
 const READ_ONLY_GUARDRAIL =
   'Read-only run: do NOT modify, create, or delete files, do NOT create plan artifacts, and do NOT run mutating shell or git commands (no write_file, edit_file, notebook_edit, generate_image, git commit, rm, mv, etc.).'
-
-function tryRealpath(p: string): string {
-  try { return realpathSync(p) } catch { return p }
-}
-
-/** Paths that must remain read-only for `agy` and any child shell in read-only mode. */
-function readOnlySandboxPaths(cwd: string): string[] {
-  const paths = new Set<string>([cwd, tryRealpath(cwd)])
-  try {
-    const dotGit = join(cwd, '.git')
-    if (statSync(dotGit).isFile()) {
-      const m = readFileSync(dotGit, 'utf8').match(/^gitdir:\s*(.+)$/m)
-      if (m) {
-        const gitdir = resolve(cwd, m[1].trim())
-        paths.add(gitdir)
-        paths.add(tryRealpath(gitdir))
-        if (basename(dirname(gitdir)) === 'worktrees') {
-          const common = dirname(dirname(gitdir))
-          paths.add(common)
-          paths.add(tryRealpath(common))
-        }
-      }
-    }
-  } catch { /* cwd may not exist in unit tests or may not be a worktree */ }
-  return [...paths]
-}
-
-function readOnlySandboxProfile(cwd: string): string {
-  const subpaths = readOnlySandboxPaths(cwd).map((p) => `(subpath ${JSON.stringify(p)})`).join(' ')
-  return `(version 1)\n(allow default)\n(deny file-write* ${subpaths})`
-}
 
 export const geminiAdapter: AgentAdapter = {
   provider: 'gemini',

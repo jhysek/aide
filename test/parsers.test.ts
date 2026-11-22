@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
-import { parseClaudeLine, parseCodexLine, parseGeminiLine, summarizeToolInput, unwrapShell, type ClaudeParseState, type CodexParseState, type GeminiParseState } from '../src/main/agents/parsers'
+import { parseClaudeLine, parseCodexLine, parseCursorLine, parseGeminiLine, summarizeToolInput, unwrapShell, type ClaudeParseState, type CodexParseState, type GeminiParseState, type CursorParseState } from '../src/main/agents/parsers'
 import type { AgentEvent } from '../src/shared/types'
 
 const lines = (name: string) =>
@@ -227,5 +227,82 @@ describe('parseGeminiLine', () => {
     expect(s.isError).toBe(true)
     expect(s.errorMessage).toContain('run_command')
     expect(out.at(-1)).toEqual({ type: 'result', text: '', isError: true })
+  })
+})
+
+describe('parseCursorLine', () => {
+  const fresh = (): CursorParseState => ({ sessionId: null, finalText: '', streamedText: '', structured: null, isError: false })
+  const asst = (text: string, extra: object = {}) => ({ type: 'assistant', message: { content: [{ type: 'text', text }] }, ...extra })
+
+  it('emits session on system init', () => {
+    const s = fresh()
+    expect(parseCursorLine({ type: 'system', subtype: 'init', session_id: 'abc' }, s)).toEqual([{ type: 'session', sessionId: 'abc' }])
+    expect(s.sessionId).toBe('abc')
+  })
+
+  it('appends streaming deltas and skips pre-tool and end-of-turn flushes', () => {
+    const s = fresh()
+    expect(parseCursorLine(asst('Hel', { timestamp_ms: 1 }), s)).toEqual([{ type: 'text', text: 'Hel' }])
+    expect(parseCursorLine(asst('lo', { timestamp_ms: 2 }), s)).toEqual([{ type: 'text', text: 'lo' }])
+    expect(parseCursorLine(asst('Hello', { timestamp_ms: 3, model_call_id: 'm1' }), s)).toEqual([])
+    expect(parseCursorLine(asst('Hello'), s)).toEqual([])
+    expect(s.streamedText).toBe('Hello')
+  })
+
+  it('uses a complete assistant message when not streaming', () => {
+    const s = fresh()
+    expect(parseCursorLine(asst('Full answer'), s)).toEqual([{ type: 'text', text: 'Full answer' }])
+    expect(s.finalText).toBe('Full answer')
+  })
+
+  it('emits tool then tool_result for started+completed', () => {
+    const s = fresh()
+    const tc = { readToolCall: { args: { path: 'a.ts' }, result: { success: { content: 'file body' } } } }
+    const started = parseCursorLine({ type: 'tool_call', subtype: 'started', call_id: 'c1', tool_call: { readToolCall: { args: { path: 'a.ts' } } } }, s)
+    expect(started).toHaveLength(1)
+    expect(started[0]).toMatchObject({ type: 'tool', name: 'read' })
+    const done = parseCursorLine({ type: 'tool_call', subtype: 'completed', call_id: 'c1', tool_call: tc }, s)
+    expect(done).toEqual([{ type: 'tool_result', output: 'file body', isError: false }])
+  })
+
+  it('supports the function variant with JSON string arguments', () => {
+    const out = parseCursorLine({ type: 'tool_call', subtype: 'started', call_id: 'f1', tool_call: { function: { name: 'read', arguments: '{"path":"b.ts"}' } } }, fresh())
+    expect(out[0]).toMatchObject({ type: 'tool', name: 'read' })
+  })
+
+  it('emits the tool event once when completed arrives without started', () => {
+    const out = parseCursorLine({ type: 'tool_call', subtype: 'completed', call_id: 'x', tool_call: { readToolCall: { args: { path: 'a' }, result: { success: { content: 'ok' } } } } }, fresh())
+    expect(out.map((e) => e.type)).toEqual(['tool', 'tool_result'])
+  })
+
+  it('marks an error result as tool_result isError', () => {
+    const out = parseCursorLine({ type: 'tool_call', subtype: 'completed', call_id: 'e', tool_call: { readToolCall: { args: { path: 'a' }, result: { error: 'denied' } } } }, fresh())
+    expect(out.at(-1)).toMatchObject({ type: 'tool_result', isError: true })
+  })
+
+  it('sets finalText from a success result and falls back to streamedText', () => {
+    const s = fresh()
+    const out = parseCursorLine({ type: 'result', subtype: 'success', result: 'done' }, s)
+    expect(s.finalText).toBe('done')
+    expect(s.isError).toBe(false)
+    expect(out.at(-1)).toEqual({ type: 'result', text: 'done', isError: false })
+    const s2 = fresh()
+    s2.streamedText = 'streamed'
+    parseCursorLine({ type: 'result', subtype: 'success' }, s2)
+    expect(s2.finalText).toBe('streamed')
+  })
+
+  it('sets isError for is_error or non-success subtype', () => {
+    const a = fresh()
+    parseCursorLine({ type: 'result', subtype: 'success', is_error: true, result: 'x' }, a)
+    expect(a.isError).toBe(true)
+    const b = fresh()
+    parseCursorLine({ type: 'result', subtype: 'error', result: 'x' }, b)
+    expect(b.isError).toBe(true)
+  })
+
+  it('emits usage from result', () => {
+    const out = parseCursorLine({ type: 'result', subtype: 'success', result: 'x', usage: { inputTokens: 10, outputTokens: 5 } }, fresh())
+    expect(out.find((e) => e.type === 'usage')).toMatchObject({ type: 'usage', inputTokens: 10, outputTokens: 5 })
   })
 })

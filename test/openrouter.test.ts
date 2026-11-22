@@ -225,6 +225,7 @@ describe('OpenRouter model tiers and fallback', () => {
       'codex:gpt-6.1-sol',
       'claude:claude-opus-5-5',
       'gemini:gemini-4-neon-high',
+      'cursor:composer-2.5',
       'openrouter:m/or-a',
       'openrouter:m/or-b'
     ])
@@ -250,7 +251,7 @@ describe('OpenRouter model tiers and fallback', () => {
       (t) => openRouterFallbacks(t, {}),
       { workers: resolveWorkers(), canUseOpenRouter: (m) => canUseOpenRouterModel(m, {}) }
     )
-    expect(promotedChain.map((a) => `${a.provider}:${a.model}`)).toEqual(['openrouter:m/or-a', 'codex:gpt-6.1-sol', 'claude:claude-opus-5-5', 'gemini:gemini-4-neon-high'])
+    expect(promotedChain.map((a) => `${a.provider}:${a.model}`)).toEqual(['openrouter:m/or-a', 'codex:gpt-6.1-sol', 'claude:claude-opus-5-5', 'gemini:gemini-4-neon-high', 'cursor:composer-2.5'])
     const orchChain = fallbackChain(
       { provider: 'claude', model: 'claude-opus-5-5', label: 'Opus 5.5' },
       'orchestrator',
@@ -262,6 +263,7 @@ describe('OpenRouter model tiers and fallback', () => {
       'openrouter:m/or-a',
       'codex:gpt-6.1-sol',
       'gemini:gemini-4-neon-high',
+      'cursor:composer-2.5',
       'openrouter:m/or-b'
     ])
   })
@@ -285,6 +287,7 @@ describe('OpenRouter model tiers and fallback', () => {
       'gemini:gemini-4-neon-xhigh',
       'claude:claude-opus-5-5',
       'codex:gpt-6.1-sol',
+      'cursor:composer-2.5',
       'gemini:gemini-4-neon-high',
       'openrouter:m/or-hard'
     ])

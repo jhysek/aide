@@ -70,7 +70,7 @@ export function adapterCapabilities(provider: Provider): AdapterCapabilities {
         provider,
         perRunMcp: false,
         projectTools: false,
-        readOnlyEnforcement: 'tools-dontAsk',
+        readOnlyEnforcement: 'mode-ask-and-seatbelt',
         webSearchControl: 'unsupported',
         skipProjectDocs: false,
         codexAppsControl: 'unsupported',

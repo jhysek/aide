@@ -11,11 +11,11 @@ function mergeConsecutiveEvent(prev: AgentEvent, next: AgentEvent): AgentEvent |
 }
 
 /**
- * Groups consecutive Gemini streaming delta events (`text` or `thinking`) into
- * single rows for presentation without mutating stored events or affecting other providers.
+ * Groups consecutive Gemini and Cursor streaming delta events (`text` or `thinking`) into
+ * single rows for presentation without mutating stored events or affecting other providers (claude, codex, openrouter).
  */
 export function groupTimelineEvents(events: readonly RunEvent[], provider: Provider): RunEvent[] {
-  if (provider !== 'gemini' || events.length <= 1) return [...events]
+  if ((provider !== 'gemini' && provider !== 'cursor') || events.length <= 1) return [...events]
   const grouped: RunEvent[] = []
   for (const item of events) {
     const prev = grouped[grouped.length - 1]
