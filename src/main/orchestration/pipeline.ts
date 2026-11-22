@@ -1059,7 +1059,8 @@ async function runPipeline(ctl: Control, taskId: string, opts: StartOptions): Pr
       if (plan.question) {
         repo.addRunEvent(repo.listRuns(taskId).at(-1)!.id, taskId, { type: 'system', text: `Question for you: ${plan.question}` })
         // Keep the pending follow-up visible: the answer is built from this text and would otherwise lose the request.
-        const pending = isFollowUp && hasEarlierWork && opts.feedback ? `\n\nFollow-up request: ${opts.feedback.slice(0, Math.max(0, 900 - plan.question.length))}` : ''
+        const pendingFeedback = isFollowUp && hasEarlierWork && opts.feedback?.trim() ? opts.feedback.trim().slice(0, 880) : ''
+        const pending = pendingFeedback ? `\n\nFollow-up request: ${pendingFeedback}` : ''
         finishNeedsInput(taskId, `${plan.question}${pending}`)
         return
       }
@@ -1498,7 +1499,8 @@ async function runPlanPipeline(
     planner = ran.agent
     const question = extractQuestion(ran.res.finalText)
     if (question && !ctl.steering.length) {
-      const pending = feedback ? `\n\nPlan revision request: ${feedback}` : ''
+      const pendingFeedback = feedback?.trim() ? feedback.trim().slice(0, 2000) : ''
+      const pending = pendingFeedback ? `\n\nPlan revision request: ${pendingFeedback}` : ''
       finishNeedsInput(task.id, `${question}${pending}`)
       return
     }
@@ -1798,8 +1800,10 @@ function finishWaiting(taskId: string, statusText: string): void {
   repo.updateTask(taskId, { column: 'review', runState: 'waiting', statusText })
 }
 
+const MAX_NEEDS_INPUT_CHARS = 20_000
+
 function finishNeedsInput(taskId: string, question: string): void {
-  repo.updateTask(taskId, { column: 'in_progress', runState: 'needs_input', statusText: question.slice(0, 1000) })
+  repo.updateTask(taskId, { column: 'in_progress', runState: 'needs_input', statusText: question.trim().slice(0, MAX_NEEDS_INPUT_CHARS) })
 }
 
 export function parsePlan(res: Pick<AgentResult, 'structured' | 'finalText'>): OrchestratorPlan {

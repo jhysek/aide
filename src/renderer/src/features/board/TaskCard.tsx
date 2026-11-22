@@ -8,6 +8,7 @@ import { timeAgo } from '@/lib/format'
 import { Button, RunStateBadge } from '@/components/ui'
 import { useStore } from '@/store/useStore'
 import { WORKSPACE_TARGET, type Task } from '@shared/types'
+import { needsInputPreview } from '../task/needsInput'
 import { approveTask, getReviewAction, useTaskDiffSummary } from '../task/useTaskDiffSummary'
 
 const stop = (e: React.PointerEvent | React.MouseEvent) => e.stopPropagation()
@@ -60,11 +61,12 @@ export const TaskCardView = forwardRef<
       {task.statusText && task.column !== 'backlog' && (
         <p
           className={cn(
-            'mt-2 line-clamp-2 font-mono text-[11px] leading-relaxed',
-            running ? 'text-[#b9b0ff]' : task.runState === 'failed' ? 'text-failed/90' : task.runState === 'needs_input' ? 'text-waiting/90' : 'text-muted'
+            'mt-2 line-clamp-2 leading-relaxed',
+            task.runState === 'needs_input' ? 'text-[11.5px] text-waiting/90' : 'font-mono text-[11px]',
+            running ? 'text-[#b9b0ff]' : task.runState === 'failed' ? 'text-failed/90' : task.runState !== 'needs_input' && 'text-muted'
           )}
         >
-          {task.statusText}
+          {task.runState === 'needs_input' ? needsInputPreview(task.statusText, 160) : task.statusText}
         </p>
       )}
 

@@ -102,7 +102,7 @@ function Collapsible({ text }: { text: string }) {
   )
 }
 
-export function TaskSummary({ task, diff, onShowChanges }: { task: Task; diff: DiffSummary | null; onShowChanges: () => void }) {
+export function TaskSummary({ task, diff, onShowChanges, onShowQuestion }: { task: Task; diff: DiffSummary | null; onShowChanges: () => void; onShowQuestion?: () => void }) {
   const { runs, events } = useTaskRuns(task.id)
   const models = useStore((s) => s.models)
   const labelFor = (r: Run) => models.find((m) => m.model === r.model)?.label ?? r.model
@@ -113,12 +113,19 @@ export function TaskSummary({ task, diff, onShowChanges }: { task: Task; diff: D
   const failed = task.runState === 'failed' || (finished && lastRun?.status === 'failed')
 
   if (!finished) {
+    const needsInput = task.runState === 'needs_input'
     return (
       <div className="h-full overflow-y-auto px-4 pb-6">
         <div className="flex h-40 flex-col items-center justify-center gap-2 text-center text-[12px] text-faint">
           {running ? <Loader2 size={20} className="animate-spin text-running" /> : <Clock size={20} className="text-faint/70" />}
-          Summary is available when the task finishes.
-          {task.statusText && <span className="text-muted">{task.statusText}</span>}
+          {needsInput ? 'Waiting for your answer before continuing.' : 'Summary is available when the task finishes.'}
+          {needsInput && onShowQuestion ? (
+            <Button size="sm" variant="secondary" className="mt-1" onClick={onShowQuestion}>
+              View question
+            </Button>
+          ) : (
+            !needsInput && task.statusText && <span className="text-muted">{task.statusText}</span>
+          )}
         </div>
       </div>
     )

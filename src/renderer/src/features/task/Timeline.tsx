@@ -1,13 +1,14 @@
 import { usageText } from '@shared/agentUsage'
 import { useEffect, useRef, useState } from 'react'
 import { useTaskRuns } from './useTaskRuns'
-import { AlertCircle, Brain, ChevronRight, CircleCheck, CircleX, Info, Loader2, MessageSquare, Wrench } from 'lucide-react'
+import { AlertCircle, Brain, ChevronRight, CircleCheck, CircleHelp, CircleX, Info, Loader2, MessageSquare, Wrench } from 'lucide-react'
 import { cn } from '@/lib/cn'
 import { duration } from '@/lib/format'
 import { AgentChip } from '@/components/ui'
 import { Markdown } from '@/components/Markdown'
 import { useStore } from '@/store/useStore'
 import type { AgentEvent, AgentRole, Run } from '@shared/types'
+import { parseQuestionSystemEvent, stripNeedsInputTags } from './needsInput'
 import { groupTimelineEvents } from './timelineEvents'
 
 export const ROLE_TITLE: Record<AgentRole, string> = {
@@ -94,7 +95,7 @@ function EventRow({ event }: { event: AgentEvent }) {
         <div className="selectable flex gap-2 text-[12.5px] leading-relaxed text-fg/90">
           <MessageSquare size={12} className="mt-1 shrink-0 text-muted" />
           <div className="min-w-0 flex-1">
-            <Markdown className="markdown-compact break-words">{event.text}</Markdown>
+            <Markdown className="markdown-compact break-words">{stripNeedsInputTags(event.text)}</Markdown>
           </div>
         </div>
       )
@@ -138,13 +139,26 @@ function EventRow({ event }: { event: AgentEvent }) {
           <div className="line-clamp-6 min-w-0">{event.text}</div>
         </div>
       )
-    case 'system':
+    case 'system': {
+      const questionBody = parseQuestionSystemEvent(event.text)
+      if (questionBody) {
+        return (
+          <div className="selectable rounded-lg border border-waiting/30 bg-waiting/[0.06] px-3 py-2 text-[12.5px]">
+            <div className="mb-1 flex items-center gap-1.5 text-[11px] font-semibold text-waiting">
+              <CircleHelp size={12} className="shrink-0" />
+              Question for you
+            </div>
+            <Markdown className="markdown-compact break-words text-fg/90">{questionBody}</Markdown>
+          </div>
+        )
+      }
       return (
         <div className="selectable flex gap-2 rounded-lg border border-accent/20 bg-accent/[0.06] px-2 py-1.5 text-[12px] whitespace-pre-wrap text-[#c9c2ff]">
           <Info size={12} className="mt-0.5 shrink-0" />
           <div className="min-w-0">{event.text}</div>
         </div>
       )
+    }
     case 'usage': {
       const text = usageText(event)
       if (!text) return null

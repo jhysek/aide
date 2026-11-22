@@ -112,6 +112,53 @@ describe('needs input', () => {
     expect(t).toMatchObject({ column: 'in_progress', runState: 'needs_input', statusText: 'Which color?' })
     expect(roles).toEqual(['orchestrator', 'worker'])
   })
+  it('preserves long orchestrator and worker questions (>1,000 chars) intact in statusText', async () => {
+    const longOrchQuestion = `### Decision required\n\n${'Option detail for orchestrator. '.repeat(60)}\n\nPlease reply with Option 1 or Option 2.`
+    expect(longOrchQuestion.length).toBeGreaterThan(1500)
+    plan = { ...plan, question: longOrchQuestion }
+    const orchTask = await run()
+    expect(orchTask.runState).toBe('needs_input')
+    expect(orchTask.statusText).toBe(longOrchQuestion)
+
+    plan = { tier: 'light', workerIndex: 0, summary: 'plan', instructions: 'do it', question: '' }
+    const longWorkerQuestion = `### Worker blocked\n\n${'Detailed context from worker. '.repeat(60)}\n\nWhich path should I take?`
+    expect(longWorkerQuestion.length).toBeGreaterThan(1500)
+    workerText = `<needs_input>${longWorkerQuestion}</needs_input>`
+    const workerTask = await run()
+    expect(workerTask.runState).toBe('needs_input')
+    expect(workerTask.statusText).toBe(longWorkerQuestion)
+  })
+  it('keeps long orchestrator questions and follow-up feedback without an empty suffix', async () => {
+    const initial = await run()
+    expect(initial.runState).toBe('waiting')
+
+    const longQuestion = `### Why OpenRouter needs a choice\n\n${'Explanation paragraph. '.repeat(55)}\n\n1. Option A\n2. Option B`
+    expect(longQuestion.length).toBeGreaterThan(1000)
+    plan = { ...plan, question: longQuestion }
+    startTask(initial.id, { feedback: 'Redesign OpenRouter models for chat and workers' })
+    for (let i = 0; i < 200; i++) {
+      await new Promise((r) => setTimeout(r, 25))
+      if (!isRunning(initial.id)) break
+    }
+    const asked = repo.getTask(initial.id)
+    expect(asked.runState).toBe('needs_input')
+    expect(asked.statusText).toBe(`${longQuestion}\n\nFollow-up request: Redesign OpenRouter models for chat and workers`)
+
+    plan = { ...plan, question: '' }
+    const appliedTask = await run()
+    expect(appliedTask.runState).toBe('waiting')
+    repo.updateTask(appliedTask.id, { worktreePath: null, appliedCommit: 'abc1234' })
+    plan = { ...plan, question: longQuestion }
+    startTask(appliedTask.id, { feedback: '   ' })
+    for (let i = 0; i < 200; i++) {
+      await new Promise((r) => setTimeout(r, 25))
+      if (!isRunning(appliedTask.id)) break
+    }
+    const askedBlank = repo.getTask(appliedTask.id)
+    expect(askedBlank.runState).toBe('needs_input')
+    expect(askedBlank.statusText).toBe(longQuestion)
+    expect(askedBlank.statusText).not.toContain('Follow-up request:')
+  })
   it('goes to review normally', async () => {
     const t = await run()
     expect(t).toMatchObject({ column: 'review', runState: 'waiting' })

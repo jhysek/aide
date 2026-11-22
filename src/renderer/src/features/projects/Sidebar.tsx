@@ -3,6 +3,7 @@ import { motion } from 'motion/react'
 import { cn } from '@/lib/cn'
 import { Button } from '@/components/ui'
 import { useStore } from '@/store/useStore'
+import { needsInputPreview } from '@/features/task/needsInput'
 import { UsagePanel } from './UsagePanel'
 
 function initials(name: string): string {
@@ -125,7 +126,7 @@ export function Sidebar() {
                   useStore.getState().selectTask(t.id)
                 }}
                 className="rounded-lg px-2 py-1 text-left hover:bg-white/[0.05]"
-                title={t.statusText ?? undefined}
+                title={needsInputPreview(t.statusText, 300) || undefined}
               >
                 <span className="block truncate text-[12px] text-fg/90">{t.title}</span>
                 <span className="block truncate text-[10px] text-faint">{projects.find((p) => p.id === t.projectId)?.name}</span>

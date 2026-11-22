@@ -1,6 +1,7 @@
 import { create } from 'zustand'
 import { toast } from 'sonner'
 import { DEFAULT_SETTINGS, type AgentConfig, type Column, type ModelOption, type Project, type RoleDefaults, type Task, type TaskMode } from '@shared/types'
+import { needsInputPreview } from '../features/task/needsInput'
 
 const api = window.aide
 
@@ -176,7 +177,7 @@ export const useStore = create<State>((set, get) => ({
           toast(task.title, { description: task.statusText ?? 'Ready for your review' })
           notify(task, 'Ready for review')
         } else if (task.runState === 'needs_input') {
-          toast(task.title, { description: task.statusText ?? 'The agent needs your input' })
+          toast(task.title, { description: needsInputPreview(task.statusText) || 'The agent needs your input' })
           notify(task, 'Needs your input')
         } else if (task.runState === 'failed') {
           toast.error(task.title, { description: task.statusText ?? 'Failed' })

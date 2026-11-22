@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { CircleHelp, FileText, FolderOpen, History, ListTodo, LoaderCircle, Plus, Trash2 } from 'lucide-react'
+import { FileText, FolderOpen, History, ListTodo, LoaderCircle, Plus, Trash2 } from 'lucide-react'
 import { toast } from 'sonner'
 import { docsDir, type Project, type ProjectDocument } from '@shared/types'
 import { Button, Dialog } from '@/components/ui'
@@ -9,6 +9,7 @@ import { timeAgo } from '@/lib/format'
 import { useStore } from '@/store/useStore'
 import { Timeline } from '@/features/task/Timeline'
 import { FollowUpComposer } from '@/features/task/FollowUpComposer'
+import { NeedsInputPanel } from '@/features/task/NeedsInputPanel'
 
 export function DocumentsView({ project }: { project: Project }) {
   const tasks = useStore((s) => s.tasks)
@@ -135,24 +136,17 @@ export function DocumentsView({ project }: { project: Project }) {
           </div>
           {running && <div role="status" className="flex items-center gap-2 border-b border-line bg-accent/10 px-5 py-2 text-[12px] text-accent"><LoaderCircle size={13} className="animate-spin" /> The planner is revising this document…</div>}
           <div className="flex min-h-0 flex-1">
-            <div className="flex min-w-0 flex-1 flex-col">
+            <div className="flex min-h-0 min-w-0 flex-1 flex-col">
             <div className="selectable min-h-0 flex-1 overflow-auto p-6">
               {readError ? <p className="text-[13px] text-failed">{readError}</p> : content === null ? <p className="text-[13px] text-muted">Loading document…</p> : (
                 <Markdown className="mx-auto max-w-4xl">{content}</Markdown>
               )}
             </div>
               {linkedTask ? (
-                <div className="shrink-0 border-t border-line p-3">
-                  <div className="mx-auto max-w-4xl">
-                    {needsInput && linkedTask.statusText && (
-                      <div className="mb-2 rounded-lg border border-waiting/40 bg-waiting/10 p-3">
-                        <div className="flex items-center gap-1.5 text-[12px] font-semibold text-waiting"><CircleHelp size={14} /> The planner needs your input</div>
-                        <Markdown className="markdown-compact selectable mt-1.5 max-h-48 overflow-y-auto break-words text-fg/90">{linkedTask.statusText}</Markdown>
-                      </div>
-                    )}
-                    {linkedTask.runState === 'failed' && linkedTask.statusText && <p className="selectable mb-2 text-[12px] text-failed">{linkedTask.statusText}</p>}
+                <div className={cn('shrink-0 border-t border-line p-3', needsInput && 'flex max-h-[75%] min-h-0 flex-col')}>
+                  <div className={cn('mx-auto w-full max-w-4xl', needsInput && 'flex min-h-0 flex-col')}>
                     {Object.values(tasks).some((t) => t.parentId === linkedTask.id) && (
-                      <div className="mb-2 space-y-1">
+                      <div className={cn('mb-2 space-y-1', needsInput && 'shrink-0')}>
                         <p className="text-[11px] text-muted">Tasks from this plan</p>
                         {Object.values(tasks).filter((t) => t.parentId === linkedTask.id).map((t) => (
                           <button key={t.id} className="block text-left text-[12px] text-accent hover:underline"
@@ -162,11 +156,17 @@ export function DocumentsView({ project }: { project: Project }) {
                         ))}
                       </div>
                     )}
-                    <FollowUpComposer
-                      task={linkedTask}
-                      autoFocus={needsInput}
-                      placeholder={running ? 'Steer the planner — your message is delivered right away…' : needsInput ? 'Answer the planner’s question…' : 'Ask for changes, or ask to split it into tasks… (⌘↵ to send)'}
-                    />
+                    {needsInput ? (
+                      <NeedsInputPanel task={linkedTask} layout="docked" />
+                    ) : (
+                      <>
+                        {linkedTask.runState === 'failed' && linkedTask.statusText && <p className="selectable mb-2 text-[12px] text-failed">{linkedTask.statusText}</p>}
+                        <FollowUpComposer
+                          task={linkedTask}
+                          placeholder={running ? 'Steer the planner — your message is delivered right away…' : 'Ask for changes, or ask to split it into tasks… (⌘↵ to send)'}
+                        />
+                      </>
+                    )}
                   </div>
                 </div>
               ) : (

@@ -28,11 +28,15 @@ import { isImageAttachment, WORKSPACE_TARGET, type Task } from '@shared/types'
 import { Timeline } from './Timeline'
 import { TaskSummary } from './TaskSummary'
 import { FollowUpComposer, errorText } from './FollowUpComposer'
+import { NeedsInputPanel } from './NeedsInputPanel'
 import { DiffView } from './DiffView'
 import { ConflictPanel } from './ConflictPanel'
 import { approveTask, getReviewAction, useTaskDiffSummary } from './useTaskDiffSummary'
 
-type DrawerTab = 'output' | 'summary' | 'changes'
+type DrawerTab = 'input' | 'output' | 'summary' | 'changes'
+
+const defaultTab = (needsInput: boolean, finished: boolean): DrawerTab =>
+  needsInput ? 'input' : finished ? 'summary' : 'output'
 
 const COLUMN_LABEL = { backlog: 'Backlog', in_progress: 'In Progress', review: 'Review', done: 'Done' } as const
 
@@ -105,14 +109,17 @@ function DrawerContent({ task, expanded }: { task: Task; expanded: boolean }) {
   }
   const descDrop = useAttachmentDropHandlers((files) => !running && void addToTask(files))
   const done = task.column === 'done'
+  const needsInput = task.runState === 'needs_input'
   const finished = !running && (task.column === 'review' || task.column === 'done' || task.runState === 'failed')
-  const [tab, setTab] = useState<DrawerTab>(() => (finished ? 'summary' : 'output'))
-  const prevFinished = useRef<{ id: string; finished: boolean }>({ id: task.id, finished })
+  const [tab, setTab] = useState<DrawerTab>(() => defaultTab(needsInput, finished))
+  const prevState = useRef<{ id: string; finished: boolean; needsInput: boolean }>({ id: task.id, finished, needsInput })
   useEffect(() => {
-    const prev = prevFinished.current
-    if (prev.id !== task.id || prev.finished !== finished) setTab(finished ? 'summary' : 'output')
-    prevFinished.current = { id: task.id, finished }
-  }, [task.id, finished])
+    const prev = prevState.current
+    if (prev.id !== task.id || prev.needsInput !== needsInput || prev.finished !== finished) {
+      setTab(defaultTab(needsInput, finished))
+    }
+    prevState.current = { id: task.id, finished, needsInput }
+  }, [task.id, finished, needsInput])
 
   useEffect(() => {
     setTitle(task.title)
@@ -169,6 +176,42 @@ function DrawerContent({ task, expanded }: { task: Task; expanded: boolean }) {
   const reviewAction = getReviewAction(task, diff)
   const globalWorkers = useStore((s) => s.workers)
   const workers = globalWorkers.length ? globalWorkers : (project?.settings.agents.workers ?? [])
+  const showApplyAction = reviewAction === 'apply' || (!isPlan && !done && !running && task.column !== 'review' && hasChanges)
+  const showHeaderActions = !needsInput || (isPlan && !!task.documentPath) || showApplyAction
+  const secondaryUtilityButtons = (
+    <>
+      {!isPlan && !done && task.worktreePath && (
+        <Button variant="ghost" size="icon" onClick={() => openWorktreeTerminal(task)} title="Open a terminal in this task's worktree">
+          <TerminalSquare size={14} />
+        </Button>
+      )}
+      {!isPlan && !done && task.worktreePath && !running && (
+        <Button
+          variant="ghost"
+          size="icon"
+          title="Discard worktree and changes"
+          onClick={async () => {
+            if (!confirm('Discard this task’s worktree and all its changes?')) return
+            await window.aide.tasks.discard(task.id)
+            toast('Changes discarded')
+          }}
+        >
+          <RotateCcw size={14} className="text-failed/80" />
+        </Button>
+      )}
+      <Button
+        variant="ghost"
+        size="icon"
+        title="Delete task"
+        onClick={async () => {
+          if (!confirm(isPlan ? 'Delete this plan task? Its document is kept.' : 'Delete this task? Its worktree and branch are removed too.')) return
+          await window.aide.tasks.remove(task.id)
+        }}
+      >
+        <Trash2 size={14} />
+      </Button>
+    </>
+  )
 
   return (
     <>
@@ -231,7 +274,7 @@ function DrawerContent({ task, expanded }: { task: Task; expanded: boolean }) {
               onDrop={descDrop.onDrop}
               className={cn(
                 'mt-1 cursor-text overflow-y-auto rounded-md outline-none hover:bg-white/[0.03] focus-visible:bg-white/[0.03]',
-                expanded ? 'max-h-80' : 'max-h-48'
+                needsInput ? 'max-h-24' : expanded ? 'max-h-80' : 'max-h-48'
               )}
             >
               <Markdown className="markdown-compact selectable text-muted">{description}</Markdown>
@@ -287,17 +330,7 @@ function DrawerContent({ task, expanded }: { task: Task; expanded: boolean }) {
               {!running && <AttachButton onFiles={(f) => void addToTask(f)} title="Attach images or documents to the task (or paste images / drop files)" />}
             </div>
           )}
-          {task.statusText && task.runState === 'needs_input' && (
-            <div className="mt-2 rounded-lg border border-waiting/40 bg-waiting/10 p-3">
-              <div className="flex items-center gap-1.5 text-[12px] font-semibold text-waiting">
-                <CircleHelp size={14} /> The agent needs your input
-              </div>
-              <Markdown className="markdown-compact selectable mt-1.5 max-h-48 overflow-y-auto break-words text-fg/90">
-                {task.statusText}
-              </Markdown>
-            </div>
-          )}
-          {task.statusText && task.runState !== 'needs_input' && (
+          {task.statusText && !needsInput && (
             <p
               title={task.statusText}
               className={cn(
@@ -313,110 +346,80 @@ function DrawerContent({ task, expanded }: { task: Task; expanded: boolean }) {
           {!isPlan && !running && !done && <ConflictPanel task={task} conflicts={conflicts} />}
 
           {/* actions */}
-          <div className="mt-3 flex flex-wrap items-center gap-1.5">
-            {isPlan && task.documentPath && (
-              <Button variant="secondary" onClick={() => {
-                useStore.setState((s) => ({ selectedDocument: { ...s.selectedDocument, [task.projectId]: task.documentPath } }))
-                useStore.getState().setProjectTab(task.projectId, 'documents')
-              }}><FileText size={14} /> Open document</Button>
-            )}
-            {reviewAction === 'mark_done' && (
-              <Button variant="gradient" onClick={() => void window.aide.tasks.apply(task.id)}>Mark done</Button>
-            )}
-            {reviewAction === 'approve' && (
-              <Button variant="gradient" onClick={() => void approveTask(task.id, task)}>
-                <Check size={14} /> Approve
-              </Button>
-            )}
-            {(reviewAction === 'apply' || (!isPlan && !done && !running && task.column !== 'review' && hasChanges)) && (
-              <Button variant="gradient" onClick={() => set({ applyTaskId: task.id })}>
-                <ArrowUpRight size={14} /> Apply to main
-                {summary?.hasChanges && (
-                  <span className="ml-1 font-mono text-[11px] text-white/75">
-                    +{summary.insertions} −{summary.deletions}
-                  </span>
-                )}
-              </Button>
-            )}
-            {running ? (
-              <Button variant="danger" onClick={() => void window.aide.tasks.cancel(task.id)}>
-                <Square size={12} /> Stop
-              </Button>
-            ) : !done && task.column !== 'review' && (
-              <div className="relative flex">
-                <Button
-                  variant={hasChanges ? 'secondary' : 'primary'}
-                  className={isPlan ? undefined : 'rounded-r-none'}
-                  onClick={() => void window.aide.tasks.start(task.id)}
-                >
-                  {task.worktreePath ? <RotateCcw size={13} /> : <Play size={13} />}
-                  {task.worktreePath ? 'Run again' : 'Run'}
-                </Button>
-                {!isPlan && <Button
-                  variant={hasChanges ? 'secondary' : 'primary'}
-                  className="rounded-l-none border-l border-l-black/20 px-1.5"
-                  onClick={() => setWorkerMenu(!workerMenu)}
-                  title="Run with a specific worker"
-                >
-                  <ChevronDown size={13} />
-                </Button>}
-                {!isPlan && workerMenu && (
-                  <WorkerMenu
-                    onClose={() => setWorkerMenu(false)}
-                    workers={workers}
-                    onPick={(i) => {
-                      setWorkerMenu(false)
-                      void window.aide.tasks.start(task.id, { workerIndex: i })
-                    }}
-                  />
-                )}
-              </div>
-            )}
-            {!isPlan && !done && task.worktreePath && (
-              <Button variant="ghost" size="icon" onClick={() => openWorktreeTerminal(task)} title="Open a terminal in this task's worktree">
-                <TerminalSquare size={14} />
-              </Button>
-            )}
-            <div className="ml-auto flex gap-1">
-              {!isPlan && !done && task.worktreePath && !running && (
-                <Button
-                  variant="ghost"
-                  size="icon"
-                  title="Discard worktree and changes"
-                  onClick={async () => {
-                    if (!confirm('Discard this task’s worktree and all its changes?')) return
-                    await window.aide.tasks.discard(task.id)
-                    toast('Changes discarded')
-                  }}
-                >
-                  <RotateCcw size={14} className="text-failed/80" />
+          {showHeaderActions && (
+            <div className="mt-3 flex flex-wrap items-center gap-1.5">
+              {isPlan && task.documentPath && (
+                <Button variant="secondary" onClick={() => {
+                  useStore.setState((s) => ({ selectedDocument: { ...s.selectedDocument, [task.projectId]: task.documentPath } }))
+                  useStore.getState().setProjectTab(task.projectId, 'documents')
+                }}><FileText size={14} /> Open document</Button>
+              )}
+              {!needsInput && reviewAction === 'mark_done' && (
+                <Button variant="gradient" onClick={() => void window.aide.tasks.apply(task.id)}>Mark done</Button>
+              )}
+              {!needsInput && reviewAction === 'approve' && (
+                <Button variant="gradient" onClick={() => void approveTask(task.id, task)}>
+                  <Check size={14} /> Approve
                 </Button>
               )}
-              <Button
-                variant="ghost"
-                size="icon"
-                title="Delete task"
-                onClick={async () => {
-                  if (!confirm(isPlan ? 'Delete this plan task? Its document is kept.' : 'Delete this task? Its worktree and branch are removed too.')) return
-                  await window.aide.tasks.remove(task.id)
-                }}
-              >
-                <Trash2 size={14} />
-              </Button>
+              {showApplyAction && (
+                <Button variant="gradient" onClick={() => set({ applyTaskId: task.id })}>
+                  <ArrowUpRight size={14} /> Apply to main
+                  {summary?.hasChanges && (
+                    <span className="ml-1 font-mono text-[11px] text-white/75">
+                      +{summary.insertions} −{summary.deletions}
+                    </span>
+                  )}
+                </Button>
+              )}
+              {!needsInput && (
+                running ? (
+                  <Button variant="danger" onClick={() => void window.aide.tasks.cancel(task.id)}>
+                    <Square size={12} /> Stop
+                  </Button>
+                ) : !done && task.column !== 'review' && (
+                  <div className="relative flex">
+                    <Button
+                      variant={hasChanges ? 'secondary' : 'primary'}
+                      className={isPlan ? undefined : 'rounded-r-none'}
+                      onClick={() => void window.aide.tasks.start(task.id)}
+                    >
+                      {task.worktreePath ? <RotateCcw size={13} /> : <Play size={13} />}
+                      {task.worktreePath ? 'Run again' : 'Run'}
+                    </Button>
+                    {!isPlan && <Button
+                      variant={hasChanges ? 'secondary' : 'primary'}
+                      className="rounded-l-none border-l border-l-black/20 px-1.5"
+                      onClick={() => setWorkerMenu(!workerMenu)}
+                      title="Run with a specific worker"
+                    >
+                      <ChevronDown size={13} />
+                    </Button>}
+                    {!isPlan && workerMenu && (
+                      <WorkerMenu
+                        onClose={() => setWorkerMenu(false)}
+                        workers={workers}
+                        onPick={(i) => {
+                          setWorkerMenu(false)
+                          void window.aide.tasks.start(task.id, { workerIndex: i })
+                        }}
+                      />
+                    )}
+                  </div>
+                )
+              )}
+              {!needsInput && <div className="ml-auto flex gap-1">{secondaryUtilityButtons}</div>}
             </div>
-          </div>
+          )}
 
-          {(running || task.column !== 'backlog' || !!task.worktreePath || !!task.appliedCommit) && (
+          {!needsInput && (running || task.column !== 'backlog' || !!task.worktreePath || !!task.appliedCommit) && (
             <div className="mt-3">
               <FollowUpComposer
                 task={task}
-                autoFocus={task.runState === 'needs_input'}
                 onSent={() => setTab('output')}
                 placeholder={
                   running
                     ? 'Steer the agent — your message is delivered right away…'
-                    : task.runState === 'needs_input'
-                    ? 'Answer the agent’s question…'
                     : isPlan
                     ? 'Tell the planner how to revise the document, or ask it to split the plan into tasks…'
                     : task.column === 'done'
@@ -442,11 +445,44 @@ function DrawerContent({ task, expanded }: { task: Task; expanded: boolean }) {
       })()}
 
       {isPlan ? (
-        <div className="min-h-0 flex-1"><Timeline taskId={task.id} /></div>
+        needsInput ? (
+          <>
+            <div className={cn('flex items-center gap-1 px-4 pt-3 pb-2', expanded && 'mx-auto w-full max-w-5xl')}>
+              {(['input', 'output'] as const).map((t) => (
+                <button
+                  key={t}
+                  onClick={() => setTab(t)}
+                  className={cn(
+                    'relative rounded-md px-2.5 py-1 text-[12px] font-medium capitalize transition-colors',
+                    tab === t ? 'text-fg' : 'text-muted hover:text-fg'
+                  )}
+                >
+                  {tab === t && <motion.span layoutId="drawer-tab" className="absolute inset-0 rounded-md bg-white/[0.07]" />}
+                  <span className={cn('relative flex items-center gap-1.5', t === 'input' && 'text-waiting')}>
+                    {t === 'input' && <CircleHelp size={12} />}
+                    {t === 'input' ? 'Question' : 'Output'}
+                  </span>
+                </button>
+              ))}
+              <div className="ml-auto flex items-center gap-1">{secondaryUtilityButtons}</div>
+            </div>
+            <div className={cn('min-h-0 flex-1', expanded && 'mx-auto w-full max-w-5xl')}>
+              {tab === 'output' ? (
+                <Timeline taskId={task.id} />
+              ) : (
+                <div className="flex h-full flex-col px-4 pt-1 pb-4">
+                  <NeedsInputPanel task={task} layout="panel" onAnswered={() => setTab('output')} />
+                </div>
+              )}
+            </div>
+          </>
+        ) : (
+          <div className={cn('min-h-0 flex-1', expanded && 'mx-auto w-full max-w-5xl')}><Timeline taskId={task.id} /></div>
+        )
       ) : (
         <>
-          <div className={cn('flex gap-1 px-4 pt-3 pb-2', expanded && 'mx-auto w-full max-w-5xl')}>
-            {(['output', 'summary', 'changes'] as const).map((t) => (
+          <div className={cn('flex items-center gap-1 px-4 pt-3 pb-2', expanded && 'mx-auto w-full max-w-5xl')}>
+            {(needsInput ? (['input', 'output', 'summary', 'changes'] as const) : (['output', 'summary', 'changes'] as const)).map((t) => (
               <button
                 key={t}
                 onClick={() => setTab(t)}
@@ -456,22 +492,33 @@ function DrawerContent({ task, expanded }: { task: Task; expanded: boolean }) {
                 )}
               >
                 {tab === t && <motion.span layoutId="drawer-tab" className="absolute inset-0 rounded-md bg-white/[0.07]" />}
-                <span className="relative">
-                  {t}
+                <span className={cn('relative flex items-center gap-1.5', t === 'input' && 'text-waiting')}>
+                  {t === 'input' && <CircleHelp size={12} />}
+                  {t === 'input' ? 'Question' : t}
                   {t === 'changes' && summary?.hasChanges && (
-                    <span className="ml-1.5 font-mono text-[10px] text-muted">{summary.files.length}</span>
+                    <span className="ml-1 font-mono text-[10px] text-muted">{summary.files.length}</span>
                   )}
                 </span>
               </button>
             ))}
+            {needsInput && <div className="ml-auto flex items-center gap-1">{secondaryUtilityButtons}</div>}
           </div>
           <div className={cn('min-h-0 flex-1', expanded && 'mx-auto w-full max-w-5xl')}>
-            {tab === 'output' ? (
-              <Timeline taskId={task.id} />
+            {tab === 'input' && needsInput ? (
+              <div className="flex h-full flex-col px-4 pt-1 pb-4">
+                <NeedsInputPanel task={task} layout="panel" onAnswered={() => setTab('output')} />
+              </div>
             ) : tab === 'summary' ? (
-              <TaskSummary task={task} diff={summary} onShowChanges={() => setTab('changes')} />
-            ) : (
+              <TaskSummary
+                task={task}
+                diff={summary}
+                onShowChanges={() => setTab('changes')}
+                onShowQuestion={needsInput ? () => setTab('input') : undefined}
+              />
+            ) : tab === 'changes' ? (
               <DiffView task={task} />
+            ) : (
+              <Timeline taskId={task.id} />
             )}
           </div>
         </>
