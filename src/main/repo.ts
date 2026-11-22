@@ -161,6 +161,8 @@ function topOrder(db: DbOrTx, projectId: string, column: Column): number {
 }
 
 function insertTask(input: NewTask, db: DbOrTx = getDb()): Task {
+  const parent = input.parentId ? db.select().from(tasks).where(eq(tasks.id, input.parentId)).get() : undefined
+  if (parent && parent.projectId !== input.projectId) throw new Error('Parent task belongs to another project')
   const now = Date.now()
   const column = input.column ?? 'backlog'
   const task: Task = {
@@ -178,7 +180,7 @@ function insertTask(input: NewTask, db: DbOrTx = getDb()): Task {
     dispatchPlan: input.dispatchPlan ?? null,
     parentId: input.parentId ?? null,
     skipReview: input.skipReview ?? false,
-    agentGuard: input.agentGuard ?? false,
+    agentGuard: !!(input.agentGuard || parent?.agentGuard),
     direct: input.direct ?? false,
     branch: null,
     worktreePath: null,
@@ -207,8 +209,9 @@ export function createTasks(inputs: NewTask[]): Task[] {
 /** Child creation and closing their parent must survive a process exit as one operation. */
 export function splitTask(parentId: string, inputs: NewTask[], statusText: string): Task[] {
   const children = getDb().transaction((tx) => {
-    const children = inputs.map((input) => insertTask(input, tx))
     const parent = tx.select().from(tasks).where(eq(tasks.id, parentId)).get()
+    if (!parent) throw new Error('Parent task not found')
+    const children = inputs.map((input) => insertTask({ ...input, parentId, agentGuard: !!(input.agentGuard || parent.agentGuard) }, tx))
     const order = parent && parent.column !== 'done' ? topOrder(tx, parent.projectId, 'done') : parent?.order
     tx.update(tasks).set({ column: 'done', ...(order === undefined ? {} : { order }), runState: 'idle', statusText, dispatchPlan: null, updatedAt: Date.now() }).where(eq(tasks.id, parentId)).run()
     return children

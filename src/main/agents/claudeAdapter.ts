@@ -190,7 +190,9 @@ export const claudeAdapter: AgentAdapter = {
       const readableDirs = new Set(
         [...(opts.images ?? []), ...(opts.readablePaths ?? []), ...(opts.referenceFiles ?? [])].map((p) => dirname(p))
       )
-      for (const dir of readableDirs) args.push('--add-dir', dir)
+      // --add-dir also expands Bash's writable sandbox. Guarded workers must
+      // never turn attachments or project context into additional write roots.
+      if (!guarded) for (const dir of readableDirs) args.push('--add-dir', dir)
       if (opts.resumeSessionId) args.push('--resume', opts.resumeSessionId)
 
       // CLAUDE_CONFIG_DIR selects the subscription account; it wins over any inherited value.

@@ -32,6 +32,15 @@ export function runProjectShell(projectRoot: string, cwd: string, command: strin
   if (platform() !== 'darwin') {
     return Promise.resolve({ ok: false, exitCode: null, output: 'Project write sandbox is unavailable; command was not executed.', timedOut: false })
   }
+  const launch = projectShellCommand(root, scopedCwd, command)
+  return runShellProcess(launch.cwd, launch.executable, launch.args, timeoutSec, onOutput)
+}
+
+/** Shared by approved commands and guarded task verification; no unrestricted fallback. */
+export function projectShellCommand(projectRoot: string, cwd: string, command: string): { cwd: string; executable: string; args: string[] } {
+  const root = canonicalPath(projectRoot)
+  const scopedCwd = canonicalPath(projectPath(root, relative(root, canonicalPath(cwd)) || '.'))
+  if (platform() !== 'darwin') throw new Error('Project write sandbox is unavailable; command was not executed.')
   // Default deny also blocks IPC/network delegation to an unsandboxed writer.
   // Descendants inherit the policy; symlinks are checked by the kernel. No
   // global temporary directory is writable, and sandbox startup errors fail closed.
@@ -40,7 +49,7 @@ export function runProjectShell(projectRoot: string, cwd: string, command: strin
 (allow file-read* process-exec process-fork sysctl-read)
 (allow signal (target same-sandbox))
 (allow file-write* (subpath ${JSON.stringify(root)}))`
-  return runShellProcess(scopedCwd, '/usr/bin/sandbox-exec', ['-p', profile, process.env.SHELL || '/bin/zsh', '-c', command], timeoutSec, onOutput)
+  return { cwd: scopedCwd, executable: '/usr/bin/sandbox-exec', args: ['-p', profile, process.env.SHELL || '/bin/zsh', '-c', command] }
 }
 
 function runShellProcess(cwd: string, executable: string, args: string[], timeoutSec: number, onOutput?: (chunk: string) => void): Promise<ShellResult> {

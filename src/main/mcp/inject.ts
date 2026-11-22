@@ -5,6 +5,7 @@ import { listServers, getSecret } from './registry'
 import { getMcpOAuth } from './oauth'
 import { PROJECT_TOOLS_CONTEXT_ENV, PROJECT_TOOLS_SERVER } from '@shared/projectTools'
 import { BROWSER_TOOLS_EXECUTABLE_ENV, BROWSER_TOOLS_OUTPUT_DIR_ENV, BROWSER_TOOLS_SERVER } from '@shared/browserTools'
+import { AGENT_TOOLS_CONTEXT_ENV, AGENT_TOOLS_SERVER } from '@shared/agentTools'
 
 /** Main-process only. Never expose these headers over IPC or in argv. */
 export interface ResolvedMcp {
@@ -37,6 +38,13 @@ export function builtinProjectTools(snapshotFile: string, script: string, execPa
   return {
     name: PROJECT_TOOLS_SERVER, transport: 'stdio', command: execPath, args: [script],
     env: { ELECTRON_RUN_AS_NODE: '1', [PROJECT_TOOLS_CONTEXT_ENV]: snapshotFile }, headers: {}
+  }
+}
+
+export function builtinAgentTools(contextFile: string, script: string, execPath: string = process.execPath): ResolvedMcp {
+  return {
+    name: AGENT_TOOLS_SERVER, transport: 'stdio', command: execPath, args: [script],
+    env: { ELECTRON_RUN_AS_NODE: '1', [AGENT_TOOLS_CONTEXT_ENV]: contextFile }, headers: {}
   }
 }
 
@@ -74,7 +82,7 @@ export function withBrowserImagePolicy(servers: ResolvedMcp[] | undefined, allow
   })
 }
 
-export async function resolveMcpForRun({ projectId, readOnly, provider, projectTools, browserTools }: {
+export async function resolveMcpForRun({ projectId, readOnly, provider, projectTools, browserTools, agentTools, agent }: {
   projectId: string
   readOnly: boolean
   provider: Provider
@@ -82,6 +90,10 @@ export async function resolveMcpForRun({ projectId, readOnly, provider, projectT
   projectTools?: { file: string; script: string; execPath?: string }
   /** Adds the built-in `aide_browser` server (worker profile only). */
   browserTools?: { outputDir: string; script: string; execPath?: string; imageResponses?: 'allow' | 'omit' }
+  agentTools?: { file: string; script: string; execPath?: string }
+  /** Agent runs only receive the explicit built-ins above; never user MCP or apps.
+   * The launch profile separately enforces codexApps:false. */
+  agent?: boolean
 }): Promise<{ servers: ResolvedMcp[]; skipped: string[] }> {
   const settings = getProject(projectId).settings
   const enabled = enabledServers(listServers(), settings, readOnly)
@@ -93,12 +105,21 @@ export async function resolveMcpForRun({ projectId, readOnly, provider, projectT
   }
   const servers: ResolvedMcp[] = [
     ...(projectTools ? [builtinProjectTools(projectTools.file, projectTools.script, projectTools.execPath)] : []),
+    ...(agentTools ? [builtinAgentTools(agentTools.file, agentTools.script, agentTools.execPath)] : []),
     ...(browserTools
       ? [builtinBrowserTools(browserTools.outputDir, browserTools.script, browserTools.execPath, { imageResponses: browserTools.imageResponses })]
       : [])
   ]
   const skipped: string[] = []
   for (const server of enabled) {
+    if (server.name.toLowerCase() === AGENT_TOOLS_SERVER) {
+      skipped.push(`MCP server "${server.name}" skipped: the name is reserved for aIDE's built-in agent tools; rename the server.`)
+      continue
+    }
+    if (agent || agentTools) {
+      skipped.push(`MCP server "${server.name}" skipped: Agent runs only allow explicitly supplied built-in MCP servers.`)
+      continue
+    }
     if (projectTools && server.name === PROJECT_TOOLS_SERVER) {
       skipped.push(`MCP server "${server.name}" skipped: the name is reserved for aIDE's built-in project tools; rename the server.`)
       continue

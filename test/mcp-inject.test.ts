@@ -6,7 +6,8 @@ vi.mock('../src/main/repo', () => ({ getProject: vi.fn(() => ({ settings: {} }))
 vi.mock('../src/main/mcp/registry', () => ({ listServers: vi.fn(() => []), getSecret: vi.fn(() => null) }))
 import { spawnLines } from '../src/main/agents/process'
 import { listServers } from '../src/main/mcp/registry'
-import { builtinBrowserTools, builtinProjectTools, resolveMcpForRun } from '../src/main/mcp/inject'
+import { builtinAgentTools, builtinBrowserTools, builtinProjectTools, resolveMcpForRun } from '../src/main/mcp/inject'
+import { codexMcpConfig } from '../src/main/mcp/config'
 import { claudeAdapter } from '../src/main/agents/claudeAdapter'
 import { codexAdapter } from '../src/main/agents/codexAdapter'
 
@@ -17,8 +18,49 @@ const servers: ResolvedMcp[] = [
 ]
 beforeEach(() => {
   vi.mocked(spawnLines).mockReset().mockReturnValue({ exit: Promise.resolve(0), wasKilled: () => false, kill: vi.fn() })
+  vi.mocked(listServers).mockReset().mockReturnValue([])
 })
 describe('MCP agent injection', () => {
+  describe('built-in agent tools', () => {
+    const agentTools = { file: '/tmp/private/context.json', script: '/app/out/main/agentTools.js', execPath: '/app/Electron' }
+    const user = (name: string) => ({ id: name, name, transport: 'stdio' as const, command: 'node', auth: { kind: 'none' as const }, enabledByDefault: true, allowReadOnlyRoles: true })
+
+    it('reserves aide_agent case-insensitively without projectTools or an agent lease', async () => {
+      vi.mocked(listServers).mockReturnValue([user('aide_agent'), user('AIDE_AGENT'), user('custom')])
+      const resolved = await resolveMcpForRun({ projectId: 'p', readOnly: false, provider: 'claude' })
+      expect(resolved.servers.map((s) => s.name)).toEqual(['custom'])
+      expect(resolved.skipped).toHaveLength(2)
+      expect(resolved.skipped.every((s) => s.includes('reserved'))).toBe(true)
+    })
+
+    it('passes only a context path and explicitly supplied built-ins to agent runs', async () => {
+      vi.mocked(listServers).mockReturnValue([user('custom'), user('aide_project'), user('aide_browser')])
+      const resolved = await resolveMcpForRun({
+        projectId: 'p', readOnly: false, provider: 'codex', agentTools,
+        projectTools: { file: '/tmp/project.json', script: '/app/out/main/projectTools.js' }
+      })
+      expect(resolved.servers.map((s) => s.name)).toEqual(['aide_project', 'aide_agent'])
+      expect(resolved.servers[1]).toEqual({ name: 'aide_agent', transport: 'stdio', command: agentTools.execPath, args: [agentTools.script],
+        env: { ELECTRON_RUN_AS_NODE: '1', AIDE_AGENT_TOOLS_CONTEXT: agentTools.file }, headers: {} })
+      expect(resolved.skipped).toHaveLength(3)
+      const empty = await resolveMcpForRun({ projectId: 'p', readOnly: false, provider: 'codex', agent: true })
+      expect(empty.servers).toEqual([])
+    })
+
+    it('sets Codex MCP call permission separately from human aIDE approval', () => {
+      const server = builtinAgentTools(agentTools.file, agentTools.script)
+      expect(server.command).toBe(process.execPath)
+      const { args } = codexMcpConfig([server])
+      expect(args.join(' ')).toContain('mcp_servers.aide_agent=')
+      expect(args.join(' ')).toContain('default_tools_approval_mode="approve"')
+      expect(args.join(' ')).toContain(agentTools.file)
+    })
+
+    it('never injects agent tools for unsupported Gemini', async () => {
+      const resolved = await resolveMcpForRun({ projectId: 'p', readOnly: false, provider: 'gemini', agentTools })
+      expect(resolved.servers).toEqual([])
+    })
+  })
   it('writes a private Claude config, expands env references and allows read-only MCP tools', async () => {
     let file = ''
     vi.mocked(spawnLines).mockImplementation((_command, args, opts) => {

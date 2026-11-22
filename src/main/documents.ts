@@ -1,6 +1,6 @@
 import { randomBytes } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
-import { basename, relative, sep, win32 } from 'node:path'
+import { basename, dirname, relative, sep, win32 } from 'node:path'
 import { docsDir, type Project, type ProjectDocument, type Task } from '@shared/types'
 import { projectPath } from './git/paths'
 
@@ -50,20 +50,19 @@ export function planMarkdown(text: string): string {
   return markdown
 }
 
-export function savePlan(project: Project, task: Task, markdown: string, now = new Date()): string {
+export function savePlan(project: Project, task: Task, markdown: string, now = new Date(), beforeWrite?: (file: string) => void): string {
   const content = planMarkdown(markdown)
   let path = task.documentPath
   if (path && !existsSync(documentFile(project, path, [task]))) path = null
   if (!path) {
-    const dir = directory(project)
-    mkdirSync(dir, { recursive: true })
-    // Revalidate after creating the folder too.
-    directory(project)
     const base = `${docsDir(project.settings)}/${now.toISOString().slice(0, 10)}-${planSlug(task.title)}`
     path = `${base}.md`
-    for (let n = 2; existsSync(documentFile(project, path)); n++) path = `${base}-${n}.md`
+    for (let n = 2; existsSync(linkedDocumentFile(project, path)); n++) path = `${base}-${n}.md`
   }
-  const file = documentFile(project, path, [task])
+  const file = linkedDocumentFile(project, path)
+  beforeWrite?.(file)
+  mkdirSync(dirname(file), { recursive: true })
+  documentFile(project, path, [task])
   const temp = `${file}.${randomBytes(8).toString('hex')}.tmp`
   try {
     writeFileSync(temp, `${content}\n`, { flag: 'wx' })

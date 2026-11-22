@@ -11,7 +11,7 @@ import { readAsDataUrl, removeAttachmentFile, removeTaskAttachments, saveAttachm
 import { cancelTask, isRunning, startTask, steerTask } from '../orchestration/pipeline'
 import { appliedDiff, applyToMain, assertWorktree, checkConflicts, copyToMain, diffSummary, fullDiff, mergeMainIntoWorktree, parseNumstat, removeWorktree } from '../git/worktrees'
 import { projectPath } from '../git/paths'
-import { authorizeOperation, checkpointOperation } from './operationContext'
+import { authorizeOperation, checkpointOperation, operationContext } from './operationContext'
 import { withRepositoryLock, withTaskLock } from './taskLock'
 import { ServiceError } from './errors'
 import { killTerminal } from '../terminal/ptyManager'
@@ -353,6 +353,39 @@ export function executeTaskApproval(action: Extract<ChatApprovalAction, { taskId
     }
   }
   return serialized(run, true, validate)(action.taskId)
+}
+
+export interface GuardedTaskInput {
+  projectId: string
+  taskId: string
+  operation: 'start' | 'requestChanges' | 'steer'
+  comment?: string
+}
+
+/** Main-only agent entry. Never nest a serialized public task method in this lock. */
+export function executeGuardedTask(input: GuardedTaskInput, validate: () => void): Promise<TaskStartResult> {
+  return withTaskLock(input.taskId, () => {
+    if (!operationContext.getStore()?.authorize) throw new ServiceError('forbidden', 'Agent task execution requires authorization')
+    const check = () => {
+      authorizeOperation()
+      validate()
+      return assertTaskInProject(input.taskId, input.projectId)
+    }
+    const task = check()
+    if (isRunning(task.id) && !task.agentGuard) throw new ServiceError('busy', 'Stop the active unguarded task before restarting it with protection')
+    if (input.operation !== 'steer') assertIdle(task.id)
+    if ((input.operation !== 'start' || task.runState === 'needs_input') && !input.comment?.trim()) {
+      throw new ServiceError('invalid_request', 'A task answer or steering comment is required')
+    }
+    if (!task.agentGuard) repo.updateTask(task.id, { agentGuard: true })
+    // Event listeners may revoke the turn while the guard update is published.
+    const current = check()
+    if (!current.agentGuard) throw new ServiceError('conflict', 'Task protection changed before execution')
+    if (current.runState === 'needs_input' && !input.comment?.trim()) throw new ServiceError('invalid_request', 'A task answer is required')
+    if (input.operation === 'steer' && isRunning(task.id)) return operations.steer(task.id, input.comment!)
+    if (input.comment || current.runState === 'needs_input') return operations.requestChanges(task.id, input.comment!)
+    return operations.start(task.id)
+  })
 }
 
 export const tasks = {

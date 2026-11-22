@@ -18,6 +18,7 @@ import { withRepositoryLock } from '../services/taskLock'
 import { chatHistory } from './service'
 import { activateSchedule } from './schedules'
 import { outputTail, runProjectShell } from './shell'
+import { authorizeOperation } from '../services/operationContext'
 
 const nonempty = (max: number) => z.string().min(1).max(max).refine((s) => !!s.trim())
 const id = nonempty(200)
@@ -221,9 +222,11 @@ async function createRequest(projectId: string, messageId: string, input: unknow
   const message = repo.getChatMessage(messageId)
   if (!message || message.projectId !== projectId || message.role !== 'assistant') throw new Error('Approval turn does not belong to the project')
   const description = value.action.kind === 'schedule_activate' ? undefined : await describeAction(projectId, value.action)
+  authorizeOperation()
   expireApprovals()
   let linkedSchedule: ChatSchedule | undefined
   const approval = getDb().transaction((tx) => {
+    authorizeOperation()
     const currentDescription = value.action.kind === 'schedule_activate' ? describeSchedule(projectId, value.action) : description!
     const approvals = repo.listChatApprovals(projectId)
     const existing = approvals.find((a) => a.status === 'pending' && hash(a.action) === hash(value.action) && repo.getChatApprovalFingerprint(a.id) === currentDescription.fingerprint)

@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os'
 import { isAbsolute, join, relative, resolve } from 'node:path'
 import { terminalEnv } from '../env'
 import { git } from '../git/worktrees'
+import { projectShellCommand } from '../chat/shell'
 
 export interface VerifyCommandResult {
   command: string
@@ -244,6 +245,8 @@ export async function runVerifyCommands(opts: {
   onProgress?: (command: string) => void
   /** Override only for runner tests. */
   timeoutMs?: number
+  /** Guarded tasks may write only their worktree and cannot delegate over network/IPC. */
+  sandboxRoot?: string
 }): Promise<VerifyCommandResult[]> {
   const cleanup = await hygieneSnapshot(opts.cwd)
   const results: VerifyCommandResult[] = []
@@ -257,9 +260,11 @@ export async function runVerifyCommands(opts: {
         continue
       }
       const started = Date.now()
+      const launch = opts.sandboxRoot ? projectShellCommand(opts.sandboxRoot, opts.cwd, spec.command)
+        : { cwd: opts.cwd, executable: process.env.SHELL || '/bin/zsh', args: ['-c', spec.command] }
       const result = await new Promise<VerifyCommandResult>((resolve) => {
-        const child = spawn(process.env.SHELL || '/bin/zsh', ['-c', spec.command], {
-          cwd: opts.cwd, env: { ...terminalEnv(), CI: '1' }, detached: true, stdio: ['ignore', 'pipe', 'pipe']
+        const child = spawn(launch.executable, launch.args, {
+          cwd: launch.cwd, env: { ...terminalEnv(), CI: '1' }, detached: true, stdio: ['ignore', 'pipe', 'pipe']
         })
         let output = Buffer.alloc(0)
         let timedOut = false

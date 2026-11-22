@@ -59,6 +59,11 @@ import { prepareRepository, RepositoryPreparationError } from './repositories'
 import { isBlankTitle } from './titleText'
 import { ensureTitle, isTitlePending } from './titles'
 import { watchWorkspaceGit } from './workspace'
+import { prepareTaskGuard } from './taskGuard'
+import { withTaskLock } from '../services/taskLock'
+import { createCheckpoints } from '../chat/checkpoint'
+import { checkGuardPath } from '../agentGuard/paths'
+import { checkRuntimeGuardCompatibility, GUARD_UNAVAILABLE_MESSAGE } from '../agentGuard/compatibility'
 import {
   planPrompt,
   conflictPrompt,
@@ -344,9 +349,11 @@ async function runAgent(
   const chain = fallbackChain(agent, role, (tier) => openRouterFallbacks(tier, orReq), {
     workers,
     canUseOpenRouter: (model) => canUseOpenRouterModel(model, orReq)
-  })
+  }).filter((candidate) => !task.agentGuard || !!checkRuntimeGuardCompatibility(candidate.provider, opts.launchProfile))
   const describe = (a: AgentConfig) => a.provider === 'openrouter' ? `${label(a)} (OpenRouter${a.tier ? `, ${a.tier}` : ''})` : label(a)
   const original = agent
+  if (!chain.length) throw new Error(GUARD_UNAVAILABLE_MESSAGE)
+  if (task.agentGuard && chain[0] !== agent) agent = switchTo(chain[0], `Using ${describe(chain[0])} with a verified task guard`)
   let idx = 0
   const nextIndex = (from: number) => { let i = from; while (i < chain.length && isExhausted(ctl.exhausted, chain[i])) i++; return i }
   // Skip providers whose cached usage already shows a full window; if that leaves nothing, run the original anyway.
@@ -496,7 +503,12 @@ async function runOnce(
   let cleanupTools: (() => void) | null = null
   let browserRun: BrowserRunDir | null = null
   let reference: Awaited<ReturnType<typeof nativeReviewPacket>> | null = null
+  let taskGuard: Awaited<ReturnType<typeof prepareTaskGuard>> | undefined
   try {
+    if (task.agentGuard) {
+      taskGuard = await prepareTaskGuard(task, opts.cwd, agent.provider, launchProfile, !!opts.readOnly)
+      agentOpts.guard = taskGuard
+    }
     const browserScript = launchProfile === 'worker' ? browserToolsScript() : null
     if (browserScript) browserRun = createBrowserRunDir()
     const supportsPerRunMcp = adapterCapabilities(agent.provider).perRunMcp
@@ -524,6 +536,7 @@ async function runOnce(
           projectId: task.projectId,
           readOnly: !!opts.readOnly,
           provider: agent.provider,
+          agent: task.agentGuard,
           ...(projectTools ? { projectTools } : {}),
           ...(browserRun && browserScript && supportsPerRunMcp
             ? { browserTools: { outputDir: browserRun.outputDir, script: browserScript, imageResponses: browserImageResponses } }
@@ -541,7 +554,7 @@ async function runOnce(
     const useTools = prepared.useTools
     const policy = resolveLaunchPolicy(agent.provider, launchProfile, {
       useTools,
-      codexApps: project.settings.codexApps,
+      codexApps: task.agentGuard ? false : project.settings.codexApps,
       webSearch: opts.webSearch,
       tier: agent.tier,
       effort: opts.effort
@@ -718,6 +731,7 @@ async function runOnce(
     cleanupTools?.()
     browserRun?.cleanup()
     reference?.cleanup()
+    taskGuard?.cleanup()
     ctl.current = null
     ctl.currentRole = null
     const warning = checkWorkspaceGit()
@@ -817,7 +831,18 @@ async function runPipeline(ctl: Control, taskId: string, opts: StartOptions): Pr
     const children = task.mode !== 'plan' && !task.repo && !task.dispatchPlan ? repo.listTasks(project.id).filter((t) => t.parentId === task.id) : []
     if (children.length) {
       repo.updateTask(taskId, { column: 'done', runState: 'idle' })
-      for (const child of children) if (child.column === 'in_progress' && child.runState !== 'needs_input') startTask(child.id)
+      for (const child of children) if (child.column === 'in_progress' && child.runState !== 'needs_input') {
+        await withTaskLock(child.id, () => {
+          if (ctl.cancelled) throw new CancelledError()
+          const current = repo.getTask(child.id)
+          if (current.projectId !== project.id) throw new Error('Child task belongs to another project')
+          if (task.agentGuard && !current.agentGuard) {
+            if (isRunning(current.id)) throw new Error('Stop the active unguarded child task before restarting it')
+            repo.updateTask(current.id, { agentGuard: true })
+          }
+          startTask(current.id)
+        })
+      }
       return
     }
     task = repo.updateTask(taskId, {
@@ -888,6 +913,13 @@ async function runPipeline(ctl: Control, taskId: string, opts: StartOptions): Pr
     }
 
     const isWorkspace = task.repo === WORKSPACE_TARGET
+    if (task.agentGuard) {
+      const targets = await taskTargets(project.path, { hidden: project.settings.hiddenRepos ?? [], depth: repoScanDepth(project.settings) })
+      const visible = targets.kind === 'single' ? [targets.repo] : targets.repos
+      if (isWorkspace || !visible.includes(task.repo!) || !(await isRepositoryRoot(repoRoot(project.path, task.repo)))) {
+        throw new Error('Guarded workers require an existing project repository and their own task worktree')
+      }
+    }
     if (isWorkspace && await isRepositoryRoot(project.path)) throw new Error('Workspace tasks require a project folder that is not a git repository. Files were kept.')
     const repoPath = isWorkspace ? project.path : repoRoot(project.path, task.repo)
     if (!isWorkspace) {
@@ -1161,7 +1193,7 @@ async function runPipeline(ctl: Control, taskId: string, opts: StartOptions): Pr
         const configured = getVerifyCommands(project.settings.verifyCommands, task.repo!)
         let linkedDependencies = false
         try {
-          linkedDependencies = existsSync(join(cwd, 'package.json')) && await prepareVerifyDependencies(cwd, repoPath)
+          linkedDependencies = !task.agentGuard && existsSync(join(cwd, 'package.json')) && await prepareVerifyDependencies(cwd, repoPath)
           const base = configured.length
             ? configured.map((command) => ({ command, source: 'settings' as const }))
             : detectDefaultVerifyCommands(cwd, captured!.files.map((f) => f.path)).map((spec) => ({ ...spec, source: 'default' as const }))
@@ -1174,6 +1206,7 @@ async function runPipeline(ctl: Control, taskId: string, opts: StartOptions): Pr
             try {
               verificationResults = await runVerifyCommands({
                 cwd, commands, signal: controller.signal,
+                ...(task.agentGuard ? { sandboxRoot: cwd } : {}),
                 onProgress: (command) => setStatus(taskId, `Verifying · ${command}…`)
               })
             } finally { ctl.verification = undefined }
@@ -1464,7 +1497,12 @@ async function runPlanPipeline(
     const inherited = requests.tasks?.length
       ? prepareChildAttachments(task, parentExtraPaths, [...(opts.feedbackAttachments ?? []), ...steeredAttachments])
       : []
-    const documentPath = savePlan(project, task, requests.markdown)
+    const checkpoint = task.agentGuard ? await createCheckpoints(project) : undefined
+    if (ctl.cancelled) throw new CancelledError()
+    const documentPath = savePlan(project, task, requests.markdown, new Date(), checkpoint ? (file) => {
+      const verdict = checkGuardPath(file, { ...checkpoint.coverage, allowGitCommit: false }, project.path)
+      if (!verdict.allow) throw new Error(verdict.reason)
+    } : undefined)
     if (ctl.cancelled) throw new CancelledError()
     const targets = requests.tasks?.length
       ? await taskTargets(project.path, { hidden: project.settings.hiddenRepos ?? [], depth: repoScanDepth(project.settings) })
@@ -1559,6 +1597,9 @@ async function dispatchTask(
   }
   if (!plan.assignments.length) {
     throw new Error(`Dispatch repository failed in ${project.path}: orchestrator did not pick any repository for this task (and did not create a new one)${plan.summary ? `: ${plan.summary}` : ''}`)
+  }
+  if (task.agentGuard && plan.assignments.some((a) => a.newRepo || a.repo === WORKSPACE_TARGET || !repos.includes(a.repo))) {
+    throw new Error('Guarded tasks require an existing project repository; workspace and new repositories are not supported')
   }
   // Direct still needs repository selection before its first worker, including answers to dispatcher questions.
   const direct = task.direct && !lastWorker(task.id, workers)
