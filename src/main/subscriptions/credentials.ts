@@ -164,3 +164,32 @@ export async function agyAccountInfo(): Promise<AccountInfo> {
     return { status: AGY_AUTH_ERR.test(msg) ? 'logged-out' : 'unknown' }
   }
 }
+
+// ---------- Cursor (Cursor Agent CLI `cursor-agent`) ----------
+
+/**
+ * Checks Cursor Agent login via `cursor-agent status --format json`.
+ * Auth is a single system login (no isolated config dirs).
+ */
+export async function cursorAccountInfo(): Promise<AccountInfo> {
+  try {
+    const stdout = await run('cursor-agent', ['status', '--format', 'json'], 10_000)
+    const parsed = obj(JSON.parse(stdout))
+    const email = str(obj(parsed?.userInfo)?.email)
+    if (parsed?.isAuthenticated === true || parsed?.status === 'authenticated') {
+      let plan: string | undefined
+      try {
+        const about = obj(JSON.parse(await run('cursor-agent', ['about', '--format', 'json'], 10_000)))
+        plan = str(about?.subscriptionTier)
+      } catch {
+        /* status alone is enough */
+      }
+      return { status: 'ok', ...(email ? { email } : {}), ...(plan ? { plan } : {}) }
+    }
+    return { status: 'logged-out', ...(email ? { email } : {}) }
+  } catch (e: any) {
+    if (e?.code === 'ENOENT') return { status: 'logged-out' }
+    const msg = `${e?.stderr ?? ''} ${e?.stdout ?? ''} ${e?.message ?? ''}`
+    return { status: AGY_AUTH_ERR.test(msg) ? 'logged-out' : 'unknown' }
+  }
+}

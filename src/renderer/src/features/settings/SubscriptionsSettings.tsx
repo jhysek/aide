@@ -21,7 +21,8 @@ const MAX_OUTPUT = 256 * 1024
 const PROVIDERS: { id: SubscriptionProvider; title: string; cli: string; singleAccountNote?: string }[] = [
   { id: 'claude', title: 'Claude (Claude Code)', cli: 'claude' },
   { id: 'codex', title: 'Codex (ChatGPT)', cli: 'codex' },
-  { id: 'gemini', title: 'Gemini (Antigravity CLI)', cli: 'agy', singleAccountNote: 'Uses a single system login' }
+  { id: 'gemini', title: 'Gemini (Antigravity CLI)', cli: 'agy', singleAccountNote: 'Uses a single system login' },
+  { id: 'cursor', title: 'Cursor (cursor-agent)', cli: 'cursor-agent', singleAccountNote: 'Uses a single system login' }
 ]
 
 const STATUS: Record<SubscriptionStatus, { label: string; className: string; title?: string }> = {
@@ -105,7 +106,7 @@ export function SubscriptionsSettingsPanel() {
   return (
     <div className="space-y-5">
       <p className="text-muted">
-        Subscriptions are used through the Claude Code, Codex and Antigravity (`agy`) CLIs, never through an API key. Extra
+        Subscriptions are used through the Claude Code, Codex, Antigravity (`agy`) and Cursor Agent (`cursor-agent`) CLIs, never through an API key. Extra
         Claude and Codex accounts are stored in isolated config dirs inside aIDE. The active account is used for all new agent
         runs; a resumed session keeps the account it started with.
       </p>

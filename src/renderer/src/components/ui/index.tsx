@@ -115,13 +115,15 @@ export function ProviderDot({ provider, className }: { provider: Provider; class
   const dotCls =
     provider === 'claude' ? 'bg-claude'
       : provider === 'gemini' ? 'bg-gemini'
-        : provider === 'openrouter' ? 'bg-violet-400'
-          : 'bg-codex'
+        : provider === 'cursor' ? 'bg-cursor'
+          : provider === 'openrouter' ? 'bg-violet-400'
+            : 'bg-codex'
   const glow =
     provider === 'claude' ? 'rgb(236 139 94 / .7)'
       : provider === 'gemini' ? 'rgb(76 141 246 / .7)'
-        : provider === 'openrouter' ? 'rgb(167 139 250 / .7)'
-          : 'rgb(61 220 151 / .7)'
+        : provider === 'cursor' ? 'rgb(245 78 0 / .7)'
+          : provider === 'openrouter' ? 'rgb(167 139 250 / .7)'
+            : 'rgb(61 220 151 / .7)'
   return (
     <span
       className={cn('inline-block h-2 w-2 shrink-0 rounded-full', dotCls, className)}
@@ -134,8 +136,9 @@ export function AgentChip({ provider, label, className }: { provider: Provider; 
   const chipCls =
     provider === 'claude' ? 'border-claude/25 bg-claude/10 text-claude'
       : provider === 'gemini' ? 'border-gemini/25 bg-gemini/10 text-gemini'
-        : provider === 'openrouter' ? 'border-violet-400/25 bg-violet-400/10 text-violet-400'
-          : 'border-codex/25 bg-codex/10 text-codex'
+        : provider === 'cursor' ? 'border-cursor/25 bg-cursor/10 text-cursor'
+          : provider === 'openrouter' ? 'border-violet-400/25 bg-violet-400/10 text-violet-400'
+            : 'border-codex/25 bg-codex/10 text-codex'
   return (
     <span
       className={cn(

@@ -103,6 +103,12 @@ export async function resolveMcpForRun({ projectId, readOnly, provider, projectT
       skipped: enabled.map((s) => `MCP server "${s.name}" skipped: Antigravity CLI (agy) does not support per-run MCP injection; configure it in agy instead.`)
     }
   }
+  if (provider === 'cursor') {
+    return {
+      servers: [],
+      skipped: enabled.map((s) => `MCP server "${s.name}" skipped: Cursor Agent (cursor-agent) does not support per-run MCP injection; configure it in ~/.cursor/mcp.json instead.`)
+    }
+  }
   const servers: ResolvedMcp[] = [
     ...(projectTools ? [builtinProjectTools(projectTools.file, projectTools.script, projectTools.execPath)] : []),
     ...(agentTools ? [builtinAgentTools(agentTools.file, agentTools.script, agentTools.execPath)] : []),

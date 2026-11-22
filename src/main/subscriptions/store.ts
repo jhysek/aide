@@ -19,13 +19,14 @@ interface StoredState {
 }
 
 export const SUBSCRIPTIONS_KEY = 'subscriptions.accounts'
-export const PROVIDERS: SubscriptionProvider[] = ['claude', 'codex', 'gemini']
+export const PROVIDERS: SubscriptionProvider[] = ['claude', 'codex', 'gemini', 'cursor']
 export const DEFAULT_LABEL = 'Default (system CLI login)'
-/** Env var each CLI reads to locate its config dir, or null when only the system login is supported (`agy`). */
+/** Env var each CLI reads to locate its config dir, or null when only the system login is supported (`agy`, `cursor-agent`). */
 export const CONFIG_ENV: Record<SubscriptionProvider, 'CLAUDE_CONFIG_DIR' | 'CODEX_HOME' | null> = {
   claude: 'CLAUDE_CONFIG_DIR',
   codex: 'CODEX_HOME',
-  gemini: null
+  gemini: null,
+  cursor: null
 }
 
 let baseDir: string | null = null
@@ -47,7 +48,8 @@ export function isManagedDir(dir: string): boolean {
   return !!rel && !rel.startsWith('..') && !isAbsolute(rel) && rel.split(/[\\/]/).length === 2
 }
 
-const isProvider = (v: unknown): v is SubscriptionProvider => v === 'claude' || v === 'codex' || v === 'gemini'
+const isProvider = (v: unknown): v is SubscriptionProvider =>
+  v === 'claude' || v === 'codex' || v === 'gemini' || v === 'cursor'
 
 function load(): StoredState {
   let raw: unknown
@@ -61,7 +63,7 @@ function load(): StoredState {
   const accounts = (Array.isArray(o.accounts) ? o.accounts : []).filter(
     (a: any): a is StoredAccount => a && typeof a.id === 'string' && isProvider(a.provider) && typeof a.configDir === 'string'
   ).map((a: StoredAccount) => ({ id: a.id, provider: a.provider, label: typeof a.label === 'string' ? a.label : null, configDir: a.configDir, addedAt: typeof a.addedAt === 'number' ? a.addedAt : 0 }))
-  const active = { claude: null, codex: null, gemini: null } as StoredState['active']
+  const active = { claude: null, codex: null, gemini: null, cursor: null } as StoredState['active']
   for (const p of PROVIDERS) {
     const id = o.active?.[p]
     if (typeof id === 'string' && accounts.some((a) => a.id === id && a.provider === p)) active[p] = id
@@ -80,9 +82,13 @@ export function normalizeLabel(label: unknown): string | null {
 }
 
 export const isDefaultId = (id: string): boolean =>
-  id === DEFAULT_ACCOUNT_ID.claude || id === DEFAULT_ACCOUNT_ID.codex || id === DEFAULT_ACCOUNT_ID.gemini
+  id === DEFAULT_ACCOUNT_ID.claude || id === DEFAULT_ACCOUNT_ID.codex || id === DEFAULT_ACCOUNT_ID.gemini || id === DEFAULT_ACCOUNT_ID.cursor
 export const defaultProvider = (id: string): SubscriptionProvider | null =>
-  id === DEFAULT_ACCOUNT_ID.claude ? 'claude' : id === DEFAULT_ACCOUNT_ID.codex ? 'codex' : id === DEFAULT_ACCOUNT_ID.gemini ? 'gemini' : null
+  id === DEFAULT_ACCOUNT_ID.claude ? 'claude'
+    : id === DEFAULT_ACCOUNT_ID.codex ? 'codex'
+      : id === DEFAULT_ACCOUNT_ID.gemini ? 'gemini'
+        : id === DEFAULT_ACCOUNT_ID.cursor ? 'cursor'
+          : null
 
 export function storedAccounts(provider?: SubscriptionProvider): StoredAccount[] {
   const all = load().accounts

@@ -167,7 +167,7 @@ async function execute(project: Project, turn: ActiveTurn): Promise<void> {
     if (turn.mode === 'agent') {
       authorize()
       chain = chain.filter((agent) => {
-        const compatibility = agent.provider !== 'gemini' && checkRuntimeGuardCompatibility(agent.provider, 'agent')
+        const compatibility = agent.provider !== 'gemini' && agent.provider !== 'cursor' && checkRuntimeGuardCompatibility(agent.provider, 'agent')
         if (!compatibility) return false
         compatibilities.set(agent, compatibility)
         return true

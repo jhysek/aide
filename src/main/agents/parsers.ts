@@ -284,3 +284,109 @@ export function parseGeminiLine(obj: any, state: GeminiParseState): AgentEvent[]
   }
   return out
 }
+
+export interface CursorParseState {
+  sessionId: string | null
+  finalText: string
+  /** Accumulated streaming deltas when `--stream-partial-output` is on. */
+  streamedText: string
+  structured: unknown
+  isError: boolean
+  errorMessage?: string
+  rateLimited?: boolean
+  resultEmitted?: boolean
+  startedTools?: Set<string>
+}
+
+function cursorToolEntry(toolCall: Record<string, unknown> | null | undefined): { name: string; args: unknown; result?: unknown } | null {
+  if (!toolCall || typeof toolCall !== 'object') return null
+  for (const [key, value] of Object.entries(toolCall)) {
+    if (!value || typeof value !== 'object') continue
+    const v = value as Record<string, unknown>
+    if (key === 'function' && typeof v.name === 'string') {
+      let args: unknown = v.arguments
+      if (typeof args === 'string') {
+        try { args = JSON.parse(args) } catch { /* keep string */ }
+      }
+      return { name: v.name, args, result: v.result }
+    }
+    const name = key.replace(/ToolCall$/, '') || key
+    return { name, args: v.args, result: v.result }
+  }
+  return null
+}
+
+/** Maps one line of `cursor-agent -p --output-format stream-json` to normalized events. */
+export function parseCursorLine(obj: any, state: CursorParseState): AgentEvent[] {
+  const out: AgentEvent[] = []
+  switch (obj?.type) {
+    case 'system':
+      if (obj.subtype === 'init' && typeof obj.session_id === 'string' && obj.session_id) {
+        state.sessionId = obj.session_id
+        out.push({ type: 'session', sessionId: obj.session_id })
+      }
+      break
+    case 'thinking':
+      if (obj.subtype === 'delta' && typeof obj.text === 'string' && obj.text) {
+        out.push({ type: 'thinking', text: obj.text })
+      }
+      break
+    case 'assistant': {
+      // With --stream-partial-output: only timestamp_ms present (no model_call_id) is new text.
+      // Without partial streaming, take complete assistant messages (no timestamp_ms).
+      const streaming = typeof obj.timestamp_ms === 'number'
+      const duplicate = streaming && obj.model_call_id != null
+      const finalFlush = !streaming && state.streamedText.length > 0
+      if (duplicate || finalFlush) break
+      const text = stringifyContent(obj.message?.content)
+      if (!text) break
+      if (streaming) {
+        state.streamedText += text
+        out.push({ type: 'text', text })
+      } else {
+        state.finalText = text
+        out.push({ type: 'text', text })
+      }
+      break
+    }
+    case 'tool_call': {
+      const entry = cursorToolEntry(obj.tool_call)
+      if (!entry) break
+      const callId = typeof obj.call_id === 'string' ? obj.call_id : ''
+      const started = (state.startedTools ??= new Set())
+      if (obj.subtype === 'started') {
+        if (callId) started.add(callId)
+        out.push({ type: 'tool', name: entry.name, input: summarizeToolInput(entry.name, entry.args) })
+      } else if (obj.subtype === 'completed') {
+        if (callId && !started.has(callId)) {
+          started.add(callId)
+          out.push({ type: 'tool', name: entry.name, input: summarizeToolInput(entry.name, entry.args) })
+        }
+        const success = entry.result && typeof entry.result === 'object' ? (entry.result as any).success : undefined
+        const failure = entry.result && typeof entry.result === 'object' ? (entry.result as any).error ?? (entry.result as any).failure : undefined
+        const output = success != null
+          ? (typeof success === 'string' ? success : stringifyContent(success.content ?? success))
+          : failure != null
+            ? (typeof failure === 'string' ? failure : stringifyContent(failure))
+            : stringifyContent(entry.result)
+        out.push({ type: 'tool_result', output: clip(output), isError: failure != null })
+      }
+      break
+    }
+    case 'result': {
+      if (typeof obj.session_id === 'string' && obj.session_id && !state.sessionId) {
+        state.sessionId = obj.session_id
+        out.push({ type: 'session', sessionId: obj.session_id })
+      }
+      if (typeof obj.result === 'string') state.finalText = obj.result
+      else if (!state.finalText && state.streamedText) state.finalText = state.streamedText
+      state.isError = !!obj.is_error || (typeof obj.subtype === 'string' && obj.subtype !== 'success')
+      if (typeof obj.error === 'string' && obj.error) state.errorMessage = obj.error
+      if (obj.usage && typeof obj.usage === 'object') out.push(normalizeUsage('cursor', obj.usage))
+      state.resultEmitted = true
+      out.push({ type: 'result', text: state.finalText || structuredText(state.structured), isError: state.isError })
+      break
+    }
+  }
+  return out
+}

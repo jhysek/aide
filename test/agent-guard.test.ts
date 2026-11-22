@@ -258,7 +258,7 @@ describe('private setup and compatibility admission', () => {
 
   it('does not claim support for any provider/version/profile without integration evidence', () => {
     mockArtifact()
-    for (const provider of ['claude', 'codex', 'openrouter', 'gemini'] as const) {
+    for (const provider of ['claude', 'codex', 'openrouter', 'gemini', 'cursor'] as const) {
       expect(compatibility.guardCompatibility(provider, 'latest', 'agent')).toBeNull()
       expect(() => prepareGuard({ provider, cliVersion: 'latest', profile: 'agent', context: ctx })).toThrow('Agent guard unavailable for this provider/CLI version')
     }

@@ -1,13 +1,13 @@
-export type SubscriptionProvider = 'claude' | 'codex' | 'gemini'
+export type SubscriptionProvider = 'claude' | 'codex' | 'gemini' | 'cursor'
 
 export type SubscriptionStatus = 'ok' | 'logged-out' | 'expired' | 'unknown'
 
-/** A Claude Code, Codex CLI or Antigravity CLI (`agy`) login. Tokens never leave the main process. */
+/** A Claude Code, Codex CLI, Antigravity CLI (`agy`) or Cursor Agent (`cursor-agent`) login. Tokens never leave the main process. */
 export interface SubscriptionAccount {
   id: string
   provider: SubscriptionProvider
   label: string
-  /** null = the CLI's default config dir (~/.claude, ~/.codex or ~/.gemini/antigravity-cli). */
+  /** null = the CLI's default config dir (~/.claude, ~/.codex, ~/.gemini/antigravity-cli or ~/.cursor). */
   configDir: string | null
   email?: string
   plan?: string
@@ -20,6 +20,7 @@ export interface SubscriptionAccounts {
   claude: SubscriptionAccount[]
   codex: SubscriptionAccount[]
   gemini: SubscriptionAccount[]
+  cursor: SubscriptionAccount[]
 }
 
 export interface SubscriptionLogin {
@@ -32,7 +33,8 @@ export interface SubscriptionLogin {
 export const DEFAULT_ACCOUNT_ID: Record<SubscriptionProvider, string> = {
   claude: 'claude-default',
   codex: 'codex-default',
-  gemini: 'gemini-default'
+  gemini: 'gemini-default',
+  cursor: 'cursor-default'
 }
 export const MAX_ACCOUNT_LABEL = 60
 export const subscriptionLoginTerminalId = (accountId: string): string => `subscription-login-${accountId}`

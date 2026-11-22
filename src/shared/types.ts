@@ -1,4 +1,4 @@
-export type Provider = 'claude' | 'codex' | 'gemini' | 'openrouter'
+export type Provider = 'claude' | 'codex' | 'gemini' | 'cursor' | 'openrouter'
 
 /** Loose files in a project folder that is not itself a repository. */
 export const WORKSPACE_TARGET = '@workspace'
@@ -582,7 +582,7 @@ export interface UsageWindow {
 }
 
 export interface ProviderUsage {
-  provider: 'claude' | 'codex' | 'gemini'
+  provider: 'claude' | 'codex' | 'gemini' | 'cursor'
   status: 'ok' | 'unavailable' | 'error'
   fiveHour: UsageWindow | null
   weekly: UsageWindow | null
@@ -598,4 +598,5 @@ export interface SubscriptionUsage {
   claude: ProviderUsage
   codex: ProviderUsage
   gemini: ProviderUsage
+  cursor: ProviderUsage
 }

@@ -9,26 +9,30 @@ import { useOpenRouter } from '@/features/projects/OpenRouterSettings'
 import { cn } from '@/lib/cn'
 import { useStore } from '@/store/useStore'
 
-const TIER_DEFAULTS: Record<Tier, Array<{ provider: 'claude' | 'codex' | 'gemini'; model: string; label: string }>> = {
+const TIER_DEFAULTS: Record<Tier, Array<{ provider: 'claude' | 'codex' | 'gemini' | 'cursor'; model: string; label: string }>> = {
   hard: [
     { provider: 'claude', model: 'claude-opus-5-5', label: 'Opus 5.5' },
     { provider: 'codex', model: 'gpt-6.1-sol', label: 'Sol 6.1' },
-    { provider: 'gemini', model: 'gemini-4-neon-high', label: 'Gemini 4 Neon (High)' }
+    { provider: 'gemini', model: 'gemini-4-neon-high', label: 'Gemini 4 Neon (High)' },
+    { provider: 'cursor', model: 'composer-2.5', label: 'Composer 2.5' }
   ],
   standard: [
     { provider: 'claude', model: 'claude-sonnet-5-5', label: 'Sonnet 5.5' },
     { provider: 'codex', model: 'gpt-6.1-terra', label: 'Terra 6.1' },
-    { provider: 'gemini', model: 'gemini-4-neon-medium', label: 'Gemini 4 Neon (Medium)' }
+    { provider: 'gemini', model: 'gemini-4-neon-medium', label: 'Gemini 4 Neon (Medium)' },
+    { provider: 'cursor', model: 'grok-4.7-high', label: 'Grok 4.7 (High)' }
   ],
   light: [
     { provider: 'claude', model: 'claude-sonnet-5-5', label: 'Sonnet 5.5' },
     { provider: 'codex', model: 'gpt-6.1-terra', label: 'Terra 6.1' },
-    { provider: 'gemini', model: 'gemini-3.8-flash-high', label: 'Gemini 3.8 Flash (High)' }
+    { provider: 'gemini', model: 'gemini-3.8-flash-high', label: 'Gemini 3.8 Flash (High)' },
+    { provider: 'cursor', model: 'composer-2.5-fast', label: 'Composer 2.5 Fast' }
   ],
   trivial: [
     { provider: 'claude', model: 'claude-haiku-5-5', label: 'Haiku 5.5' },
     { provider: 'codex', model: 'gpt-6-luna', label: 'Luna 6' },
-    { provider: 'gemini', model: 'gemini-3.8-flash-low', label: 'Gemini 3.8 Flash (Low)' }
+    { provider: 'gemini', model: 'gemini-3.8-flash-low', label: 'Gemini 3.8 Flash (Low)' },
+    { provider: 'cursor', model: 'auto', label: 'Auto' }
   ]
 }
 
@@ -357,7 +361,7 @@ export function WorkersSettingsPanel() {
         })}
       </div>
       <p className="text-[11.5px] text-faint">
-        If all models configured in a tier hit their limits, aide automatically falls back through any remaining subscription providers (Claude → Codex → Gemini) and enabled OpenRouter fallback models.
+        If all models configured in a tier hit their limits, aide automatically falls back through any remaining subscription providers (Claude → Codex → Gemini → Cursor) and enabled OpenRouter fallback models.
       </p>
     </div>
   )

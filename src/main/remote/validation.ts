@@ -49,7 +49,7 @@ export const record = <T>(validator: Validator<T>, key: Validator<string>, max: 
   return Object.fromEntries(entries.map(([k, item]) => [key(k), validator(item)]))
 }
 export const finiteNumber: Validator<number> = (value) => typeof value === 'number' && Number.isFinite(value) ? value : invalid('Expected a number.')
-const providers = ['claude', 'codex', 'gemini', 'openrouter'] as const
+const providers = ['claude', 'codex', 'gemini', 'cursor', 'openrouter'] as const
 const tiers = ['trivial', 'light', 'standard', 'hard'] as const
 const agentShape = object({ provider: enumeration(providers), model: string(256, true), tier: optional(enumeration(tiers)), label: optional(string(256)) })
 export const agentConfig: Validator<AgentConfig> = (value) => {

@@ -61,6 +61,15 @@ export function ModelPicker({ models, value, onChange, disabled, label = 'Model'
                 </option>
               ))}
           </optgroup>
+          <optgroup label="Cursor (cursor-agent)">
+            {models
+              .filter((m) => m.provider === 'cursor')
+              .map((m) => (
+                <option key={m.model} value={`cursor:${m.model}`}>
+                  {m.label}
+                </option>
+              ))}
+          </optgroup>
           <optgroup label={openrouter.length ? 'OpenRouter (API key · Codex runtime)' : 'OpenRouter (choose models in OpenRouter settings)'}>
             {openrouter.map((m) => {
               const problems = openRouterIssues(m.openrouter, { structuredOutput: requires?.structuredOutput })

@@ -266,6 +266,48 @@ async function fetchGemini(): Promise<ProviderUsage> {
   }
 }
 
+// ---------- Cursor (Cursor Agent CLI `cursor-agent`) ----------
+
+/** Cursor Agent has no public rate-limit CLI; surface login + plan only. */
+async function fetchCursor(): Promise<ProviderUsage> {
+  const out = base('cursor')
+  try {
+    const statusOut = await new Promise<string>((resolve, reject) =>
+      execFile('cursor-agent', ['status', '--format', 'json'], { env: agentEnv(), timeout: 10_000 }, (err, outStr) =>
+        err ? reject(err) : resolve(outStr)
+      )
+    )
+    const status = obj(JSON.parse(statusOut))
+    if (!(status?.isAuthenticated === true || status?.status === 'authenticated')) {
+      return { ...out, message: `Not logged in — log in in ${LOGIN_HINT}` }
+    }
+    let plan: string | undefined
+    try {
+      const aboutOut = await new Promise<string>((resolve, reject) =>
+        execFile('cursor-agent', ['about', '--format', 'json'], { env: agentEnv(), timeout: 10_000 }, (err, outStr) =>
+          err ? reject(err) : resolve(outStr)
+        )
+      )
+      const tier = obj(JSON.parse(aboutOut))?.subscriptionTier
+      if (typeof tier === 'string' && tier) plan = tier
+    } catch {
+      /* plan is optional */
+    }
+    return {
+      ...out,
+      status: 'ok',
+      ...(plan ? { plan } : {}),
+      message: 'Usage percent is not available from Cursor Agent CLI',
+      source: 'api'
+    }
+  } catch (e: any) {
+    if (e?.code === 'ENOENT') return { ...out, message: 'Cursor Agent CLI (`cursor-agent`) not found' }
+    const msg = `${e?.stderr ?? ''} ${e?.stdout ?? ''} ${e?.message ?? ''}`
+    if (AGY_AUTH_ERR.test(msg)) return { ...out, message: `Not logged in — log in in ${LOGIN_HINT}` }
+    return { ...out, message: 'Could not read Cursor Agent status' }
+  }
+}
+
 // ---------- cache ----------
 
 const TTL = 60_000
@@ -292,12 +334,13 @@ export function invalidateUsageCache(): void {
 export async function getSubscriptionUsage(opts?: { force?: boolean; minAge?: number }): Promise<SubscriptionUsage> {
   if (cache && Date.now() - cache.at < (opts?.force ? opts.minAge ?? 0 : TTL)) return cache.value
   const gen = generation
-  const [claude, codex, gemini] = await Promise.all([
+  const [claude, codex, gemini, cursor] = await Promise.all([
     once('claude', fetchClaude),
     once('codex', fetchCodex),
-    once('gemini', fetchGemini)
+    once('gemini', fetchGemini),
+    once('cursor', fetchCursor)
   ])
-  const value = { claude, codex, gemini }
+  const value = { claude, codex, gemini, cursor }
   // A result fetched for an account that is no longer active must not be cached.
   if (gen === generation) cache = { at: Date.now(), value }
   return value

@@ -15,7 +15,7 @@ export function pickWorker(workers: AgentConfig[], tier: Tier, suggested?: numbe
   return { worker: workers[0], index: 0 }
 }
 
-const NATIVE_FAMILIES: readonly string[] = ['claude', 'codex', 'gemini']
+const NATIVE_FAMILIES: readonly string[] = ['claude', 'codex', 'gemini', 'cursor']
 
 /**
  * Prefers a reviewer from a different native model family than the worker to reduce shared blind spots.

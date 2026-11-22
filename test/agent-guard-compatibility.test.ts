@@ -87,7 +87,7 @@ describe('agent launch profile policy', () => {
 describe('agent guard compatibility admission', () => {
   it('refuses every unverified provider/CLI/profile by default without spawning CLIs or real models', () => {
     const probe = vi.fn(() => '2.1.330 (Claude Code)')
-    for (const provider of ['claude', 'codex', 'openrouter', 'gemini'] as const) {
+    for (const provider of ['claude', 'codex', 'openrouter', 'gemini', 'cursor'] as const) {
       for (const profile of ['agent', 'worker']) {
         expect(guardCompatibility(provider, '2.1.330', profile)).toBeNull()
         expect(() => requireGuardCompatibility(provider, '2.1.330', profile)).toThrow(GUARD_UNAVAILABLE_MESSAGE)

@@ -3,6 +3,7 @@ import { join } from 'node:path'
 import type { ModelOption, Provider } from '@shared/types'
 import { claudeAdapter } from './claudeAdapter'
 import { codexAdapter } from './codexAdapter'
+import { cursorAdapter } from './cursorAdapter'
 import { geminiAdapter } from './geminiAdapter'
 import { openrouterAdapter } from './openrouterAdapter'
 import { enabledCatalogModels } from '../openrouter/catalog'
@@ -14,6 +15,7 @@ const adapters: Record<Provider, AgentAdapter> = {
   claude: claudeAdapter,
   codex: codexAdapter,
   gemini: geminiAdapter,
+  cursor: cursorAdapter,
   openrouter: openrouterAdapter
 }
 
@@ -67,6 +69,16 @@ const GEMINI_MODELS: ModelOption[] = [
   { provider: 'gemini', model: 'gemini-3.8-flash-low', label: 'Gemini 3.8 Flash (Low)', description: 'Fastest, for trivial tasks' }
 ]
 
+/** Verified with Cursor Agent CLI (`cursor-agent --list-models`, 2026.11.13), ordered most capable first. */
+const CURSOR_MODELS: ModelOption[] = [
+  { provider: 'cursor', model: 'composer-2.5', label: 'Composer 2.5', description: 'Most capable Cursor coding model' },
+  { provider: 'cursor', model: 'composer-2.5-fast', label: 'Composer 2.5 Fast', description: 'Fast everyday coding' },
+  { provider: 'cursor', model: 'grok-4.7-high', label: 'Grok 4.7 (High)', description: 'Planning, review, hard work' },
+  { provider: 'cursor', model: 'grok-4.7-medium', label: 'Grok 4.7 (Medium)', description: 'Everyday coding' },
+  { provider: 'cursor', model: 'grok-4.7-low', label: 'Grok 4.7 (Low)', description: 'Fast, for trivial tasks' },
+  { provider: 'cursor', model: 'auto', label: 'Auto', description: 'Cursor picks the model' }
+]
+
 export function listModels(): ModelOption[] {
-  return [...CLAUDE_MODELS, ...codexModels(), ...GEMINI_MODELS, ...enabledCatalogModels()]
+  return [...CLAUDE_MODELS, ...codexModels(), ...GEMINI_MODELS, ...CURSOR_MODELS, ...enabledCatalogModels()]
 }

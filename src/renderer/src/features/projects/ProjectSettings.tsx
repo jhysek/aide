@@ -305,7 +305,7 @@ function SettingsBody({ project, onClose }: { project: Project; onClose: () => v
           {Object.keys(draft.settings.mcpOverrides ?? {}).length > 0 && <Button size="sm" variant="ghost" onClick={() => setSetting('mcpOverrides', undefined)}>Use global defaults</Button>}
         </Section>}
 
-        <Section title="Agents" description="Who does what. Subscriptions are used through the Claude Code, Codex and Antigravity (`agy`) CLIs; OpenRouter models use your API key through Codex and the shared weekly limit.">
+        <Section title="Agents" description="Who does what. Subscriptions are used through the Claude Code, Codex, Antigravity (`agy`) and Cursor Agent (`cursor-agent`) CLIs; OpenRouter models use your API key through Codex and the shared weekly limit.">
           <div className="mb-2 flex flex-wrap gap-1.5">
             <Button size="sm" variant="ghost" onClick={() => useStore.getState().set({ globalSettingsOpen: true, globalSettingsTab: 'subscriptions' })}>Manage subscriptions</Button>
             <Button size="sm" variant="ghost" onClick={() => useStore.getState().set({ globalSettingsOpen: true, globalSettingsTab: 'workers' })}>
@@ -348,7 +348,7 @@ function SettingsBody({ project, onClose }: { project: Project; onClose: () => v
             />
             <span>
               Prefer a different model family for review
-              <span className="block text-[11.5px] text-faint">When the worker and reviewer share a provider, review uses a hard/standard worker from another provider (Claude/Codex/Gemini).</span>
+              <span className="block text-[11.5px] text-faint">When the worker and reviewer share a provider, review uses a hard/standard worker from another provider (Claude/Codex/Gemini/Cursor).</span>
             </span>
           </label>
           <label className="mt-3 flex items-start gap-2 text-[12.5px] text-muted">

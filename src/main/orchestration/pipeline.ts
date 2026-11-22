@@ -109,7 +109,7 @@ interface Control {
   agentGuard: boolean
   current: AgentProcess | null
   verification?: AbortController
-  /** Providers (`claude`, `codex`, `gemini`) or OpenRouter models (`openrouter:model`) that hit limits or were unavailable during this pipeline run. */
+  /** Providers (`claude`, `codex`, `gemini`, `cursor`) or OpenRouter models (`openrouter:model`) that hit limits or were unavailable during this pipeline run. */
   exhausted: Set<string>
   /** Steering messages from the user, waiting to be delivered to the worker. */
   steering: SteeringMessage[]

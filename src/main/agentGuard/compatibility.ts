@@ -33,7 +33,7 @@ export interface GuardCompatibility {
 const VERIFIED_PROFILES: readonly GuardCompatibility[] = Object.freeze([])
 
 export function isVerifiedGuardEntry(entry: GuardCompatibility): boolean {
-  if (entry.provider === 'gemini') return false
+  if (entry.provider === 'gemini' || entry.provider === 'cursor') return false
   if (!entry.cliVersion.trim() || !entry.profile.trim() || !entry.evidence.trim()) return false
   const proof = entry.proof
   return !!(
@@ -51,7 +51,7 @@ export function guardCompatibility(
   profile: string,
   profiles: readonly GuardCompatibility[] = VERIFIED_PROFILES
 ): GuardCompatibility | null {
-  if (provider === 'gemini') return null
+  if (provider === 'gemini' || provider === 'cursor') return null
   const version = cliVersion.trim()
   const prof = profile.trim()
   if (!version || !prof) return null
@@ -78,7 +78,7 @@ export function requireGuardCompatibility(
 }
 
 export function parseCliVersion(provider: Provider, rawOutput: string): string | null {
-  if (provider === 'gemini') return null
+  if (provider === 'gemini' || provider === 'cursor') return null
   const match = rawOutput.match(/\b(\d+\.\d+\.\d+(?:[-+][\w.-]+)?)\b/)
   return match ? match[1] : null
 }
@@ -89,7 +89,7 @@ const defaultProbe: CliVersionProbe = (cmd, args) =>
   execFileSync(cmd, args, { encoding: 'utf8', timeout: 3_000, env: agentEnv(), stdio: ['ignore', 'pipe', 'pipe'] })
 
 export function detectCliVersion(provider: Provider, probe: CliVersionProbe = defaultProbe): string | null {
-  if (provider === 'gemini') return null
+  if (provider === 'gemini' || provider === 'cursor') return null
   const cmd = provider === 'claude' ? 'claude' : 'codex'
   try {
     return parseCliVersion(provider, probe(cmd, ['--version']))
@@ -103,7 +103,7 @@ export function checkRuntimeGuardCompatibility(
   profile: string,
   opts?: { probe?: CliVersionProbe; profiles?: readonly GuardCompatibility[] }
 ): GuardCompatibility | null {
-  if (provider === 'gemini') return null
+  if (provider === 'gemini' || provider === 'cursor') return null
   const profiles = opts?.profiles ?? VERIFIED_PROFILES
   const prof = profile.trim()
   if (!prof || !profiles.some((entry) => entry.provider === provider && entry.profile === prof && isVerifiedGuardEntry(entry))) {

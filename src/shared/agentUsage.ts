@@ -10,30 +10,36 @@ export const counter = (value: unknown): number | undefined =>
  * (never intermediate assistant/step progress or duplicate modelUsage maps).
  * Missing or invalid counters remain undefined; zero is preserved distinctly from missing.
  */
-export function normalizeUsage(provider: 'claude' | 'codex' | 'gemini', raw: any, cost?: unknown): UsageEvent {
+export function normalizeUsage(provider: 'claude' | 'codex' | 'gemini' | 'cursor', raw: any, cost?: unknown): UsageEvent {
   const u = raw && typeof raw === 'object' ? raw : {}
-  const inputTokens = counter(u.input_tokens)
-  const outputTokens = counter(u.output_tokens)
+  const inputTokens = counter(provider === 'cursor' ? u.inputTokens ?? u.input_tokens : u.input_tokens)
+  const outputTokens = counter(provider === 'cursor' ? u.outputTokens ?? u.output_tokens : u.output_tokens)
   const cacheReadTokens = counter(
     provider === 'codex'
       ? u.cached_input_tokens
       : provider === 'claude'
         ? u.cache_read_input_tokens
-        : u.cache_read_tokens
+        : provider === 'cursor'
+          ? u.cacheReadTokens ?? u.cache_read_tokens
+          : u.cache_read_tokens
   )
   const cacheWriteTokens = counter(
     provider === 'claude'
       ? u.cache_creation_input_tokens
       : provider === 'codex'
         ? u.cache_write_input_tokens
-        : u.cache_write_tokens
+        : provider === 'cursor'
+          ? u.cacheWriteTokens ?? u.cache_write_tokens
+          : u.cache_write_tokens
   )
   const reasoningTokens = counter(
     provider === 'claude'
       ? u.output_tokens_details?.thinking_tokens
       : provider === 'codex'
         ? u.reasoning_output_tokens
-        : u.thinking_tokens
+        : provider === 'cursor'
+          ? u.reasoningTokens ?? u.thinking_tokens
+          : u.thinking_tokens
   )
   const totalInputTokens =
     provider === 'claude'

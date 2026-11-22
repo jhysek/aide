@@ -27,7 +27,7 @@ export function isUnavailableError(
 }
 
 const MODEL_UNAVAILABLE_RE =
-  /model (?:\S+ )?(?:was |is )?not found|model [^\n]{0,80}does not exist|(?:not supported|unsupported)[^\n]{0,60}\bmodel\b|model (?:\S+ )?is (?:currently )?(?:not available|unavailable|not supported|unsupported)|do(?:es)? not have access to[^\n]{0,60}\bmodel\b|unknown model|invalid model|model_not_found/i
+  /model (?:\S+ )?(?:was |is )?not found|model [^\n]{0,80}does not exist|(?:not supported|unsupported)[^\n]{0,60}\bmodel\b|model (?:\S+ )?is (?:currently )?(?:not available|unavailable|not supported|unsupported)|model unavailable|do(?:es)? not have access to[^\n]{0,60}\bmodel\b|unknown model|invalid model|model_not_found|switch to an included model/i
 
 /** True when only the requested model is unavailable (unknown, retired or not entitled), so another model may still work. */
 export function isModelUnavailableError(

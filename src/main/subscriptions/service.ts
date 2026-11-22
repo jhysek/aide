@@ -13,7 +13,7 @@ import {
 import { agentEnv } from '../env'
 import { ensureTerminal, killTerminal } from '../terminal/ptyManager'
 import { invalidateUsageCache } from '../usage'
-import { agyAccountInfo, claudeAccountInfo, claudeDefaultDir, codexAccountInfo, codexDefaultHome, deleteClaudeKeychainEntry, type AccountInfo } from './credentials'
+import { agyAccountInfo, claudeAccountInfo, claudeDefaultDir, codexAccountInfo, codexDefaultHome, cursorAccountInfo, deleteClaudeKeychainEntry, type AccountInfo } from './credentials'
 import {
   CONFIG_ENV,
   DEFAULT_LABEL,
@@ -39,19 +39,23 @@ function changed(): void {
   for (const fn of listeners) { try { fn() } catch { /* a closed window must not fail the action */ } }
 }
 
-// Verified with Antigravity CLI (`agy`) 1.5.13: interactive `agy` handles login; `agy -p /logout` signs out.
+// Verified with Antigravity CLI (`agy`) 1.5.13 and Cursor Agent CLI (`cursor-agent`) 2026.11.13.
 const CLI: Record<SubscriptionProvider, { command: string; name: string; login: string[]; logout: string[] }> = {
   claude: { command: 'claude', name: 'Claude Code', login: ['auth', 'login', '--claudeai'], logout: ['auth', 'logout'] },
   codex: { command: 'codex', name: 'Codex', login: ['login'], logout: ['logout'] },
-  gemini: { command: 'agy', name: 'Antigravity CLI', login: [], logout: ['-p', '/logout'] }
+  gemini: { command: 'agy', name: 'Antigravity CLI', login: [], logout: ['-p', '/logout'] },
+  cursor: { command: 'cursor-agent', name: 'Cursor Agent', login: ['login'], logout: ['logout'] }
 }
 
 const info = (provider: SubscriptionProvider, configDir: string | null): Promise<AccountInfo> =>
-  (provider === 'claude' ? claudeAccountInfo(configDir) : provider === 'codex' ? codexAccountInfo(configDir) : agyAccountInfo())
+  (provider === 'claude' ? claudeAccountInfo(configDir)
+    : provider === 'codex' ? codexAccountInfo(configDir)
+      : provider === 'cursor' ? cursorAccountInfo()
+        : agyAccountInfo())
     .catch((): AccountInfo => ({ status: 'unknown' }))
 
 export async function listAccounts(): Promise<SubscriptionAccounts> {
-  const out: SubscriptionAccounts = { claude: [], codex: [], gemini: [] }
+  const out: SubscriptionAccounts = { claude: [], codex: [], gemini: [], cursor: [] }
   await Promise.all(PROVIDERS.map(async (provider) => {
     const active = activeAccountId(provider)
     const stored = storedAccounts(provider)
@@ -124,6 +128,7 @@ export function loginAccount(id: string): SubscriptionLogin {
 
 export async function addAccount(provider: SubscriptionProvider, label?: string): Promise<{ account: SubscriptionAccount; login: SubscriptionLogin }> {
   if (provider === 'gemini') throw Error('Antigravity CLI (`agy`) supports a single system login; multiple isolated accounts are not supported.')
+  if (provider === 'cursor') throw Error('Cursor Agent (`cursor-agent`) supports a single system login; multiple isolated accounts are not supported.')
   if (provider !== 'claude' && provider !== 'codex') throw Error('Unknown subscription provider.')
   requireCli(provider)
   const stored = createAccount(provider, label)
@@ -147,7 +152,7 @@ function logout(provider: SubscriptionProvider, env: Record<string, string>): Pr
 
 /**
  * Added account: logs out, deletes its keychain entry and config dir, and forgets it.
- * Default account: signs the system CLI out (also affects `claude` / `codex` / `agy` in the user's terminal).
+ * Default account: signs the system CLI out (also affects `claude` / `codex` / `agy` / `cursor-agent` in the user's terminal).
  * Runs already in progress keep their env; only new runs see the change.
  */
 export async function removeAccount(id: string): Promise<SubscriptionAccounts> {

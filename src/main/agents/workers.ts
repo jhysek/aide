@@ -13,7 +13,7 @@ const TIER_IDS = TIERS.map((t) => t.id) as Tier[]
 const MAX_WORKERS = 1000
 
 const agentSchema = z.object({
-  provider: z.enum(['claude', 'codex', 'gemini', 'openrouter']),
+  provider: z.enum(['claude', 'codex', 'gemini', 'cursor', 'openrouter']),
   model: z.string().min(1).max(256).regex(MODEL_ID),
   tier: z.enum(['trivial', 'light', 'standard', 'hard']).optional(),
   label: z.string().max(256).optional()

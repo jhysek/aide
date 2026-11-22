@@ -235,7 +235,7 @@ function Welcome() {
       <div className="max-w-md text-center">
         <div className="text-gradient text-[40px] leading-none font-bold tracking-tighter">Your agent team</div>
         <p className="mt-3 text-[14px] leading-relaxed text-muted">
-          Add a project folder, write tasks, and let an orchestrator hand them to Claude, ChatGPT and Gemini workers. Each task gets its own git
+          Add a project folder, write tasks, and let an orchestrator hand them to Claude, ChatGPT, Gemini and Cursor workers. Each task gets its own git
           worktree, a reviewer, and an <span className="text-fg">Apply to main</span> button when you are happy.
         </p>
         <Button variant="gradient" className="mt-6 h-10 px-5" onClick={() => void createProject()}>

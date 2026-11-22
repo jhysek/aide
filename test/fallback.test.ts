@@ -87,42 +87,45 @@ describe('isUnavailableError', () => {
 describe('fallbackChain', () => {
   const or = (model: string) => ({ provider: 'openrouter' as const, model, tier: 'standard' as const })
   const opus = { provider: 'claude' as const, model: 'claude-opus-5-5' }
-  it('goes Claude → Codex → Gemini → OpenRouter in tier order', () => {
+  it('goes Claude → Codex → Gemini → Cursor → OpenRouter in tier order', () => {
     const seen: string[] = []
     const chain = fallbackChain({ ...opus, tier: 'light' }, 'worker', (t) => { seen.push(t); return [or('x/a'), or('x/b')] })
     expect(chain.map((a) => `${a.provider}:${a.model}`)).toEqual([
       'claude:claude-opus-5-5',
       'codex:gpt-6.1-sol',
       'gemini:gemini-4-neon-high',
+      'cursor:composer-2.5',
       'openrouter:x/a',
       'openrouter:x/b'
     ])
     expect(seen).toEqual(['light'])
   })
-  it('maps standard and trivial tiers across Claude, Codex and Gemini', () => {
+  it('maps standard and trivial tiers across Claude, Codex, Gemini and Cursor', () => {
     expect(
       fallbackChain({ provider: 'claude', model: 'claude-sonnet-5-5', tier: 'standard' }, 'worker', () => [or('x/s')]).map((a) => `${a.provider}:${a.model}`)
-    ).toEqual(['claude:claude-sonnet-5-5', 'codex:gpt-6.1-terra', 'gemini:gemini-4-neon-medium', 'claude:claude-opus-5-5', 'codex:gpt-6.1-sol', 'gemini:gemini-4-neon-high', 'openrouter:x/s'])
+    ).toEqual(['claude:claude-sonnet-5-5', 'codex:gpt-6.1-terra', 'gemini:gemini-4-neon-medium', 'cursor:grok-4.7-high', 'claude:claude-opus-5-5', 'codex:gpt-6.1-sol', 'gemini:gemini-4-neon-high', 'cursor:composer-2.5', 'openrouter:x/s'])
     expect(
       fallbackChain({ provider: 'claude', model: 'claude-haiku-5-5', tier: 'trivial' }, 'worker', () => [or('x/t')]).map((a) => `${a.provider}:${a.model}`)
-    ).toEqual(['claude:claude-haiku-5-5', 'codex:gpt-6-luna', 'gemini:gemini-3.8-flash-low', 'claude:claude-opus-5-5', 'codex:gpt-6.1-sol', 'gemini:gemini-4-neon-high', 'openrouter:x/t'])
+    ).toEqual(['claude:claude-haiku-5-5', 'codex:gpt-6-luna', 'gemini:gemini-3.8-flash-low', 'cursor:auto', 'claude:claude-opus-5-5', 'codex:gpt-6.1-sol', 'gemini:gemini-4-neon-high', 'cursor:composer-2.5', 'openrouter:x/t'])
   })
-  it('goes Codex → Claude → Gemini → OpenRouter', () => {
+  it('goes Codex → Claude → Gemini → Cursor → OpenRouter', () => {
     const chain = fallbackChain({ provider: 'codex', model: 'gpt-6.1-sol', tier: 'hard' }, 'worker', () => [or('x/a')])
     expect(chain.map((a) => `${a.provider}:${a.model}`)).toEqual([
       'codex:gpt-6.1-sol',
       'claude:claude-opus-5-5',
       'gemini:gemini-4-neon-high',
+      'cursor:composer-2.5',
       'openrouter:x/a'
     ])
   })
-  it('goes Gemini → Claude → Codex → OpenRouter', () => {
+  it('goes Gemini → Claude → Codex → Cursor → OpenRouter', () => {
     const gem = { provider: 'gemini' as const, model: 'gemini-4-neon-high', tier: 'hard' as const }
     const chain = fallbackChain(gem, 'worker', () => [or('x/a')])
     expect(chain.map((a) => `${a.provider}:${a.model}`)).toEqual([
       'gemini:gemini-4-neon-high',
       'claude:claude-opus-5-5',
       'codex:gpt-6.1-sol',
+      'cursor:composer-2.5',
       'openrouter:x/a'
     ])
   })
@@ -132,6 +135,7 @@ describe('fallbackChain', () => {
       'codex:gpt-7-custom',
       'claude:claude-opus-5-5',
       'gemini:gemini-4-neon-high',
+      'cursor:composer-2.5',
       'codex:gpt-6.1-sol',
       'openrouter:x/a'
     ])
@@ -147,11 +151,12 @@ describe('fallbackChain', () => {
       or('x/a'),
       expect.objectContaining({ model: 'claude-opus-5-5' }),
       expect.objectContaining({ model: 'gpt-6.1-sol' }),
-      expect.objectContaining({ model: 'gemini-4-neon-high' })
+      expect.objectContaining({ model: 'gemini-4-neon-high' }),
+      expect.objectContaining({ model: 'composer-2.5' })
     ])
   })
   it('gives the image generator subscription fallbacks but no OpenRouter candidates', () => {
-    expect(fallbackChain(opus, 'imageGenerator', () => [or('x/a')]).map((a) => a.provider)).toEqual(['claude', 'codex', 'gemini'])
+    expect(fallbackChain(opus, 'imageGenerator', () => [or('x/a')]).map((a) => a.provider)).toEqual(['claude', 'codex', 'gemini', 'cursor'])
   })
   it('follows configured tier worker priority order before automatic fallback', () => {
     const workers = [
@@ -170,6 +175,7 @@ describe('fallbackChain', () => {
       'gemini:gemini-4-neon-xhigh',
       'openrouter:vendor/hard',
       'codex:gpt-6.1-sol',
+      'cursor:composer-2.5',
       'gemini:gemini-4-neon-high',
       'openrouter:vendor/extra'
     ])
@@ -184,6 +190,7 @@ describe('fallbackChain', () => {
       'claude:claude-opus-5-5',
       'gemini:gemini-4-neon-high',
       'codex:gpt-6.1-sol',
+      'cursor:composer-2.5',
       'openrouter:x/a'
     ])
   })
@@ -196,11 +203,12 @@ describe('fallbackChain', () => {
       'claude:claude-opus-5-5',
       'gemini:gemini-4-neon-xhigh',
       'codex:gpt-6.1-sol',
+      'cursor:composer-2.5',
       'gemini:gemini-4-neon-high'
     ])
     expect(
       fallbackChain({ provider: 'claude', model: 'claude-sonnet-5-5' }, 'reviewer', () => [], { workers }).map((a) => `${a.provider}:${a.model}`)
-    ).toEqual(['claude:claude-sonnet-5-5', 'gemini:gemini-4-neon-medium', 'codex:gpt-6.1-terra', 'claude:claude-opus-5-5', 'codex:gpt-6.1-sol', 'gemini:gemini-4-neon-high'])
+    ).toEqual(['claude:claude-sonnet-5-5', 'gemini:gemini-4-neon-medium', 'codex:gpt-6.1-terra', 'cursor:grok-4.7-high', 'claude:claude-opus-5-5', 'codex:gpt-6.1-sol', 'gemini:gemini-4-neon-high', 'cursor:composer-2.5'])
   })
   it('skips unusable OpenRouter models in tier list and supports OpenRouter as primary in a tier', () => {
     const workers = [
@@ -219,7 +227,8 @@ describe('fallbackChain', () => {
       'gemini:gemini-4-neon-medium',
       'claude:claude-opus-5-5',
       'codex:gpt-6.1-sol',
-      'gemini:gemini-4-neon-high'
+      'gemini:gemini-4-neon-high',
+      'cursor:composer-2.5'
     ])
   })
   it('does not pull worker tier lists for imageGenerator', () => {
@@ -227,7 +236,8 @@ describe('fallbackChain', () => {
     expect(fallbackChain(opus, 'imageGenerator', () => [or('x/a')], { workers }).map((a) => `${a.provider}:${a.model}`)).toEqual([
       'claude:claude-opus-5-5',
       'codex:gpt-6.1-sol',
-      'gemini:gemini-4-neon-high'
+      'gemini:gemini-4-neon-high',
+      'cursor:composer-2.5'
     ])
   })
 })
@@ -274,17 +284,17 @@ describe('hard-tier subscription tail', () => {
     const or = { provider: 'openrouter', model: 'v/m' } as any
     const chain = fallbackChain({ provider: 'claude', model: 'claude-sonnet-5-5' }, 'worker', () => [or])
     expect(keys(chain)).toEqual([
-      'claude:claude-sonnet-5-5', 'codex:gpt-6.1-terra', 'gemini:gemini-4-neon-medium',
-      'claude:claude-opus-5-5', 'codex:gpt-6.1-sol', 'gemini:gemini-4-neon-high', 'openrouter:v/m'
+      'claude:claude-sonnet-5-5', 'codex:gpt-6.1-terra', 'gemini:gemini-4-neon-medium', 'cursor:grok-4.7-high',
+      'claude:claude-opus-5-5', 'codex:gpt-6.1-sol', 'gemini:gemini-4-neon-high', 'cursor:composer-2.5', 'openrouter:v/m'
     ])
   })
   it('dedupes when the agent is already a hard model', () => {
     const chain = fallbackChain({ provider: 'claude', model: 'claude-opus-5-5' }, 'orchestrator', () => [])
-    expect(keys(chain)).toEqual(['claude:claude-opus-5-5', 'codex:gpt-6.1-sol', 'gemini:gemini-4-neon-high'])
+    expect(keys(chain)).toEqual(['claude:claude-opus-5-5', 'codex:gpt-6.1-sol', 'gemini:gemini-4-neon-high', 'cursor:composer-2.5'])
   })
   it('openrouter primary gets hard subscription targets but no OpenRouter extras', () => {
     const chain = fallbackChain({ provider: 'openrouter', model: 'v/a' }, 'worker', () => [{ provider: 'openrouter', model: 'v/b' } as any])
-    expect(keys(chain)).toEqual(['openrouter:v/a', 'claude:claude-opus-5-5', 'codex:gpt-6.1-sol', 'gemini:gemini-4-neon-high'])
+    expect(keys(chain)).toEqual(['openrouter:v/a', 'claude:claude-opus-5-5', 'codex:gpt-6.1-sol', 'gemini:gemini-4-neon-high', 'cursor:composer-2.5'])
   })
   it('image generators never get OpenRouter', () => {
     const chain = fallbackChain({ provider: 'codex', model: 'gpt-6.1-terra' }, 'imageGenerator', () => [{ provider: 'openrouter', model: 'v/b' } as any])
@@ -295,7 +305,7 @@ describe('hard-tier subscription tail', () => {
 
 describe('isModelUnavailableError', () => {
   it('matches model-level errors only', () => {
-    for (const m of ['model not found: foo', 'The model gpt-x does not exist', 'unknown model foo', 'Invalid model', 'This model is not available', 'You do not have access to the model x', 'model is not supported']) {
+    for (const m of ['model not found: foo', 'The model gpt-x does not exist', 'unknown model foo', 'Invalid model', 'This model is not available', 'You do not have access to the model x', 'model is not supported', 'Model unavailable on Free', 'Switch to an included model to continue']) {
       expect(isModelUnavailableError(fail(m)), m).toBe(true)
     }
     expect(isModelUnavailableError(fail('Tests failed: 3 errors'))).toBe(false)

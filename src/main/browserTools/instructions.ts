@@ -15,11 +15,11 @@ export function browserMcpInstructions(outputDir: string, opts: { omitImages?: b
   ].join('\n')
 }
 
-/** Concise worker instructions when using the bundled Playwright CLI fallback (`agy`). */
+/** Concise worker instructions when using the bundled Playwright CLI fallback (no per-run MCP). */
 export function browserCliInstructions(opts: { execPath: string; script: string; outputDir: string }): string {
   const baseCommand = `ELECTRON_RUN_AS_NODE=1 ${BROWSER_TOOLS_OUTPUT_DIR_ENV}=${shellQuote(opts.outputDir)} ${shellQuote(opts.execPath)} ${shellQuote(opts.script)} screenshot --url <url> --viewport 1280x800`
   return [
-    'Browser verification (Playwright CLI fallback for `agy`; no MCP server is attached):',
+    'Browser verification (Playwright CLI fallback; no MCP server is attached):',
     `Run \`${baseCommand}\` (pass \`--viewport 360x800\` or \`--viewport 1280x800\`, and optional \`--out <name.png>\`).`,
     `Screenshots save inside \`${opts.outputDir}\` (outside the repository); inspect the saved PNG path printed in the JSON output.`
   ].join('\n')

@@ -22,13 +22,19 @@ const NEON_MEDIUM: Target = { provider: 'gemini', model: 'gemini-4-neon-medium',
 const FLASH_HIGH: Target = { provider: 'gemini', model: 'gemini-3.8-flash-high', label: 'Gemini 3.8 Flash (High)' }
 const FLASH_LOW: Target = { provider: 'gemini', model: 'gemini-3.8-flash-low', label: 'Gemini 3.8 Flash (Low)' }
 
-/** Priority order across subscription providers: Claude → Codex (GPT) → Gemini. */
-export const SUBSCRIPTION_ORDER: SubscriptionProvider[] = ['claude', 'codex', 'gemini']
+const COMPOSER: Target = { provider: 'cursor', model: 'composer-2.5', label: 'Composer 2.5' }
+const COMPOSER_FAST: Target = { provider: 'cursor', model: 'composer-2.5-fast', label: 'Composer 2.5 Fast' }
+const GROK_HIGH: Target = { provider: 'cursor', model: 'grok-4.7-high', label: 'Grok 4.7 (High)' }
+const AUTO: Target = { provider: 'cursor', model: 'auto', label: 'Auto' }
+
+/** Priority order across subscription providers: Claude → Codex (GPT) → Gemini → Cursor. */
+export const SUBSCRIPTION_ORDER: SubscriptionProvider[] = ['claude', 'codex', 'gemini', 'cursor']
 
 export const TIER_TARGETS: Record<SubscriptionProvider, Record<Tier, Target>> = {
   claude: { hard: OPUS, standard: SONNET, light: SONNET, trivial: HAIKU },
   codex: { hard: SOL, standard: TERRA, light: TERRA, trivial: LUNA },
-  gemini: { hard: NEON_HIGH, standard: NEON_MEDIUM, light: FLASH_HIGH, trivial: FLASH_LOW }
+  gemini: { hard: NEON_HIGH, standard: NEON_MEDIUM, light: FLASH_HIGH, trivial: FLASH_LOW },
+  cursor: { hard: COMPOSER, standard: GROK_HIGH, light: COMPOSER_FAST, trivial: AUTO }
 }
 
 export const MODEL_TIER: Record<string, Tier> = {
@@ -44,7 +50,13 @@ export const MODEL_TIER: Record<string, Tier> = {
   'gemini:gemini-4-neon-medium': 'standard',
   'gemini:gemini-4-hydrogen-high': 'hard',
   'gemini:gemini-3.8-flash-high': 'light',
-  'gemini:gemini-3.8-flash-low': 'trivial'
+  'gemini:gemini-3.8-flash-low': 'trivial',
+  'cursor:composer-2.5': 'hard',
+  'cursor:composer-2.5-fast': 'light',
+  'cursor:grok-4.7-high': 'standard',
+  'cursor:grok-4.7-medium': 'standard',
+  'cursor:grok-4.7-low': 'trivial',
+  'cursor:auto': 'trivial'
 }
 
 const TIER_IDS = TIERS.map((t) => t.id) as Tier[]
@@ -128,7 +140,7 @@ export interface FallbackOptions {
 /**
  * Ordered agents to try: the agent itself, any additional models configured in the matching tier
  * (in priority order), then the same-tier model of any remaining subscription providers
- * (Claude → Codex → Gemini), then a top-tier model of each subscription, and finally global
+ * (Claude → Codex → Gemini → Cursor), then a top-tier model of each subscription, and finally global
  * OpenRouter models for the role's tier.
  * Image generators never fall back to OpenRouter; standalone OpenRouter agents fall back within
  * their configured tier list, then to top-tier subscription models, never to other OpenRouter models.

@@ -65,6 +65,19 @@ export function adapterCapabilities(provider: Provider): AdapterCapabilities {
         noToolsMode: false,
         ephemeralSession: false
       }
+    case 'cursor':
+      return {
+        provider,
+        perRunMcp: false,
+        projectTools: false,
+        readOnlyEnforcement: 'tools-dontAsk',
+        webSearchControl: 'unsupported',
+        skipProjectDocs: false,
+        codexAppsControl: 'unsupported',
+        referenceAccess: 'add-dir',
+        noToolsMode: false,
+        ephemeralSession: false
+      }
   }
 }
 
@@ -330,6 +343,7 @@ export const REVIEWER_REUSE_BY_PROVIDER: Readonly<Record<Provider, boolean>> = {
   claude: false,
   codex: false,
   gemini: false,
+  cursor: false,
   openrouter: false
 }
 
