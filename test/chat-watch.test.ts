@@ -22,7 +22,7 @@ import { startTask } from '../src/main/orchestration/pipeline'
 import { taskFailureKey } from '../src/main/chat/failures'
 import {
   notifyChatApproval, notifyChatResult, notifyChatUser, setChatViewState,
-  startChatNotifications, stopChatNotifications, CHAT_VIEW_STATE_CHANNEL
+  startChatNotifications, stopChatNotifications
 } from '../src/main/chat/notifications'
 
 const desktop = vi.hoisted(() => ({
@@ -457,18 +457,18 @@ describe('desktop notifications', () => {
     expect(notifyChatResult(result())).toBe(true)
   })
 
-  it('registers an internal view-state endpoint and handles other chats and navigation', () => {
+  it('handles other chats, navigation, and invalid view-state inputs without touching IPC registration', () => {
     const win = window()
     startChatNotifications(() => win as unknown as BrowserWindow)
-    const endpoint = desktop.handle.mock.calls.find(([channel]) => channel === CHAT_VIEW_STATE_CHANNEL)![1]
+    expect(desktop.handle).not.toHaveBeenCalled()
     const other = repo.createProject('Other', dir)
-    endpoint({ sender: win.webContents }, other.id)
+    setChatViewState(win.webContents as unknown as WebContents, other.id)
     expect(notifyChatResult(result())).toBe(true)
     advance(1)
-    endpoint({ sender: win.webContents }, project.id)
+    setChatViewState(win.webContents as unknown as WebContents, project.id)
     win.webContents.emit('did-start-navigation')
     expect(notifyChatResult(result())).toBe(true)
-    expect(() => endpoint({ sender: win.webContents }, 123)).toThrow(/Invalid/)
+    expect(() => setChatViewState(win.webContents as unknown as WebContents, 123 as never)).toThrow(/Invalid/)
   })
 
   it('rate limits notify_user to once per minute per project across restarts', () => {

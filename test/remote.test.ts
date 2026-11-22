@@ -602,6 +602,46 @@ describe('persistent commands and shared services', () => {
     expect(await call('chat.clear', { projectId: project.id }, 'clear-1')).toEqual(cleared)
     expect(chatHistory(project.id).messages).toHaveLength(2)
   })
+
+  it('keeps autonomous chat controls out of the remote allowlist and rejects remote chatMode/agentWatch changes', async () => {
+    expect(Object.keys(operations).some((name) => /approve|reject|undo|schedule|viewState/i.test(name))).toBe(false)
+    for (const op of [
+      'chat.schedules', 'chat.createSchedule', 'chat.scheduleCreate', 'chat.updateSchedule', 'chat.scheduleUpdate',
+      'chat.removeSchedule', 'chat.scheduleRemove', 'chat.runScheduleNow', 'chat.scheduleRun',
+      'chat.approvals', 'chat.approve', 'chat.reject', 'chat.undoTurn', 'chat.setViewState'
+    ]) {
+      expect(await call(op, { projectId: project.id }, `deny-${op}`)).toMatchObject({ ok: false, error: { code: 'invalid_request' } })
+    }
+
+    const settingsResult = await call('projects.settings', { projectId: project.id })
+    expect(settingsResult).toMatchObject({ ok: true })
+    if (!settingsResult.ok) throw new Error('settings failed')
+    expect(settingsResult.result).not.toHaveProperty('chatMode')
+    expect(settingsResult.result).not.toHaveProperty('agentWatch')
+
+    expect(await call('projects.updateSettings', { projectId: project.id, patch: { chatMode: 'agent' } }, 'mode-1')).toMatchObject({ ok: false, error: { code: 'invalid_request' } })
+    expect(await call('projects.updateSettings', { projectId: project.id, patch: { agentWatch: true } }, 'watch-1')).toMatchObject({ ok: false, error: { code: 'invalid_request' } })
+    expect(repo.getProject(project.id).settings.chatMode).toBeUndefined()
+    expect(repo.getProject(project.id).settings.agentWatch).toBeUndefined()
+  })
+
+  it('inherits the project chatMode on authorized remote chat.send without exposing a mode override', async () => {
+    expect(await call('chat.send', { projectId: project.id, content: 'Override attempt', mode: 'agent' }, 'mode-override')).toMatchObject({ ok: false, error: { code: 'invalid_request' } })
+
+    const consultSend = await call('chat.send', { projectId: project.id, content: 'In consult' }, 'send-consult')
+    expect(consultSend).toMatchObject({ ok: true, result: { messages: [{ mode: 'consult' }, { mode: 'consult' }] } })
+    const consultId = chatHistory(project.id).activeMessageId!
+    await call('chat.cancel', { projectId: project.id, messageId: consultId }, 'cancel-consult')
+    chatContext.resolve(emptyContext)
+    await tick()
+
+    repo.updateProject(project.id, { settings: { ...repo.getProject(project.id).settings, chatMode: 'agent' } })
+    const agentSend = await call('chat.send', { projectId: project.id, content: 'In agent' }, 'send-agent')
+    expect(agentSend).toMatchObject({ ok: true, result: { messages: [{ mode: 'agent' }, { mode: 'agent' }] } })
+    const agentId = chatHistory(project.id).activeMessageId!
+    await call('chat.cancel', { projectId: project.id, messageId: agentId }, 'cancel-agent')
+    await tick()
+  })
 })
 
 it('keeps OpenRouter chat providers/exact model IDs on the existing remote contract without local secrets or budgets', async () => {

@@ -1,13 +1,19 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { eq } from 'drizzle-orm'
+import type { BrowserWindow, WebContents } from 'electron'
+import { EventEmitter } from 'node:events'
+import type { AideApi } from '../src/shared/api'
 import type { AideEvent, RemoteSnapshot } from '../src/shared/remote'
 import type { Project } from '../src/shared/types'
 
 const electron = vi.hoisted(() => ({
-  send: vi.fn(), destroyedSend: vi.fn(), handle: vi.fn(), on: vi.fn(), showOpenDialog: vi.fn()
+  send: vi.fn(), destroyedSend: vi.fn(), handle: vi.fn(), on: vi.fn(), showOpenDialog: vi.fn(),
+  exposeInMainWorld: vi.fn(), ipcInvoke: vi.fn(), ipcSend: vi.fn(), ipcOn: vi.fn(), ipcRemoveListener: vi.fn(),
+  windowByContents: new Map<unknown, unknown>(), focusedWindow: null as unknown,
+  notificationSupported: true, notices: [] as unknown[]
 }))
 vi.mock('electron', () => ({
   BrowserWindow: {
@@ -15,10 +21,18 @@ vi.mock('electron', () => ({
       { isDestroyed: () => false, webContents: { send: electron.send } },
       { isDestroyed: () => true, webContents: { send: electron.destroyedSend } }
     ],
-    getFocusedWindow: () => null
+    getFocusedWindow: () => electron.focusedWindow,
+    fromWebContents: (sender: unknown) => electron.windowByContents.get(sender)
   },
+  Notification: class {
+    static isSupported() { return electron.notificationSupported }
+    on = vi.fn()
+    show() { electron.notices.push(this) }
+  },
+  contextBridge: { exposeInMainWorld: electron.exposeInMainWorld },
+  ipcRenderer: { invoke: electron.ipcInvoke, send: electron.ipcSend, on: electron.ipcOn, removeListener: electron.ipcRemoveListener },
   dialog: { showOpenDialog: electron.showOpenDialog },
-  ipcMain: { handle: electron.handle, on: electron.on }
+  ipcMain: { handle: electron.handle, on: electron.on, removeHandler: vi.fn() }
 }))
 vi.mock('../src/main/terminal/ptyManager', () => ({ killTerminal: vi.fn(), ensureTerminal: vi.fn(), resizeTerminal: vi.fn(), writeTerminal: vi.fn() }))
 vi.mock('../src/main/orchestration/pipeline', () => ({ startTask: vi.fn(), cancelTask: vi.fn(), isRunning: vi.fn(() => false) }))
@@ -32,6 +46,13 @@ import { subscribeRemote, snapshot, resume } from '../src/main/remote/sync'
 import { dispatch } from '../src/main/remote/dispatcher'
 import { registerIpc } from '../src/main/ipc'
 import { tasks } from '../src/main/services/tasks'
+import { requestApproval, requestScheduleApproval } from '../src/main/chat/approvals'
+import { createSchedule } from '../src/main/chat/schedules'
+import { cancelAllChats } from '../src/main/chat/service'
+import { notifyChatResult, startChatNotifications, stopChatNotifications } from '../src/main/chat/notifications'
+import { operationContext } from '../src/main/services/operationContext'
+import * as shell from '../src/main/chat/shell'
+import * as context from '../src/main/orchestration/context'
 
 let dir: string
 let project: Project
@@ -39,15 +60,24 @@ let other: Project
 let disposers: (() => void)[]
 beforeEach(() => {
   vi.clearAllMocks()
+  electron.windowByContents.clear()
+  electron.focusedWindow = null
+  electron.notificationSupported = true
+  electron.notices.length = 0
   dir = mkdtempSync(join(tmpdir(), 'aide-events-'))
   initDb(dir)
   project = repo.createProject('Alpha', join(dir, 'alpha'))
   other = repo.createProject('Other', join(dir, 'other'))
+  mkdirSync(project.path, { recursive: true })
+  mkdirSync(other.path, { recursive: true })
   registerDevice({ id: 'phone', name: 'Phone', canRead: true, canControl: true, projectIds: [project.id] })
   disposers = []
 })
 afterEach(() => {
+  cancelAllChats()
+  stopChatNotifications()
   disposers.forEach((dispose) => dispose())
+  vi.restoreAllMocks()
   getDb().$client.close()
   rmSync(dir, { recursive: true, force: true })
 })
@@ -242,5 +272,233 @@ describe('transport-neutral event stream', () => {
     expect(events).toContainEqual(expect.objectContaining({ type: 'runEvent', projectId: project.id, payload: { ...usageEv, taskId: task.id } }))
     expect(events).toContainEqual(expect.objectContaining({ type: 'runEvent', projectId: project.id, payload: { ...metricsEv, taskId: task.id } }))
     expect(JSON.stringify(snapshot(requireDevice('phone', 'read')))).not.toMatch(/sk-or-|mcpSecrets|openrouterKey/)
+  })
+
+  it('keeps localOnly autonomous chat events out of replay and remote streams while forwarding to windowSink', () => {
+    registerIpc()
+    const remoteEvents: AideEvent[] = []
+    disposers.push(subscribeRemote('phone', (event) => { remoteEvents.push(event) }))
+    const initial = snapshot(requireDevice('phone', 'read'))
+
+    const schedule = repo.createChatSchedule({
+      projectId: project.id,
+      title: 'Daily check',
+      prompt: 'Check status',
+      spec: { kind: 'interval', everyMinutes: 30 }
+    })
+    const approval = repo.createChatApproval({
+      projectId: project.id,
+      messageId: 'm1',
+      title: 'Run check',
+      reason: 'Verify tests',
+      action: { kind: 'command', command: 'echo ok', cwd: '', timeoutSec: 10 },
+      preview: 'echo ok',
+      fingerprint: 'fp-1'
+    })
+    emit.openChat({ projectId: project.id, approvalId: approval.id })
+    repo.removeChatSchedule(schedule.id)
+
+    expect(remoteEvents).toEqual([])
+    expect(resume(requireDevice('phone', 'read'), initial.epoch, initial.seq)).toEqual({
+      gap: false,
+      epoch: initial.epoch,
+      seq: currentSeq(),
+      events: []
+    })
+    expect(eventsSince(initial.seq)).toEqual({ epoch, gap: false, seq: currentSeq(), events: [] })
+
+    expect(electron.send).toHaveBeenCalledWith(IPC.evChatScheduleChanged, schedule)
+    expect(electron.send).toHaveBeenCalledWith(IPC.evChatApprovalChanged, approval)
+    expect(electron.send).toHaveBeenCalledWith(IPC.evOpenChat, { projectId: project.id, approvalId: approval.id })
+    expect(electron.send).toHaveBeenCalledWith(IPC.evChatScheduleRemoved, { id: schedule.id, projectId: project.id })
+    expect(electron.destroyedSend).not.toHaveBeenCalled()
+  })
+
+  it('exposes desktop autonomous chat IPC handlers with validation, immediate approve, and window-bound viewState', async () => {
+    registerIpc()
+    const get = (channel: string) => electron.handle.mock.calls.find(([name]) => name === channel)![1]
+
+    // Schedule CRUD + runScheduleNow
+    expect(() => get(IPC.chatScheduleCreate)({}, { projectId: project.id, title: '', prompt: 'p', spec: { kind: 'interval', everyMinutes: 15 }, mode: 'consult' })).toThrow()
+    expect(() => get(IPC.chatScheduleCreate)({}, { projectId: project.id, title: 'T', prompt: 'p', spec: { kind: 'interval', everyMinutes: 15 } })).toThrow(/mode/i)
+    expect(() => get(IPC.chatScheduleCreate)({}, { projectId: project.id, title: 'T', prompt: 'p', spec: { kind: 'interval', everyMinutes: 15 }, mode: 'invalid' })).toThrow(/mode/i)
+    expect(() => get(IPC.chatScheduleCreate)({}, { projectId: project.id, title: 'T', prompt: 'p', spec: { kind: 'interval', everyMinutes: 15, extra: true }, mode: 'consult' })).toThrow(/Unknown schedule spec/)
+    expect(() => get(IPC.chatScheduleCreate)({}, { projectId: project.id, title: 'T', prompt: 'p', spec: { kind: 'daily', time: '09:00', extra: 1 }, mode: 'consult' })).toThrow(/Unknown schedule spec/)
+    expect(() => get(IPC.chatScheduleCreate)({}, { projectId: project.id, title: 'T', prompt: 'p', spec: { kind: 'onTaskSettled', taskId: 't', startedAt: 1 }, mode: 'consult' })).toThrow()
+    expect(() => get(IPC.chatScheduleCreate)({}, { projectId: project.id, title: 'T', prompt: 'p', spec: { kind: 'interval', everyMinutes: 15 }, mode: 'consult', extra: true })).toThrow()
+    expect(() => get(IPC.chatSchedules)({}, '')).toThrow()
+
+    const created = await get(IPC.chatScheduleCreate)({}, {
+      projectId: project.id,
+      title: 'Check build',
+      prompt: 'Inspect build output',
+      spec: { kind: 'interval', everyMinutes: 30 },
+      mode: 'consult'
+    })
+    expect(created).toMatchObject({ projectId: project.id, title: 'Check build', status: 'active', mode: 'consult' })
+    expect(await get(IPC.chatSchedules)({}, project.id)).toEqual([created])
+
+    expect(() => get(IPC.chatScheduleUpdate)({}, created.id, { status: 'finished' })).toThrow()
+    expect(() => get(IPC.chatScheduleUpdate)({}, created.id, { extra: 1 })).toThrow()
+    expect(() => get(IPC.chatScheduleUpdate)({}, created.id, { spec: { kind: 'interval', everyMinutes: 15, extra: true } })).toThrow(/Unknown schedule spec/)
+    const paused = await get(IPC.chatScheduleUpdate)({}, created.id, { title: 'Updated title', status: 'paused' })
+    expect(paused).toMatchObject({ id: created.id, title: 'Updated title', status: 'paused' })
+    const resumed = await get(IPC.chatScheduleUpdate)({}, created.id, { status: 'active' })
+    expect(resumed).toMatchObject({ id: created.id, status: 'active' })
+
+    // Invalidating pending schedule approval on edit and removal
+    const turn = repo.recordChatTurn(project.id, 'Propose plan', project.settings.agents.orchestrator)
+    const agentPlan = createSchedule(project.id, {
+      title: 'Agent plan',
+      prompt: 'Check',
+      spec: { kind: 'interval', everyMinutes: 60 },
+      mode: 'consult'
+    }, 'agent')
+    const planApproval = await requestScheduleApproval(project.id, turn[1].id, {
+      title: 'Activate agent plan',
+      reason: 'Periodic check',
+      action: { kind: 'schedule_activate', scheduleId: agentPlan.id }
+    })
+    expect(() => get(IPC.chatScheduleUpdate)({}, agentPlan.id, { title: 123, status: 'paused' })).toThrow(expect.objectContaining({ code: 'invalid_request' }))
+    expect(() => get(IPC.chatScheduleUpdate)({}, agentPlan.id, { title: '  ', status: 'paused' })).toThrow(expect.objectContaining({ code: 'invalid_request' }))
+    expect(() => get(IPC.chatScheduleUpdate)({}, agentPlan.id, { prompt: 456, status: 'paused' })).toThrow(expect.objectContaining({ code: 'invalid_request' }))
+    expect(() => get(IPC.chatScheduleUpdate)({}, agentPlan.id, { mode: 'bad', status: 'paused' })).toThrow(expect.objectContaining({ code: 'invalid_request' }))
+    expect(() => get(IPC.chatScheduleUpdate)({}, agentPlan.id, { spec: { kind: 'interval', everyMinutes: 15, extra: 1 }, status: 'paused' })).toThrow(expect.objectContaining({ code: 'invalid_request' }))
+    expect(() => get(IPC.chatScheduleUpdate)({}, agentPlan.id, { spec: { toJSON() { throw new Error('boom') } }, status: 'paused' })).toThrow(expect.objectContaining({ code: 'invalid_request' }))
+    const editedAgentPlan = await get(IPC.chatScheduleUpdate)({}, agentPlan.id, { prompt: 'Updated check' })
+    expect(editedAgentPlan).toMatchObject({ status: 'pending_approval', approvalId: null })
+    expect(repo.getChatApproval(planApproval.id)?.status).toBe('stale')
+
+    await get(IPC.chatScheduleRemove)({}, agentPlan.id)
+    expect(repo.getChatSchedule(agentPlan.id)).toBeUndefined()
+
+    // Manual runScheduleNow returns ChatSnapshot
+    let resolveContext: ((value: { agentsMd: null; claudeMd: null; isGitRepo: false }) => void) | undefined
+    vi.spyOn(context, 'loadProjectContext').mockImplementation(() => new Promise((resolve) => { resolveContext = resolve }))
+    const runSnapshot = await get(IPC.chatScheduleRun)({}, created.id)
+    expect(runSnapshot).toMatchObject({ activeMessageId: expect.any(String) })
+    expect(runSnapshot.messages.at(-1)).toMatchObject({ scheduleId: created.id, source: 'user', mode: 'consult' })
+    cancelAllChats()
+    resolveContext?.({ agentsMd: null, claudeMd: null, isGitRepo: false })
+    await vi.waitFor(() => expect(repo.getChatMessage(runSnapshot.activeMessageId!)?.status).toBe('cancelled'))
+
+    await get(IPC.chatScheduleRemove)({}, created.id)
+    expect(await get(IPC.chatSchedules)({}, project.id)).toEqual([])
+
+    // Approvals: approve returns 'approved' immediately without waiting for slow shell/deploy
+    let releaseShell!: () => void
+    const shellGate = new Promise<{ ok: boolean; output: string }>((resolve) => {
+      releaseShell = () => resolve({ ok: true, output: 'done' })
+    })
+    const shellSpy = vi.spyOn(shell, 'runProjectShell').mockReturnValue(shellGate as ReturnType<typeof shell.runProjectShell>)
+    const slowApproval = await requestApproval(project.id, turn[1].id, {
+      title: 'Slow shell',
+      reason: 'Run slow check',
+      action: { kind: 'command', command: 'sleep 30', cwd: '', timeoutSec: 60 }
+    })
+    const rejectApproval = await requestApproval(project.id, turn[1].id, {
+      title: 'Rejectable',
+      reason: 'Check rejection',
+      action: { kind: 'command', command: 'echo no', cwd: '', timeoutSec: 10 }
+    })
+    expect(await get(IPC.chatApprovals)({}, project.id)).toHaveLength(3)
+
+    const approvedCard = await get(IPC.chatApprove)({}, slowApproval.id)
+    expect(approvedCard).toMatchObject({ id: slowApproval.id, status: 'approved' })
+
+    expect(() => get(IPC.chatReject)({}, rejectApproval.id, 123)).toThrow()
+    const rejectedCard = await get(IPC.chatReject)({}, rejectApproval.id, '  Not now  ')
+    expect(rejectedCard).toMatchObject({ id: rejectApproval.id, status: 'rejected', result: 'Not now' })
+
+    await vi.waitFor(() => expect(shellSpy).toHaveBeenCalledOnce())
+    releaseShell()
+    await vi.waitFor(() => expect(repo.getChatApproval(slowApproval.id)?.status).toBe('succeeded'))
+
+    // undoTurn validation & delegation
+    await expect(get(IPC.chatUndoTurn)({}, '')).rejects.toThrow()
+    await expect(get(IPC.chatUndoTurn)({}, 'missing-msg')).rejects.toThrow(/not found/)
+    await expect(get(IPC.chatUndoTurn)({}, turn[1].id)).rejects.toThrow(/still running/)
+    repo.completeChatTurn(turn[1].id, 'Done', [])
+    await expect(get(IPC.chatUndoTurn)({}, turn[1].id)).rejects.toThrow(/no file changes/)
+
+    // setViewState window binding, blur, destroyed, single-owner IPC registration + authorizeOperation
+    const contents = Object.assign(new EventEmitter(), { id: 42 }) as unknown as WebContents & EventEmitter
+    const win = Object.assign(new EventEmitter(), {
+      webContents: contents,
+      isDestroyed: () => false,
+      isFocused: () => electron.focusedWindow === win,
+      isVisible: () => true
+    }) as unknown as BrowserWindow & EventEmitter
+    electron.windowByContents.set(contents, win)
+    electron.focusedWindow = win
+
+    const handleCallsBeforeNotifications = electron.handle.mock.calls.filter(([name]) => name === IPC.chatSetViewState).length
+    startChatNotifications(() => win)
+    expect(electron.handle.mock.calls.filter(([name]) => name === IPC.chatSetViewState)).toHaveLength(handleCallsBeforeNotifications)
+    expect(() => operationContext.run({ authorize: () => { throw new Error('Operation unauthorized') } }, () =>
+      get(IPC.chatSetViewState)({ sender: contents }, project.id)
+    )).toThrow('Operation unauthorized')
+
+    expect(() => get(IPC.chatSetViewState)({ sender: contents }, '')).toThrow()
+    await get(IPC.chatSetViewState)({ sender: contents }, project.id)
+    const msg1 = repo.recordChatTurn(project.id, 'bg1', project.settings.agents.orchestrator, { source: 'schedule', depth: 0, triggerKey: 'bg1' })[1]
+    const done1 = repo.completeChatTurn(msg1.id, 'Suppressed while focused', [])!
+    expect(notifyChatResult(done1)).toBe(false)
+
+    win.emit('blur')
+    const msg2 = repo.recordChatTurn(project.id, 'bg2', project.settings.agents.orchestrator, { source: 'schedule', depth: 0, triggerKey: 'bg2' })[1]
+    const done2 = repo.completeChatTurn(msg2.id, 'Notified after blur', [])!
+    expect(notifyChatResult(done2)).toBe(true)
+
+    await get(IPC.chatSetViewState)({ sender: contents }, project.id)
+    contents.emit('destroyed')
+    const msg3 = repo.recordChatTurn(project.id, 'bg3', project.settings.agents.orchestrator, { source: 'schedule', depth: 0, triggerKey: 'bg3' })[1]
+    const done3 = repo.completeChatTurn(msg3.id, 'Notified after destroy', [])!
+    expect(notifyChatResult(done3)).toBe(true)
+  })
+
+  it('exposes matching preload AideApi chat methods and localOnly event subscriptions', async () => {
+    await import('../src/preload/index')
+    expect(electron.exposeInMainWorld).toHaveBeenCalledOnce()
+    const [globalName, exposed] = electron.exposeInMainWorld.mock.calls[0] as [string, AideApi]
+    expect(globalName).toBe('aide')
+
+    const spec = { kind: 'interval' as const, everyMinutes: 15 }
+    await exposed.chat.schedules('p1')
+    expect(electron.ipcInvoke).toHaveBeenLastCalledWith(IPC.chatSchedules, 'p1')
+    await exposed.chat.createSchedule({ projectId: 'p1', title: 'T', prompt: 'P', spec, mode: 'agent' })
+    expect(electron.ipcInvoke).toHaveBeenLastCalledWith(IPC.chatScheduleCreate, { projectId: 'p1', title: 'T', prompt: 'P', spec, mode: 'agent' })
+    await exposed.chat.updateSchedule('s1', { status: 'paused' })
+    expect(electron.ipcInvoke).toHaveBeenLastCalledWith(IPC.chatScheduleUpdate, 's1', { status: 'paused' })
+    await exposed.chat.removeSchedule('s1')
+    expect(electron.ipcInvoke).toHaveBeenLastCalledWith(IPC.chatScheduleRemove, 's1')
+    await exposed.chat.runScheduleNow('s1')
+    expect(electron.ipcInvoke).toHaveBeenLastCalledWith(IPC.chatScheduleRun, 's1')
+    await exposed.chat.approvals('p1')
+    expect(electron.ipcInvoke).toHaveBeenLastCalledWith(IPC.chatApprovals, 'p1')
+    await exposed.chat.approve('a1')
+    expect(electron.ipcInvoke).toHaveBeenLastCalledWith(IPC.chatApprove, 'a1')
+    await exposed.chat.reject('a1', 'no')
+    expect(electron.ipcInvoke).toHaveBeenLastCalledWith(IPC.chatReject, 'a1', 'no')
+    await exposed.chat.undoTurn('m1')
+    expect(electron.ipcInvoke).toHaveBeenLastCalledWith(IPC.chatUndoTurn, 'm1')
+    await exposed.chat.setViewState('p1')
+    expect(electron.ipcInvoke).toHaveBeenLastCalledWith(IPC.chatSetViewState, 'p1')
+
+    for (const [method, channel, payload] of [
+      ['chatScheduleChanged', IPC.evChatScheduleChanged, { id: 's1' }],
+      ['chatScheduleRemoved', IPC.evChatScheduleRemoved, { id: 's1', projectId: 'p1' }],
+      ['chatApprovalChanged', IPC.evChatApprovalChanged, { id: 'a1' }],
+      ['openChat', IPC.evOpenChat, { projectId: 'p1', approvalId: 'a1' }]
+    ] as const) {
+      const cb = vi.fn()
+      const off = exposed.on[method](cb as never)
+      const [registeredChannel, listener] = electron.ipcOn.mock.calls.at(-1)!
+      expect(registeredChannel).toBe(channel)
+      listener({}, payload)
+      expect(cb).toHaveBeenCalledExactlyOnceWith(payload)
+      off()
+      expect(electron.ipcRemoveListener).toHaveBeenLastCalledWith(channel, listener)
+    }
   })
 })

@@ -1,19 +1,17 @@
-import { BrowserWindow, Notification, ipcMain, type WebContents } from 'electron'
+import { BrowserWindow, Notification, type WebContents } from 'electron'
 import type { ChatApproval, ChatMessage } from '@shared/types'
 import { emit, subscribe } from '../events'
 import * as repo from '../repo'
 import { readChatState, writeChatState } from './state'
 import { operationsStopping } from '../services/operationContext'
 
-/** Internal desktop endpoint, to be exposed by the T11 preload API. */
-export const CHAT_VIEW_STATE_CHANNEL = 'chat:setViewState'
 const views = new Map<number, string>()
 const tracked = new WeakSet<WebContents>()
 let unsubscribe: (() => void) | undefined
 let activateWindow: (() => BrowserWindow | undefined) | undefined
 
 export function setChatViewState(sender: WebContents, projectId: string | null): void {
-  if (projectId !== null && (typeof projectId !== 'string' || !projectId)) throw new Error('Invalid chat view state')
+  if (projectId !== null && (typeof projectId !== 'string' || !projectId.trim())) throw new Error('Invalid chat view state')
   const win = BrowserWindow.fromWebContents(sender)
   if (!win || win.isDestroyed()) return
   if (projectId !== null) repo.getProject(projectId)
@@ -84,7 +82,6 @@ export function notifyChatBudget(projectId: string): void {
 export function startChatNotifications(activate: () => BrowserWindow | undefined): void {
   if (unsubscribe || operationsStopping()) return
   activateWindow = activate
-  ipcMain.handle(CHAT_VIEW_STATE_CHANNEL, (event, projectId: string | null) => setChatViewState(event.sender, projectId))
   unsubscribe = subscribe((event) => {
     if (event.type === 'chatApprovalChanged') notifyChatApproval(event.payload)
   })
@@ -96,5 +93,4 @@ export function stopChatNotifications(): void {
   unsubscribe = undefined
   activateWindow = undefined
   views.clear()
-  ipcMain.removeHandler(CHAT_VIEW_STATE_CHANNEL)
 }

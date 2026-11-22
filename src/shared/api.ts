@@ -2,10 +2,13 @@ import type {
   AgentConfig,
   ApplyResult,
   AttachmentUpload,
+  ChatApproval,
+  ChatMessage,
+  ChatMode,
+  ChatSchedule,
+  ChatSnapshot,
   CopyResult,
   Column,
-  ChatMessage,
-  ChatSnapshot,
   ModelOption,
   DiffSummary,
   Project,
@@ -21,6 +24,7 @@ import type {
   ProjectDocument,
   RoleDefaults
 } from './types'
+import type { PublicChatScheduleSpec } from './chatSchedule'
 
 /** Request/response API exposed to the renderer as `window.aide`. */
 export interface AideApi {
@@ -80,6 +84,16 @@ export interface AideApi {
     send(projectId: string, content: string): Promise<ChatSnapshot>
     cancel(projectId: string, messageId: string): Promise<void>
     clear(projectId: string): Promise<ChatSnapshot>
+    schedules(projectId: string): Promise<ChatSchedule[]>
+    createSchedule(input: { projectId: string; title: string; prompt: string; spec: PublicChatScheduleSpec; mode: ChatMode }): Promise<ChatSchedule>
+    updateSchedule(id: string, patch: { title?: string; prompt?: string; spec?: PublicChatScheduleSpec; mode?: ChatMode; status?: 'active' | 'paused' }): Promise<ChatSchedule>
+    removeSchedule(id: string): Promise<void>
+    runScheduleNow(id: string): Promise<ChatSnapshot>
+    approvals(projectId: string): Promise<ChatApproval[]>
+    approve(id: string): Promise<ChatApproval>
+    reject(id: string, note?: string): Promise<ChatApproval>
+    undoTurn(messageId: string): Promise<ChatMessage>
+    setViewState(projectId: string | null): Promise<void>
   }
   tasks: {
     list(projectId: string): Promise<Task[]>
@@ -119,6 +133,10 @@ export interface AideApi {
   }
   on: {
     chatChanged(cb: (message: ChatMessage) => void): () => void
+    chatScheduleChanged(cb: (schedule: ChatSchedule) => void): () => void
+    chatScheduleRemoved(cb: (payload: { id: string; projectId: string }) => void): () => void
+    chatApprovalChanged(cb: (approval: ChatApproval) => void): () => void
+    openChat(cb: (payload: { projectId: string; approvalId?: string }) => void): () => void
     chatCleared(cb: (payload: { projectId: string }) => void): () => void
     taskChanged(cb: (task: Task) => void): () => void
     taskRemoved(cb: (payload: { id: string; projectId: string }) => void): () => void
@@ -195,7 +213,21 @@ export const IPC = {
   chatSend: 'chat:send',
   chatCancel: 'chat:cancel',
   chatClear: 'chat:clear',
+  chatSchedules: 'chat:schedules',
+  chatScheduleCreate: 'chat:scheduleCreate',
+  chatScheduleUpdate: 'chat:scheduleUpdate',
+  chatScheduleRemove: 'chat:scheduleRemove',
+  chatScheduleRun: 'chat:scheduleRun',
+  chatApprovals: 'chat:approvals',
+  chatApprove: 'chat:approve',
+  chatReject: 'chat:reject',
+  chatUndoTurn: 'chat:undoTurn',
+  chatSetViewState: 'chat:setViewState',
   evChatChanged: 'ev:chatChanged',
+  evChatScheduleChanged: 'ev:chatScheduleChanged',
+  evChatScheduleRemoved: 'ev:chatScheduleRemoved',
+  evChatApprovalChanged: 'ev:chatApprovalChanged',
+  evOpenChat: 'ev:openChat',
   evChatCleared: 'ev:chatCleared',
   tasksList: 'tasks:list',
   tasksCreate: 'tasks:create',

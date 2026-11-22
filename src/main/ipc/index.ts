@@ -12,6 +12,7 @@ import { repos } from '../services/repos'
 import { tasks } from '../services/tasks'
 import { documents } from '../services/documents'
 import { chat } from '../services/chat'
+import { setChatViewState } from '../chat/notifications'
 import { models, usage } from '../services/system'
 import { getKeepAwake, setKeepAwake as setKeepAwakeService } from '../power/keepAwake'
 import { ensureTerminal, killTerminal, resizeTerminal, writeTerminal } from '../terminal/ptyManager'
@@ -106,6 +107,19 @@ export function registerIpc(): void {
   handle(IPC.chatSend, chat.send)
   handle(IPC.chatCancel, chat.cancel)
   handle(IPC.chatClear, chat.clear)
+  handle(IPC.chatSchedules, chat.schedules)
+  handle(IPC.chatScheduleCreate, chat.createSchedule)
+  handle(IPC.chatScheduleUpdate, chat.updateSchedule)
+  handle(IPC.chatScheduleRemove, chat.removeSchedule)
+  handle(IPC.chatScheduleRun, chat.runScheduleNow)
+  handle(IPC.chatApprovals, chat.approvals)
+  handle(IPC.chatApprove, chat.approve)
+  handle(IPC.chatReject, chat.reject)
+  handle(IPC.chatUndoTurn, chat.undoTurn)
+  ipcMain.handle(IPC.chatSetViewState, (event, projectId: string | null) => {
+    authorizeOperation()
+    setChatViewState(event.sender, projectId)
+  })
   handle(IPC.tasksList, tasks.list)
   handle(IPC.tasksCreate, tasks.create)
   handle(IPC.tasksAddAttachments, tasks.addAttachments)

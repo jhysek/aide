@@ -107,7 +107,17 @@ const api: AideApi = {
     history: invoke(IPC.chatHistory) as AideApi['chat']['history'],
     send: invoke(IPC.chatSend) as AideApi['chat']['send'],
     cancel: invoke(IPC.chatCancel) as AideApi['chat']['cancel'],
-    clear: invoke(IPC.chatClear) as AideApi['chat']['clear']
+    clear: invoke(IPC.chatClear) as AideApi['chat']['clear'],
+    schedules: invoke(IPC.chatSchedules) as AideApi['chat']['schedules'],
+    createSchedule: invoke(IPC.chatScheduleCreate) as AideApi['chat']['createSchedule'],
+    updateSchedule: invoke(IPC.chatScheduleUpdate) as AideApi['chat']['updateSchedule'],
+    removeSchedule: invoke(IPC.chatScheduleRemove) as AideApi['chat']['removeSchedule'],
+    runScheduleNow: invoke(IPC.chatScheduleRun) as AideApi['chat']['runScheduleNow'],
+    approvals: invoke(IPC.chatApprovals) as AideApi['chat']['approvals'],
+    approve: invoke(IPC.chatApprove) as AideApi['chat']['approve'],
+    reject: invoke(IPC.chatReject) as AideApi['chat']['reject'],
+    undoTurn: invoke(IPC.chatUndoTurn) as AideApi['chat']['undoTurn'],
+    setViewState: invoke(IPC.chatSetViewState) as AideApi['chat']['setViewState']
   },
   tasks: {
     list: invoke(IPC.tasksList) as AideApi['tasks']['list'],
@@ -140,6 +150,10 @@ const api: AideApi = {
   },
   on: {
     chatChanged: subscribe(IPC.evChatChanged),
+    chatScheduleChanged: subscribe(IPC.evChatScheduleChanged),
+    chatScheduleRemoved: subscribe(IPC.evChatScheduleRemoved),
+    chatApprovalChanged: subscribe(IPC.evChatApprovalChanged),
+    openChat: subscribe(IPC.evOpenChat),
     chatCleared: subscribe(IPC.evChatCleared),
     taskChanged: subscribe(IPC.evTaskChanged),
     taskRemoved: subscribe(IPC.evTaskRemoved),

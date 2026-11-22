@@ -317,13 +317,29 @@ export function approve(id: string): ChatApproval {
   return accepted ?? repo.getChatApproval(id)!
 }
 
-export function reject(id: string): ChatApproval {
+export function invalidateScheduleApproval(approvalId: string): void {
+  const approval = repo.getChatApproval(approvalId)
+  if (!approval) return
+  if (approval.status === 'pending') {
+    repo.transitionChatApproval(approvalId, 'pending', 'stale', { finishedAt: Date.now(), result: 'Schedule changed or removed.' })
+  } else if (approval.status === 'approved') {
+    repo.transitionChatApproval(approvalId, 'approved', 'stale', { finishedAt: Date.now(), result: 'Schedule changed or removed.' })
+  }
+}
+
+export function reject(id: string, note?: string): ChatApproval {
+  if (note !== undefined && typeof note !== 'string') throw new Error('Invalid rejection note')
   const approval = repo.getChatApproval(id)
   if (!approval) throw new Error('Approval not found')
   if (approval.status === 'pending' && approval.expiresAt <= Date.now()) {
     return repo.transitionChatApproval(id, 'pending', 'expired', { finishedAt: Date.now() }) ?? repo.getChatApproval(id)!
   }
-  return repo.transitionChatApproval(id, 'pending', 'rejected', { decidedAt: Date.now(), finishedAt: Date.now() }) ?? repo.getChatApproval(id)!
+  const trimmed = note?.trim()
+  return repo.transitionChatApproval(id, 'pending', 'rejected', {
+    decidedAt: Date.now(),
+    finishedAt: Date.now(),
+    ...(trimmed ? { result: trimmed.slice(0, 4000) } : {})
+  }) ?? repo.getChatApproval(id)!
 }
 
 async function executeApproval(approval: ChatApproval): Promise<void> {
