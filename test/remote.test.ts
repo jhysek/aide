@@ -4,7 +4,7 @@ import { execFileSync } from 'node:child_process'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { eq } from 'drizzle-orm'
-import type { Project } from '../src/shared/types'
+import type { Project, ProjectContextFiles } from '../src/shared/types'
 import type { TaskStartResult } from '../src/shared/remote'
 
 vi.mock('../src/main/orchestration/pipeline', () => ({ startTask: vi.fn(), cancelTask: vi.fn(), isRunning: vi.fn(() => false) }))
@@ -31,12 +31,15 @@ import { withRepositoryLock, withTaskLock } from '../src/main/services/taskLock'
 import { startTask, isRunning } from '../src/main/orchestration/pipeline'
 import { applyToMain, removeWorktree } from '../src/main/git/worktrees'
 import { cancelAllChats, chatHistory } from '../src/main/chat/service'
+import { loadProjectContext } from '../src/main/orchestration/context'
 import { MAX_IMAGE_BYTES } from '../src/shared/types'
 import { MAX_DOCUMENT_BYTES } from '../src/main/documents'
 
 let dir: string
 let project: Project
 let other: Project
+let chatContext: ReturnType<typeof deferred<ProjectContextFiles>>
+const emptyContext: ProjectContextFiles = { agentsMd: null, claudeMd: null, isGitRepo: false }
 const image = { name: 'a.png', mimeType: 'image/png', data: new Uint8Array([1, 2, 3]) }
 const input = () => ({ projectId: project.id, title: 'Task', description: '' })
 const call = (op: string, params: unknown = {}, commandId?: string, deviceId = 'phone') => dispatch({ deviceId, op, params, ...(commandId ? { commandId } : {}) })
@@ -56,6 +59,8 @@ function bindApplyTask(id: string, branch = 'task', repoPath = '.') {
 
 beforeEach(() => {
   vi.clearAllMocks()
+  chatContext = deferred<ProjectContextFiles>()
+  vi.mocked(loadProjectContext).mockReturnValue(chatContext.promise)
   vi.mocked(isRunning).mockReturnValue(false)
   dir = mkdtempSync(join(tmpdir(), 'aide-remote-'))
   initDb(dir)
@@ -67,8 +72,10 @@ beforeEach(() => {
   registerDevice({ id: 'phone', name: 'Phone', canRead: true, canControl: true, projectIds: [project.id] })
   registerDevice({ id: 'reader', name: 'Reader', canRead: true, canControl: false })
 })
-afterEach(() => {
+afterEach(async () => {
   cancelAllChats()
+  chatContext.resolve(emptyContext)
+  await tick()
   getDb().$client.close()
   rmSync(dir, { recursive: true, force: true })
 })
@@ -563,6 +570,8 @@ describe('persistent commands and shared services', () => {
     expect(chatHistory(project.id).messages).toHaveLength(2)
     const messageId = chatHistory(project.id).activeMessageId!
     await call('chat.cancel', { projectId: project.id, messageId }, 'cancel-chat')
+    chatContext.resolve(emptyContext)
+    await tick()
     expect(chatHistory(project.id).activeMessageId).toBeNull()
   })
 
@@ -580,6 +589,8 @@ describe('persistent commands and shared services', () => {
 
     const messageId = chatHistory(project.id).activeMessageId!
     await call('chat.cancel', { projectId: project.id, messageId }, 'cancel-before-clear')
+    chatContext.resolve(emptyContext)
+    await tick()
 
     const cleared = await call('chat.clear', { projectId: project.id }, 'clear-1')
     expect(cleared).toEqual({ ok: true, result: { messages: [], activeMessageId: null } })

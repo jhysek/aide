@@ -250,7 +250,8 @@ export interface RestoreFailure {
 
 export interface RestoreCheckpointOptions {
   now?: number
-  assertCanRestore?: () => void | Promise<void>
+  /** Must be synchronous: the final executor check and file restoration cannot yield. */
+  assertCanRestore?: () => void
 }
 
 export type RestoreCheckpointResult =
@@ -1764,7 +1765,7 @@ export async function restoreCheckpoint(
     }
     if (options.assertCanRestore) {
       try {
-        await options.assertCanRestore()
+        options.assertCanRestore()
       } catch (error) {
         return fail('busy', error instanceof Error ? error.message : String(error))
       }
@@ -1936,6 +1937,16 @@ export async function restoreCheckpoint(
         `Cannot undo turn: git history or refs changed in ${repos} since the checkpoint was created.`,
         { historyChanges }
       )
+    }
+
+    // Git validation above yields. Recheck executors, then keep all restoration synchronous.
+    if (repo.listChatApprovals(msg.projectId).some((a) => a.status === 'running')) {
+      return fail('busy', 'Cannot undo while an approved operation is running for this project.')
+    }
+    try {
+      options.assertCanRestore?.()
+    } catch (error) {
+      return fail('busy', error instanceof Error ? error.message : String(error))
     }
 
     // Apply restore per target: Phase 1 deletes proven `added` files, Phase 2 restores `modified`/`deleted` files.

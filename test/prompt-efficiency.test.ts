@@ -2,9 +2,9 @@ import { expect, it } from 'vitest'
 import { existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { orchestratorPrompt, workerPrompt, reviewerPrompt, dispatchPrompt, planPrompt, ORCHESTRATOR_SCHEMA, REVIEW_SCHEMA, dispatchSchema, URL_GUIDANCE } from '../src/main/orchestration/prompts'
 import { toolsInstructions } from '../src/main/orchestration/context'
-import { buildChatPrompt } from '../src/main/chat/prompt'
+import { AGENT_RULES, buildChatPrompt, CHAT_RESPONSE_SCHEMA, validateChatResponse } from '../src/main/chat/prompt'
 import { titlePrompt } from '../src/main/orchestration/titleText'
-import { DEFAULT_SETTINGS, type Task, type AgentConfig, type Project } from '../src/shared/types'
+import { DEFAULT_SETTINGS, type Task, type AgentConfig, type ChatApproval, type ChatMessage, type Project } from '../src/shared/types'
 
 const task = { id: 'fixture-task', projectId: 'p', title: 'Implement audit records', description: 'Persist an audit record for every completed export. Preserve the complete request and shared API contract: {id:string, timestamp:number, result:"ok"|"failed"}. Verify failure handling and ordering.', attachments: [], mode: 'implement' } as unknown as Task
 const workers: AgentConfig[] = [{ provider: 'codex', model: 'gpt-5.5', tier: 'standard' }, { provider: 'claude', model: 'claude-sonnet-4-6', tier: 'standard' }]
@@ -14,6 +14,74 @@ const mode = { tools: true }
 const project = { id: 'p', path: '/fixture', name: 'Fixture', settings: DEFAULT_SETTINGS } as Project
 const diff = 'diff --git a/src/export.ts b/src/export.ts\n+audit(result)'
 const workerSummary = 'Implemented and verified'
+
+it('keeps Consult task creation and the response schema while enforcing Agent scope, approvals and verification', () => {
+  const consult = buildChatPrompt(project, [], [])
+  expect(consult).toContain('Read-only: do not modify files')
+  expect(consult).toContain('unless the user explicitly asks to create/add tasks')
+  expect(consult).not.toContain(AGENT_RULES)
+  const agent = buildChatPrompt(project, [], [], ['AGENTS.md'], { mode: 'agent', agentTools: true, tools: true })
+  expect(agent).toContain(AGENT_RULES)
+  expect(agent).toContain('only inside the authorized project scope')
+  expect(agent).toContain('checkpoint-covered')
+  expect(agent).toContain('Never initialize a Git repository in a workspace root')
+  expect(agent).toContain('aide_agent.request_approval')
+  expect(agent).toContain('never execute it yourself, bypass a guard')
+  expect(agent).toContain('Delegate larger implementation work to guarded board tasks')
+  expect(agent).toContain('verify it, fix failures, and verify again')
+  expect(agent).toContain('schedule_follow_up')
+  expect(agent).toContain('Done —')
+  expect(agent).toContain('Waiting for your approval —')
+  expect(agent).toContain('Next —')
+  expect(agent).not.toContain('Read-only: do not modify files')
+  expect(CHAT_RESPONSE_SCHEMA.required).toEqual(['reply', 'tasks'])
+  expect(Object.keys(CHAT_RESPONSE_SCHEMA.properties)).toEqual(['reply', 'tasks'])
+  const response = { reply: 'Prepared', tasks: [{ title: 'Task', description: 'Work' }] }
+  expect(validateChatResponse(response)).toEqual(response)
+  expect(() => validateChatResponse(response, 'agent')).toThrow('tasks:[]')
+})
+
+it.each(['user', 'schedule', 'follow_up', 'watch'] as const)('preserves the latest %s trigger and approval outcome outside the bounded conversation', (source) => {
+  const trigger = `CURRENT TRIGGER ${'x'.repeat(32_000)}`
+  const outcome = `APPROVAL OUTCOME ${'y'.repeat(4000)}`
+  const approval = { projectId: project.id, id: 'decision', title: 'Apply', action: { kind: 'task_apply', taskId: task.id, stash: false }, status: 'succeeded', result: outcome } as ChatApproval
+  const messages = [
+    { projectId: project.id, role: 'user', sequence: 1, content: 'old', createdTaskIds: [] },
+    { projectId: project.id, role: 'assistant', sequence: 2, content: 'TRUNCATABLE '.repeat(4000), createdTaskIds: [], status: 'completed' },
+    { projectId: project.id, role: 'user', sequence: 3, content: trigger, createdTaskIds: [] }
+  ] as ChatMessage[]
+  const prompt = buildChatPrompt(project, [], messages, [], {
+    mode: 'agent', source, trigger, recentDecisions: [approval, { ...approval, projectId: 'other', result: 'ALIEN DECISION' }],
+    pendingApprovals: [{ ...approval, id: 'pending', status: 'pending', result: null }],
+    actions: [{ tool: 'create_task', ok: true, ts: 1, taskId: task.id, summary: 'Already created' }]
+  })
+  const context = JSON.parse(prompt.slice(prompt.indexOf('{"project"')))
+  expect(context.trigger).toBe(trigger)
+  expect(context.conversation.at(-1).content).toBe(trigger)
+  expect(context.recentDecisions[0].result).toBe(outcome)
+  expect(context.pendingApprovals[0].id).toBe('pending')
+  expect(context.actions[0].taskId).toBe(task.id)
+  expect(prompt).not.toContain('ALIEN DECISION')
+  expect(prompt).not.toContain('TRUNCATABLE')
+  expect(prompt).toContain(`Turn source: ${source}`)
+  if (source === 'watch') {
+    expect(prompt).toContain('get_task_diff')
+    expect(prompt).toContain('For needs_input, answer only from the existing assignment')
+    expect(prompt).toContain('question and recommendation')
+  }
+  if (source === 'follow_up') expect(prompt).toContain('Never execute an already-approved action again')
+})
+
+it('prioritizes tasks already affected by the turn within the partial board budget', () => {
+  const tasks = Array.from({ length: 60 }, (_, i) => ({ ...task, id: `t${i}`, title: `Task ${i}`, column: 'backlog' } as Task))
+  const prompt = buildChatPrompt(project, tasks, [], [], {
+    mode: 'agent', actions: [{ tool: 'create_task', taskId: 't59', ts: 1, ok: true, summary: 'Created' }]
+  })
+  const context = JSON.parse(prompt.slice(prompt.indexOf('{"project"')))
+  expect(context.tasks[0]).toMatchObject({ id: 't59', title: 'Task 59' })
+  expect(context.tasks.length).toBeLessThanOrEqual(50)
+  expect(JSON.stringify(context.tasks).length).toBeLessThanOrEqual(4000)
+})
 
 export function representativePrompts() {
   return {

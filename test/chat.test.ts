@@ -1,12 +1,19 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { execFileSync } from 'node:child_process'
 import type { AgentEvent, Project } from '../src/shared/types'
 import type { AgentResult, AgentRunOptions } from '../src/main/agents/types'
 
-vi.mock('../src/main/events', () => ({ emit: { taskChanged: vi.fn(), chatChanged: vi.fn(), chatCleared: vi.fn() } }))
-vi.mock('../src/main/orchestration/context', () => ({ loadProjectContext: vi.fn(), projectInstructions: vi.fn(() => 'Project instructions') }))
+vi.mock('../src/main/events', () => ({ emit: { taskChanged: vi.fn(), chatChanged: vi.fn(), chatCleared: vi.fn(), chatApprovalChanged: vi.fn() } }))
+vi.mock('../src/main/orchestration/context', async (orig) => ({ ...await orig<typeof import('../src/main/orchestration/context')>(), loadProjectContext: vi.fn(), projectInstructions: vi.fn(() => 'Project instructions') }))
+vi.mock('../src/main/orchestration/pipeline', () => ({ startTask: vi.fn(), isRunning: vi.fn(() => false), isGuardedTaskRunning: vi.fn(() => false) }))
+vi.mock('../src/main/chat/checkpoint', () => ({ createCheckpoints: vi.fn(), diffSinceCheckpoint: vi.fn(), restoreCheckpoint: vi.fn() }))
+vi.mock('../src/main/agentGuard/compatibility', () => ({ checkRuntimeGuardCompatibility: vi.fn(), GUARD_UNAVAILABLE_MESSAGE: 'Agent guard unavailable for this provider/CLI version' }))
+vi.mock('../src/main/agentGuard/script', () => ({ agentGuardScript: vi.fn() }))
+vi.mock('../src/main/agentGuard/setup', () => ({ prepareGuard: vi.fn() }))
+vi.mock('../src/main/agentTools/script', async (orig) => ({ ...await orig<typeof import('../src/main/agentTools/script')>(), agentToolsScript: vi.fn() }))
 vi.mock('../src/main/agents/registry', () => ({ getAdapter: vi.fn() }))
 vi.mock('../src/main/projectTools/script', () => ({ projectToolsScript: vi.fn(() => '/app/out/main/projectTools.js') }))
 vi.mock('../src/main/projectTools/snapshot', async (orig) => {
@@ -35,7 +42,19 @@ import { emit } from '../src/main/events'
 import { getAdapter } from '../src/main/agents/registry'
 import { loadProjectContext } from '../src/main/orchestration/context'
 import { writeProjectToolsContext } from '../src/main/projectTools/snapshot'
-import { cancelAllChats, cancelChat, chatHistory, clearChat, sendChat } from '../src/main/chat/service'
+import { cancelAllChats, cancelChat, chatBusy, chatHistory, clearChat, configureChatRuntime, isChatTurnActive, sendChat, startChatTurn, undoChatTurn } from '../src/main/chat/service'
+import { createCheckpoints, diffSinceCheckpoint, restoreCheckpoint, type CheckpointManifest } from '../src/main/chat/checkpoint'
+import { checkRuntimeGuardCompatibility } from '../src/main/agentGuard/compatibility'
+import { agentGuardScript } from '../src/main/agentGuard/script'
+import { prepareGuard } from '../src/main/agentGuard/setup'
+import { agentToolsScript } from '../src/main/agentTools/script'
+import { callBridge } from '../src/main/agentTools/client'
+import { AGENT_TURN_TIMEOUT_MS, type AgentToolsContext } from '../src/shared/agentTools'
+import { AgentToolsBridge } from '../src/main/agentTools/bridge'
+import { isRunning, startTask } from '../src/main/orchestration/pipeline'
+import { tasks } from '../src/main/services/tasks'
+import * as mcp from '../src/main/mcp/inject'
+import { withChatProjectLock } from '../src/main/chat/approvals'
 import { buildChatPrompt, CHAT_REPLY_LIMIT, chatHistoryForPrompt, validateChatResponse } from '../src/main/chat/prompt'
 import { WORKSPACE_GIT_WARNING, WORKSPACE_RULE } from '../src/main/orchestration/workspace'
 
@@ -50,6 +69,8 @@ const success = (structured: unknown): AgentResult => ({ exitCode: 0, sessionId:
 let dir: string
 let project: Project
 let calls: { opts: AgentRunOptions; event: (event: AgentEvent) => void; result: ReturnType<typeof deferred<AgentResult>>; cancel: ReturnType<typeof vi.fn> }[]
+let manifest: CheckpointManifest
+let guardCleanup: ReturnType<typeof vi.fn>
 
 beforeEach(() => {
   vi.clearAllMocks()
@@ -57,6 +78,24 @@ beforeEach(() => {
   initDb(dir)
   project = repo.createProject('Alpha', join(dir, 'non-git-project'))
   calls = []
+  configureChatRuntime({})
+  vi.mocked(isRunning).mockReturnValue(false)
+  vi.mocked(checkRuntimeGuardCompatibility).mockReturnValue(null)
+  vi.mocked(agentToolsScript).mockReturnValue(null)
+  vi.mocked(agentGuardScript).mockReturnValue(null)
+  guardCleanup = vi.fn()
+  vi.mocked(prepareGuard).mockReset().mockReturnValue({ contextFile: '/private/guard.json', script: '/private/guard.js', execPath: process.execPath, codexRules: 'deny', cleanup: guardCleanup })
+  manifest = {
+    coverage: { roots: [project.path], repos: [], forbiddenRoots: ['/private'], uncoveredPaths: [], looseSnapshot: true },
+    checkpoints: [{ id: 'checkpoint', expiresAt: Date.now() + 60_000 }], warnings: []
+  } as unknown as CheckpointManifest
+  vi.mocked(createCheckpoints).mockReset().mockResolvedValue(manifest)
+  vi.mocked(diffSinceCheckpoint).mockReset().mockImplementation(async (cp, opts) => {
+    const changes = [{ repo: '', path: 'edited.ts', status: 'modified' as const }]
+    if (opts?.messageId) repo.setChatTurnChanges(opts.messageId, changes, cp.checkpoints)
+    return { changes, changesTruncated: false, checkpoints: cp.checkpoints, historyChanges: [], warnings: [] }
+  })
+  vi.mocked(restoreCheckpoint).mockReset()
   vi.mocked(loadProjectContext).mockResolvedValue({ claudeMd: null, agentsMd: null, isGitRepo: false })
   vi.mocked(getAdapter).mockImplementation(() => ({ provider: 'claude', run(opts, event) {
     const call = { opts, event, result: deferred<AgentResult>(), cancel: vi.fn() }
@@ -64,10 +103,349 @@ beforeEach(() => {
     return { result: call.result.promise, cancel: call.cancel }
   } }))
 })
-afterEach(() => {
+afterEach(async () => {
+  vi.useRealTimers()
   cancelAllChats()
+  for (const call of calls) call.result.resolve({ ...success(null), cancelled: true })
+  await tick()
+  vi.restoreAllMocks()
   getDb().$client.close()
   rmSync(dir, { recursive: true, force: true })
+})
+
+function enableAgent() {
+  project = repo.updateProject(project.id, { settings: { ...project.settings, chatMode: 'agent' } })
+  const script = join(dir, 'agent.js')
+  writeFileSync(script, '// built artifact')
+  vi.mocked(agentToolsScript).mockReturnValue(script)
+  vi.mocked(agentGuardScript).mockReturnValue(script)
+  vi.mocked(checkRuntimeGuardCompatibility).mockImplementation((provider, profile) => ({ provider, profile, cliVersion: '1.0.0', evidence: 'test boundary only' }))
+}
+
+function bridgeContext(index = 0): AgentToolsContext {
+  const file = calls[index].opts.mcpServers!.find((s) => s.name === 'aide_agent')!.env!.AIDE_AGENT_TOOLS_CONTEXT
+  return JSON.parse(readFileSync(file, 'utf8'))
+}
+
+describe('Agent turn execution and finalization', () => {
+  it('requires opt-in, and refuses automatic Agent triggers in Consult without consuming their ledger', () => {
+    expect(() => startChatTurn(project.id, 'Work', { source: 'schedule', mode: 'agent', triggerKey: 's:1' })).toThrow('opt-in')
+    expect(() => startChatTurn(project.id, 'Work', { source: 'user', mode: 'agent' })).toThrow('opt-in')
+    expect(repo.listChatMessages(project.id)).toEqual([])
+    expect(repo.getChatAutonomousBudget(project.id).turns).toBe(0)
+    expect(chatBusy(project.id)).toBe(false)
+  })
+
+  it.each(['watch', 'follow_up'] as const)('rejects an implicit Agent %s trigger in Consult before reserving messages or budget', (source) => {
+    project = repo.updateProject(project.id, { settings: { ...project.settings, chatMode: 'consult' } })
+    const reserve = vi.spyOn(repo, 'reserveAutonomousChatTurn')
+    expect(() => startChatTurn(project.id, 'Review outcome', { source, triggerKey: `${source}:run` })).toThrow('opt-in')
+    expect(reserve).not.toHaveBeenCalled()
+    expect(repo.listChatMessages(project.id)).toEqual([])
+    expect(repo.getChatAutonomousBudget(project.id).turns).toBe(0)
+    expect(emit.chatChanged).not.toHaveBeenCalled()
+    expect(chatBusy(project.id)).toBe(false)
+  })
+
+  it.each(['watch', 'follow_up'] as const)('preserves Agent mode for an opted-in %s trigger without meta.mode', async (source) => {
+    enableAgent()
+    const accepted = startChatTurn(project.id, 'Review outcome', { source, triggerKey: `${source}:run` })
+    expect(accepted.messages.every((message) => message.mode === 'agent')).toBe(true)
+    await tick()
+    expect(calls[0].opts.profile).toBe('agent')
+  })
+
+  it('reserves autonomous messages and budget atomically and rejects duplicate or over-budget triggers', async () => {
+    enableAgent()
+    const meta = { source: 'watch' as const, mode: 'agent' as const, triggerKey: 'task:run:review', triggerTaskIds: ['task'], depth: 1 }
+    const accepted = startChatTurn(project.id, 'Review task', meta)
+    expect(accepted.messages).toMatchObject([{ mode: 'agent', source: 'watch' }, { mode: 'agent', source: 'watch' }])
+    expect(repo.getChatAutonomousBudget(project.id)).toMatchObject({ turns: 1, watchTaskTurns: { task: 1 } })
+    expect(() => startChatTurn(project.id, 'Duplicate', meta)).toThrow('already has a running chat')
+    await tick()
+    calls[0].result.resolve(success({ reply: 'Reviewed', tasks: [] }))
+    await tick()
+    expect(() => startChatTurn(project.id, 'Duplicate', meta)).toThrow('already reserved')
+    expect(chatBusy(project.id)).toBe(false)
+    expect(repo.listChatMessages(project.id)).toHaveLength(2)
+    const insert = getDb().$client.prepare('INSERT INTO chat_autonomous_runs (id, project_id, message_id, source, trigger_key, task_ids, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
+    for (let i = 0; i < 49; i++) insert.run(`r${i}`, project.id, accepted.activeMessageId, 'schedule', `key${i}`, '[]', Date.now())
+    expect(() => startChatTurn(project.id, 'Over budget', { source: 'schedule', triggerKey: 'fresh' })).toThrow('budget')
+    expect(repo.getChatAutonomousBudget(project.id).turns).toBe(50)
+    expect(repo.listChatMessages(project.id)).toHaveLength(2)
+    expect(chatBusy(project.id)).toBe(false)
+  })
+
+  it.each(['provider', 'agent artifact', 'guard artifact', 'checkpoint', 'empty coverage', 'guard', 'lease', 'MCP'] as const)('fails closed with missing %s', async (missing) => {
+    enableAgent()
+    if (missing === 'provider') vi.mocked(checkRuntimeGuardCompatibility).mockReturnValue(null)
+    if (missing === 'agent artifact') vi.mocked(agentToolsScript).mockReturnValue(null)
+    if (missing === 'guard artifact') vi.mocked(agentGuardScript).mockReturnValue(null)
+    if (missing === 'checkpoint') vi.mocked(createCheckpoints).mockRejectedValue(new Error('Checkpoint unavailable'))
+    if (missing === 'empty coverage') vi.mocked(createCheckpoints).mockResolvedValue({ ...manifest, checkpoints: [] })
+    if (missing === 'guard') vi.mocked(prepareGuard).mockImplementation(() => { throw Error('Guard unavailable') })
+    if (missing === 'lease') vi.spyOn(AgentToolsBridge.prototype, 'lease').mockRejectedValue(new Error('Lease unavailable'))
+    if (missing === 'MCP') vi.spyOn(mcp, 'resolveMcpForRun').mockResolvedValue({ servers: [], skipped: [] })
+    sendChat(project.id, 'Inspect')
+    await tick()
+    expect(calls).toHaveLength(0)
+    expect(repo.listChatMessages(project.id)[1]).toMatchObject({ status: 'failed', mode: 'agent' })
+    expect(chatBusy(project.id)).toBe(false)
+    if (['provider', 'agent artifact', 'guard artifact'].includes(missing)) expect(createCheckpoints).not.toHaveBeenCalled()
+    if (missing === 'MCP') expect(guardCleanup).toHaveBeenCalledOnce()
+  })
+
+  it('orders checkpoint, guard, lease and MCP before launching the protected agent, with inline project fallback', async () => {
+    enableAgent()
+    const lease = vi.spyOn(AgentToolsBridge.prototype, 'lease')
+    const resolveMcp = vi.spyOn(mcp, 'resolveMcpForRun')
+    vi.mocked(writeProjectToolsContext).mockImplementationOnce(() => { throw Error('Project snapshot unavailable') })
+    sendChat(project.id, 'Do work')
+    await tick()
+    expect(calls[0].opts).toMatchObject({ profile: 'agent', readOnly: false, effort: 'high', cwd: project.path, codexApps: false, guard: expect.any(Object) })
+    expect(calls[0].opts.mcpServers?.map((s) => s.name)).toEqual(['aide_agent'])
+    expect(calls[0].opts.skipProjectDocs).toBeUndefined()
+    expect(calls[0].opts.systemAppend).toContain('Project instructions')
+    expect(calls[0].opts.systemAppend).toContain(WORKSPACE_RULE)
+    expect(calls[0].opts.systemAppend).toContain('Authorized checkpoint scope')
+    const order = [createCheckpoints, prepareGuard, lease, resolveMcp, getAdapter].map((fn) => vi.mocked(fn).mock.invocationCallOrder[0])
+    expect(order).toEqual([...order].sort((a, b) => a - b))
+    expect(resolveMcp).toHaveBeenCalledWith(expect.objectContaining({ readOnly: false, agent: true }))
+    calls[0].result.resolve(success({ reply: 'Done', tasks: [] }))
+    await tick()
+    expect(guardCleanup).toHaveBeenCalledOnce()
+    expect(repo.listChatMessages(project.id)[1]).toMatchObject({ status: 'completed', changes: [{ path: 'edited.ts' }], undoable: true })
+  })
+
+  it('rejects Agent JSON tasks without duplicating a task already created through the real bridge', async () => {
+    enableAgent()
+    sendChat(project.id, 'Create a guarded task')
+    await tick()
+    const result = await callBridge(bridgeContext(), 'create_task', { title: 'Only once', description: '' })
+    expect(result.ok).toBe(true)
+    calls[0].result.resolve(success({ reply: 'Created', tasks: [{ title: 'Only once', description: '' }] }))
+    await tick()
+    expect(repo.listTasks(project.id)).toHaveLength(1)
+    expect(repo.listTasks(project.id)[0]).toMatchObject({ title: 'Only once', agentGuard: true })
+    expect(repo.listChatMessages(project.id)[1]).toMatchObject({ status: 'failed', createdTaskIds: [], actions: [{ tool: 'create_task', ok: true }] })
+    expect(repo.listChatMessages(project.id)[1].error).toContain('tasks:[]')
+  })
+
+  it('keeps Stop busy until process exit, authorized operations, diff and cleanup finish, then calls settled', async () => {
+    enableAgent()
+    const operation = deferred<boolean>()
+    const started = deferred<void>()
+    const diff = deferred<Awaited<ReturnType<typeof diffSinceCheckpoint>>>()
+    const settled = vi.fn(async () => {
+      expect(chatBusy(project.id)).toBe(false)
+      expect(guardCleanup).toHaveBeenCalledOnce()
+      // The callback can acquire the executor gate after cleanup, without deadlocking.
+      await withChatProjectLock(project.id, async () => {})
+    })
+    configureChatRuntime({ settled, notify: () => { started.resolve(); return operation.promise } })
+    vi.mocked(diffSinceCheckpoint).mockReturnValue(diff.promise)
+    const id = sendChat(project.id, 'Work').activeMessageId!
+    await tick()
+    const ctx = bridgeContext()
+    const pending = callBridge(ctx, 'notify_user', { message: 'Review ready' })
+    await started.promise
+    cancelChat(project.id, id)
+    expect(isChatTurnActive(project.id, id)).toBe(false)
+    expect(calls[0].cancel).toHaveBeenCalledOnce()
+    expect((await callBridge(ctx, 'create_task', { title: 'Late', description: '' })).ok).toBe(false)
+    expect(chatBusy(project.id)).toBe(true)
+    expect(() => sendChat(project.id, 'Too soon')).toThrow('already has a running chat')
+    await expect(undoChatTurn(id)).rejects.toMatchObject({ code: 'busy' })
+    calls[0].result.resolve(success({ reply: 'Late response', tasks: [] }))
+    await tick()
+    expect(diffSinceCheckpoint).not.toHaveBeenCalled()
+    expect(settled).not.toHaveBeenCalled()
+    operation.resolve(true)
+    await pending
+    await tick()
+    expect(repo.getChatMessage(id)?.actions).toMatchObject([{ tool: 'notify_user', ok: true }])
+    expect(diffSinceCheckpoint).toHaveBeenCalledOnce()
+    expect(chatBusy(project.id)).toBe(true)
+    expect(guardCleanup).not.toHaveBeenCalled()
+    diff.resolve({ changes: [], changesTruncated: false, checkpoints: manifest.checkpoints, warnings: ['Finalization warning'], historyChanges: [] })
+    await tick()
+    expect(settled).toHaveBeenCalledOnce()
+    expect(repo.getChatMessage(id)).toMatchObject({ status: 'cancelled', error: 'Stopped by you.', activity: expect.arrayContaining([expect.objectContaining({ text: 'Finalization warning' })]) })
+  })
+
+  it('retains the reservation when Stop races with finalization and still cleans up on diff failure', async () => {
+    enableAgent()
+    const diff = deferred<Awaited<ReturnType<typeof diffSinceCheckpoint>>>()
+    vi.mocked(diffSinceCheckpoint).mockReturnValue(diff.promise)
+    const id = sendChat(project.id, 'Work').activeMessageId!
+    await tick()
+    calls[0].result.resolve(success({ reply: 'Done', tasks: [] }))
+    await tick()
+    expect(isChatTurnActive(project.id, id)).toBe(false)
+    expect(chatBusy(project.id)).toBe(true)
+    cancelChat(project.id)
+    diff.reject(new Error('Diff failed'))
+    await tick()
+    expect(chatBusy(project.id)).toBe(false)
+    expect(guardCleanup).toHaveBeenCalledOnce()
+    expect(repo.getChatMessage(id)).toMatchObject({ status: 'cancelled', undoable: false })
+    expect(repo.getChatMessage(id)?.activity.at(-1)?.text).toContain('Could not determine turn changes')
+  })
+
+  it('does not launch after opt-in is withdrawn while context loads', async () => {
+    enableAgent()
+    const context = deferred<Awaited<ReturnType<typeof loadProjectContext>>>()
+    vi.mocked(loadProjectContext).mockReturnValue(context.promise)
+    const id = sendChat(project.id, 'Work').activeMessageId!
+    await tick()
+    repo.updateProject(project.id, { settings: { ...project.settings, chatMode: 'consult' } })
+    context.resolve({ agentsMd: null, claudeMd: null, isGitRepo: false })
+    await tick()
+    expect(calls).toHaveLength(0)
+    expect(repo.getChatMessage(id)).toMatchObject({ status: 'failed', error: 'Agent turn is no longer authorized' })
+  })
+
+  it('waits for checkpoint preparation after Stop and finalizes it without launching a process', async () => {
+    enableAgent()
+    const checkpoint = deferred<CheckpointManifest>()
+    vi.mocked(createCheckpoints).mockReturnValue(checkpoint.promise)
+    const id = sendChat(project.id, 'Work').activeMessageId!
+    await tick()
+    cancelChat(project.id, id)
+    expect(chatBusy(project.id)).toBe(true)
+    checkpoint.resolve(manifest)
+    await tick()
+    expect(calls).toHaveLength(0)
+    expect(prepareGuard).not.toHaveBeenCalled()
+    expect(diffSinceCheckpoint).toHaveBeenCalledOnce()
+    expect(repo.getChatMessage(id)).toMatchObject({ status: 'cancelled', changes: [{ path: 'edited.ts' }] })
+    expect(chatBusy(project.id)).toBe(false)
+  })
+
+  it('rechecks opt-in for bridge calls during an active turn', async () => {
+    enableAgent()
+    sendChat(project.id, 'Work')
+    await tick()
+    const ctx = bridgeContext()
+    repo.updateProject(project.id, { settings: { ...project.settings, chatMode: 'consult' } })
+    expect(await callBridge(ctx, 'create_task', { title: 'Denied', description: '' })).toMatchObject({ ok: false, error: { code: 'revoked' } })
+    expect(repo.listTasks(project.id)).toHaveLength(0)
+  })
+
+  it('distinguishes the 30 minute timeout from user Stop and waits for process exit', async () => {
+    enableAgent()
+    const id = sendChat(project.id, 'Work').activeMessageId!
+    // Real setup and socket I/O; fake only the turn deadline.
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    await new Promise<void>((resolve) => setImmediate(resolve))
+    expect(calls).toHaveLength(1)
+    await vi.advanceTimersByTimeAsync(AGENT_TURN_TIMEOUT_MS)
+    expect(calls[0].cancel).toHaveBeenCalledOnce()
+    expect(chatBusy(project.id)).toBe(true)
+    cancelChat(project.id) // Stop must not overwrite the timeout cause.
+    vi.useRealTimers()
+    calls[0].result.resolve({ ...success(null), cancelled: true })
+    await tick()
+    expect(repo.getChatMessage(id)).toMatchObject({ status: 'failed', error: 'Agent turn timed out after 30 minutes.' })
+    expect(chatBusy(project.id)).toBe(false)
+  })
+
+  it('shares limits and replays actual actions, task state and approvals across fallbacks', async () => {
+    enableAgent()
+    sendChat(project.id, 'Prepare work')
+    await tick()
+    const firstCtx = bridgeContext()
+    const first = await callBridge(firstCtx, 'create_task', { title: 'Existing guarded work', description: '' })
+    expect(first.ok).toBe(true)
+    const id = chatHistory(project.id).activeMessageId!
+    const approval = repo.createChatApproval({ projectId: project.id, messageId: id, title: 'Commit', reason: 'Ready', action: { kind: 'repo_commit', repo: '.', message: 'Done', files: ['file.ts'] }, preview: 'file.ts', fingerprint: 'secret' })
+    // Exhaust create_task's remaining allowance before the first CLI hits quota.
+    for (let i = 1; i < 20; i++) expect((await callBridge(firstCtx, 'create_task', { title: `Task ${i}`, description: '' })).ok).toBe(true)
+    calls[0].result.resolve({ ...success(null), isError: true, rateLimited: true, errorMessage: 'Usage limit' })
+    await tick()
+    expect(calls).toHaveLength(2)
+    expect(calls[1].opts.prompt).toContain('Existing guarded work')
+    expect(calls[1].opts.prompt).toContain(approval.id)
+    expect(calls[1].opts.prompt).toContain('create_task completed')
+    expect(calls[1].opts.prompt).not.toContain('secret')
+    expect((await callBridge(firstCtx, 'list_tasks', {})).ok).toBe(false)
+    const refused = await callBridge(bridgeContext(1), 'create_task', { title: 'Over limit', description: '' })
+    expect(refused).toMatchObject({ ok: false, error: { code: 'limit' } })
+    calls[1].result.resolve(success({ reply: 'Work already prepared; approval pending.', tasks: [] }))
+    await tick()
+    expect(repo.listTasks(project.id)).toHaveLength(20)
+    expect(createCheckpoints).toHaveBeenCalledOnce()
+    expect(repo.getChatMessage(id)).toMatchObject({ status: 'completed', actions: expect.arrayContaining([expect.objectContaining({ tool: 'create_task', ok: true })]) })
+  })
+
+  it('serializes Undo and rejects active approval or task executors', async () => {
+    const id = repo.recordChatTurn(project.id, 'Work', project.settings.agents.orchestrator)[1].id
+    repo.endChatTurn(id, 'failed', 'Failed')
+    const approval = repo.createChatApproval({ projectId: project.id, messageId: id, title: 'Command', reason: 'Run', action: { kind: 'command', command: 'check', cwd: '', timeoutSec: 10 }, preview: 'check', fingerprint: 'secret' })
+    repo.transitionChatApproval(approval.id, 'pending', 'running')
+    await expect(undoChatTurn(id)).rejects.toMatchObject({ code: 'busy' })
+    repo.transitionChatApproval(approval.id, 'running', 'succeeded')
+    repo.createTask({ projectId: project.id, title: 'Executor', description: '' })
+    vi.mocked(isRunning).mockReturnValue(true)
+    await expect(undoChatTurn(id)).rejects.toMatchObject({ code: 'busy' })
+    vi.mocked(isRunning).mockReturnValue(false)
+    const restored = deferred<Awaited<ReturnType<typeof restoreCheckpoint>>>()
+    vi.mocked(restoreCheckpoint).mockReturnValue(restored.promise)
+    const undo = undoChatTurn(id)
+    expect(chatBusy(project.id)).toBe(true)
+    expect(() => sendChat(project.id, 'During Undo')).toThrow('already has a running chat')
+    await expect(undoChatTurn(id)).rejects.toMatchObject({ code: 'busy' })
+    restored.resolve({ ok: true, message: repo.getChatMessage(id)!, restored: [] })
+    await expect(undo).resolves.toMatchObject({ id })
+    expect(chatBusy(project.id)).toBe(false)
+    vi.mocked(restoreCheckpoint).mockResolvedValue({ ok: false, reason: 'busy', error: 'Executor started during restore validation', partial: false, restored: [], failed: [] })
+    await expect(undoChatTurn(id)).rejects.toMatchObject({ code: 'busy' })
+  })
+
+  it('refuses Undo when a workspace task starts during asynchronous Git checkpoint validation', async () => {
+    const checkpoints = await vi.importActual<typeof import('../src/main/chat/checkpoint')>('../src/main/chat/checkpoint')
+    const checkout = join(project.path, 'app')
+    mkdirSync(checkout, { recursive: true })
+    const git = (...args: string[]) => execFileSync('git', args, { cwd: checkout, stdio: 'pipe' })
+    git('init', '-q', '-b', 'main')
+    writeFileSync(join(checkout, 'code.ts'), 'before repo edit')
+    git('add', 'code.ts')
+    git('-c', 'user.name=Tester', '-c', 'user.email=tester@example.com', 'commit', '-qm', 'Initial')
+    const looseFile = join(project.path, 'notes.txt')
+    writeFileSync(looseFile, 'before workspace edit')
+    project = repo.updateProject(project.id, { settings: { ...project.settings, repos: ['app'] } })
+    const checkpoint = await checkpoints.createCheckpoints(project, { storageDir: join(dir, 'checkpoints') })
+    const id = repo.recordChatTurn(project.id, 'Edit', project.settings.agents.orchestrator)[1].id
+    writeFileSync(join(checkout, 'code.ts'), 'turn repo edit')
+    writeFileSync(looseFile, 'turn workspace edit')
+    await checkpoints.diffSinceCheckpoint(checkpoint, { messageId: id })
+    repo.completeChatTurn(id, 'Done', [])
+    const task = repo.createTask({ projectId: project.id, title: 'Workspace executor', description: '', repo: '@workspace' })
+    const started = deferred<void>()
+    let running = false
+    vi.mocked(isRunning).mockImplementation((taskId) => taskId === task.id && running)
+    vi.mocked(startTask).mockImplementation(() => {
+      running = true
+      writeFileSync(looseFile, 'active task edit')
+    })
+    let checks = 0
+    vi.mocked(restoreCheckpoint).mockImplementation((messageId, options) => checkpoints.restoreCheckpoint(messageId, {
+      ...options,
+      assertCanRestore() {
+        checks++
+        options?.assertCanRestore?.()
+        if (checks === 1) queueMicrotask(() => { void tasks.start(task.id).then(() => started.resolve(), started.reject) })
+      }
+    }))
+    await expect(undoChatTurn(id)).rejects.toMatchObject({ code: 'busy' })
+    await started.promise
+    expect(startTask).toHaveBeenCalledWith(task.id, undefined)
+    expect(checks).toBe(2)
+    expect(readFileSync(looseFile, 'utf8')).toBe('active task edit')
+    expect(readFileSync(join(checkout, 'code.ts'), 'utf8')).toBe('turn repo edit')
+    expect(repo.getChatMessage(id)?.undoneAt).toBeNull()
+    expect(chatBusy(project.id)).toBe(false)
+  })
 })
 
 describe('project chat lifecycle and persistence', () => {
@@ -334,6 +712,12 @@ describe('project chat lifecycle and persistence', () => {
     await tick()
     cancelChat(project.id, first)
     expect(calls[0].cancel).toHaveBeenCalledOnce()
+    expect(chatBusy(project.id)).toBe(true)
+    expect(isChatTurnActive(project.id, first)).toBe(false)
+    expect(() => sendChat(project.id, 'Too early')).toThrow('already has a running chat')
+    calls[0].event({ type: 'tool', name: 'late', input: '' })
+    calls[0].result.resolve(success({ reply: 'Late', tasks: [{ title: 'No', description: '' }] }))
+    await tick()
     expect(repo.listChatMessages(project.id)[1].status).toBe('cancelled')
     const second = sendChat(project.id, 'New question').activeMessageId!
     cancelChat(project.id, first) // An old renderer Stop request must not stop the new reply.
@@ -422,6 +806,9 @@ describe('project chat lifecycle and persistence', () => {
     expect(repo.listChatMessages(project.id)).toHaveLength(2)
 
     cancelChat(project.id)
+    expect(() => clearChat(project.id)).toThrow('Stop the running reply')
+    calls[0].result.resolve({ ...success(null), cancelled: true })
+    await tick()
     expect(clearChat(project.id)).toEqual({ messages: [], activeMessageId: null })
     expect(chatHistory(project.id)).toEqual({ messages: [], activeMessageId: null })
   })
