@@ -1,12 +1,14 @@
 import type { McpServerView } from '@shared/mcp'
 import { SHOW_MCP_SETTINGS } from '@/lib/features'
 import { useEffect, useState, type ReactNode } from 'react'
+import { useStore as useZustandStore } from 'zustand'
 import { AnimatePresence, motion } from 'motion/react'
 import { toast } from 'sonner'
 import { Bot, Eye, FileText, EyeOff, GitBranch, ImageIcon, Network, RefreshCw, Trash2, X } from 'lucide-react'
 import { cn } from '@/lib/cn'
 import { Button, Input, Label, Select } from '@/components/ui'
 import { ModelPicker } from '@/components/ModelPicker'
+import { EMPTY_CHAT, getChatStore, isChatTurnBusy } from '@/features/chat/state'
 import { useActiveProject, useStore } from '@/store/useStore'
 import { getDeployCommand } from '@shared/deployCommands'
 import { getRepoDescription } from '@shared/repoDescriptions'
@@ -16,6 +18,7 @@ import {
   docsDir,
   MAX_REPO_SCAN_DEPTH,
   repoScanDepth,
+  type ChatMode,
   type Project,
   type ProjectContextFiles
 } from '@shared/types'
@@ -54,6 +57,8 @@ function SettingsBody({ project, onClose }: { project: Project; onClose: () => v
   const roleDefaults = useStore((s) => s.roleDefaults)
   const updateProject = useStore((s) => s.updateProject)
   const removeProject = useStore((s) => s.removeProject)
+  const chatTurnBusy = useZustandStore(getChatStore().store, (s) => isChatTurnBusy(s.projects[project.id] ?? EMPTY_CHAT))
+  const [turnStatusSynced, setTurnStatusSynced] = useState(false)
   const [draft, setDraft] = useState<Project>(() => structuredClone(project))
   const [mcpServers, setMcpServers] = useState<McpServerView[]>([])
   const [ctx, setCtx] = useState<ProjectContextFiles | null>(null)
@@ -61,9 +66,15 @@ function SettingsBody({ project, onClose }: { project: Project; onClose: () => v
   const rawDocsDir = draft.settings.docsDir?.trim() ?? ''
   const normalizedDocsDir = docsDir(draft.settings)
   const docsDirError = !!rawDocsDir && normalizeDocsDir(rawDocsDir) === null
+  const chatModeChanged = (draft.settings.chatMode ?? 'consult') !== (project.settings.chatMode ?? 'consult')
+  const chatModeBlocked = chatModeChanged && (chatTurnBusy || !turnStatusSynced)
   const dirty = JSON.stringify(draft) !== JSON.stringify(project)
 
   const loadCtx = () => window.aide.projects.context(project.id).then(setCtx)
+  useEffect(() => {
+    setTurnStatusSynced(false)
+    return getChatStore().connectTurnStatus(project.id, () => setTurnStatusSynced(true))
+  }, [project.id])
   useEffect(() => {
     void loadCtx()
     if (SHOW_MCP_SETTINGS) void window.aide.mcp.list().then(setMcpServers).catch(() => toast.error('Could not load MCP servers'))
@@ -151,6 +162,11 @@ function SettingsBody({ project, onClose }: { project: Project; onClose: () => v
 
   const save = async () => {
     if (docsDirError) return
+    const liveChatBusy = isChatTurnBusy(getChatStore().store.getState().projects[project.id] ?? EMPTY_CHAT)
+    if (chatModeChanged && (liveChatBusy || !turnStatusSynced)) {
+      toast.error('Cannot change chat mode while a chat turn is running or finalizing.')
+      return
+    }
     const commands = Object.fromEntries(Object.entries(draft.settings.deployCommands ?? {}).filter(([, command]) => typeof command === 'string' && command.trim()))
     const verification = Object.fromEntries(
       Object.entries(draft.settings.verifyCommands ?? {})
@@ -234,6 +250,18 @@ function SettingsBody({ project, onClose }: { project: Project; onClose: () => v
               <span className="flex-1 text-muted">This folder is a workspace, not a repository. Tasks can edit workspace files directly (for example docs/ or notes), or create new repositories in subfolders.</span>
             </div>
           )}
+        </Section>
+
+        <Section title="Project chat" description="Choose whether chat stays read-only (Consult) or works autonomously inside this project (Agent).">
+          <ChatSettingsControls
+            projectPath={project.path}
+            savedChatMode={project.settings.chatMode ?? 'consult'}
+            chatMode={draft.settings.chatMode ?? 'consult'}
+            agentWatch={draft.settings.agentWatch}
+            modeDisabled={chatTurnBusy || !turnStatusSynced}
+            onChatModeChange={(mode) => setSetting('chatMode', mode)}
+            onAgentWatchChange={(enabled) => setSetting('agentWatch', enabled)}
+          />
         </Section>
 
         <Section title="Project context" description="How agents learn about this project.">
@@ -423,6 +451,8 @@ function SettingsBody({ project, onClose }: { project: Project; onClose: () => v
                 settings: {
                   ...structuredClone(DEFAULT_SETTINGS),
                   codexApps: d.settings.codexApps,
+                  chatMode: d.settings.chatMode,
+                  agentWatch: d.settings.agentWatch,
                   agents: {
                     ...structuredClone(DEFAULT_SETTINGS.agents),
                     orchestrator: structuredClone(roleDefaults.orchestrator),
@@ -544,11 +574,15 @@ function SettingsBody({ project, onClose }: { project: Project; onClose: () => v
       </div>
 
       <footer className="flex items-center justify-end gap-2 border-t border-line px-5 py-3">
-        {dirty && <span className="mr-auto text-[12px] text-waiting">Unsaved changes</span>}
+        {chatModeBlocked ? (
+          <span className="mr-auto text-[12px] text-waiting">Finish the running chat turn before saving chat mode changes</span>
+        ) : dirty ? (
+          <span className="mr-auto text-[12px] text-waiting">Unsaved changes</span>
+        ) : null}
         <Button variant="ghost" onClick={onClose}>
           Close
         </Button>
-        <Button variant="gradient" disabled={!dirty || docsDirError} onClick={() => void save()}>
+        <Button variant="gradient" disabled={!dirty || docsDirError || chatModeBlocked} onClick={() => void save()}>
           Save changes
         </Button>
       </footer>
@@ -575,6 +609,85 @@ function RoleRow({ icon, title, hint, children }: { icon: ReactNode; title: stri
         <span className="block text-[11px] text-faint">{hint}</span>
       </span>
       {children}
+    </div>
+  )
+}
+
+export function effectiveAgentWatch(chatMode: ChatMode | undefined, agentWatch: boolean | undefined): boolean {
+  return chatMode === 'agent' && agentWatch !== false
+}
+
+export function ChatSettingsControls({
+  projectPath,
+  savedChatMode,
+  chatMode,
+  agentWatch,
+  modeDisabled = false,
+  onChatModeChange,
+  onAgentWatchChange
+}: {
+  projectPath: string
+  savedChatMode: ChatMode
+  chatMode: ChatMode
+  agentWatch: boolean | undefined
+  modeDisabled?: boolean
+  onChatModeChange: (mode: ChatMode) => void
+  onAgentWatchChange: (enabled: boolean) => void
+}) {
+  const watchChecked = effectiveAgentWatch(chatMode, agentWatch)
+  return (
+    <div className="space-y-3">
+      <div>
+        <Label hint={modeDisabled ? 'Finish the running chat turn first' : 'Consult is read-only; Agent is opt-in'}>Chat mode</Label>
+        <Select
+          aria-label="Chat mode"
+          value={chatMode}
+          disabled={modeDisabled}
+          onChange={(v) => onChatModeChange(v as ChatMode)}
+          className="w-full"
+        >
+          <option value="consult">Consult (read-only advice &amp; task creation)</option>
+          <option value="agent">Agent (autonomous inside project checkpoints)</option>
+        </Select>
+      </div>
+
+      {chatMode === 'agent' && (
+        <div className="rounded-xl border border-waiting/30 bg-waiting/[0.06] p-3 text-[12px] leading-relaxed text-muted">
+          <p className="font-medium text-fg">
+            Scope: <span className="font-mono text-[11.5px]">{projectPath}</span>
+          </p>
+          <p className="mt-1">
+            Agent can edit checkpoint-covered files, run allowed project commands, manage guarded tasks, and queue follow-ups. Irreversible steps (commit in main checkout, push, deploy, apply/copy to main, discard/remove, arbitrary commands, agent schedules) require desktop approval.
+          </p>
+          <p className="mt-1 text-waiting/90">
+            Limits: command checks and sandboxing do not stop intentionally malicious project scripts (such as tests, installers, or Python/Node programs) from indirect writes or local DB mutations. Only verified guarded CLI profiles can run in Agent mode.
+          </p>
+        </div>
+      )}
+
+      {savedChatMode === 'agent' && chatMode === 'consult' && (
+        <p className="text-[12px] text-muted">
+          Switching to Consult stops new autonomous agent turns and pauses active agent follow-ups. Existing pending approvals are not approved or cancelled.
+        </p>
+      )}
+
+      <label className={cn('flex items-start gap-2 text-[12.5px]', chatMode === 'agent' ? 'text-muted' : 'text-faint')}>
+        <input
+          type="checkbox"
+          className="mt-0.5 accent-[#8b7bff]"
+          disabled={chatMode !== 'agent'}
+          checked={watchChecked}
+          onChange={(e) => onAgentWatchChange(e.target.checked)}
+        />
+        <span>
+          Watch board tasks automatically
+          <span className="block text-[11.5px] text-faint">
+            {chatMode === 'agent'
+              ? 'Default on in Agent mode. Reviews settled, failed, or needs-input tasks while aIDE is open and awake.'
+              : 'Available only in Agent mode (defaults to on when Agent mode is enabled).'}
+          </span>
+        </span>
+      </label>
     </div>
   )
 }

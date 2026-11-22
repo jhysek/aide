@@ -72,6 +72,54 @@ describe('validateProjectSettings', () => {
       rmSync(dir, { recursive: true, force: true })
     }
   })
+
+  it('validates optional chatMode and agentWatch strictly and preserves defaults', () => {
+    expect(DEFAULT_SETTINGS.chatMode).toBeUndefined()
+    expect(DEFAULT_SETTINGS.agentWatch).toBeUndefined()
+    expect(validateProjectSettings(DEFAULT_SETTINGS).chatMode).toBeUndefined()
+    expect(validateProjectSettings(DEFAULT_SETTINGS).agentWatch).toBeUndefined()
+
+    expect(validateProjectSettings({ ...DEFAULT_SETTINGS, chatMode: 'consult' }).chatMode).toBe('consult')
+    expect(validateProjectSettings({ ...DEFAULT_SETTINGS, chatMode: 'agent', agentWatch: true })).toMatchObject({
+      chatMode: 'agent',
+      agentWatch: true
+    })
+    expect(validateProjectSettings({ ...DEFAULT_SETTINGS, chatMode: 'agent', agentWatch: false })).toMatchObject({
+      chatMode: 'agent',
+      agentWatch: false
+    })
+
+    for (const invalid of [
+      { chatMode: 'autonomous' },
+      { chatMode: '' },
+      { chatMode: null },
+      { chatMode: true },
+      { agentWatch: 'true' },
+      { agentWatch: 1 },
+      { agentWatch: null }
+    ]) {
+      expect(() => validateProjectSettings({ ...DEFAULT_SETTINGS, ...invalid })).toThrow(/Invalid project settings/)
+    }
+
+    const dir = mkdtempSync(join(tmpdir(), 'aide-chat-mode-settings-'))
+    try {
+      initDb(dir)
+      const created = repo.createProject('AgentProj', join(dir, 'repo'))
+      expect(created.settings.chatMode).toBeUndefined()
+      expect(created.settings.agentWatch).toBeUndefined()
+
+      const updated = repo.updateProject(created.id, {
+        settings: validateProjectSettings({ ...created.settings, chatMode: 'agent', agentWatch: false })
+      })
+      expect(updated.settings.chatMode).toBe('agent')
+      expect(updated.settings.agentWatch).toBe(false)
+      expect(repo.getProject(created.id).settings.chatMode).toBe('agent')
+      expect(repo.getProject(created.id).settings.agentWatch).toBe(false)
+    } finally {
+      getDb().$client.close()
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
 })
 
 describe('global role defaults and project resolution', () => {

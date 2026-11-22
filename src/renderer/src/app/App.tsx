@@ -6,6 +6,7 @@ import { Button } from '@/components/ui'
 import { ErrorBoundary } from '@/components/ErrorBoundary'
 import { useActiveProject, useStore, type ProjectTab } from '@/store/useStore'
 import { ChatView } from '@/features/chat/ChatView'
+import { bindChatViewState, getChatStore } from '@/features/chat/state'
 import { DocumentsView } from '@/features/documents/DocumentsView'
 import { Board } from '@/features/board/Board'
 import { NewTaskDialog, PendingMoveDialog } from '@/features/board/Dialogs'
@@ -83,12 +84,43 @@ export function App() {
   const init = useStore((s) => s.init)
   const project = useActiveProject()
   const tab = useStore((s) => (project ? s.projectTab[project.id] ?? 'tasks' : 'tasks'))
+  const settingsOpen = useStore((s) => s.settingsOpen)
+  const globalSettingsOpen = useStore((s) => s.globalSettingsOpen)
+  const visibleChatProjectId = ready && project && tab === 'chat' && !settingsOpen && !globalSettingsOpen ? project.id : null
   useShortcuts()
 
   useEffect(() => {
     void init()
     if ('Notification' in window && Notification.permission === 'default') void Notification.requestPermission()
   }, [init])
+
+  useEffect(() => {
+    return getChatStore().bindOpenChat((projectId) => {
+      const s = useStore.getState()
+      if (s.ready && !s.projects.some((p) => p.id === projectId)) return
+      s.setActiveProject(projectId)
+      s.setProjectTab(projectId, 'chat')
+      s.set({ globalSettingsOpen: false, paletteOpen: false, newTaskOpen: false })
+    })
+  }, [])
+
+  useEffect(() => {
+    const chat = getChatStore()
+    const tracker = bindChatViewState(
+      (projectId) => chat.setViewState(projectId),
+      () => visibleChatProjectId,
+      {
+        hasFocus: () => document.hasFocus(),
+        isVisible: () => document.visibilityState === 'visible',
+        onFocus: (cb) => { window.addEventListener('focus', cb); return () => window.removeEventListener('focus', cb) },
+        onBlur: (cb) => { window.addEventListener('blur', cb); return () => window.removeEventListener('blur', cb) },
+        onVisibilityChange: (cb) => { document.addEventListener('visibilitychange', cb); return () => document.removeEventListener('visibilitychange', cb) }
+      }
+    )
+    return () => tracker.dispose()
+  }, [visibleChatProjectId])
+
+  useEffect(() => () => { void getChatStore().setViewState(null) }, [])
 
   return (
     <div className="app-backdrop flex h-full flex-col">

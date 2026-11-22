@@ -1,35 +1,169 @@
-import { useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useStore as useZustandStore } from 'zustand'
-import { ArrowUp, MessageSquare, Square, LoaderCircle, ArrowUpRight, Trash2 } from 'lucide-react'
+import {
+  AlertTriangle,
+  ArrowUp,
+  ArrowUpRight,
+  Bot,
+  CalendarClock,
+  CheckCircle2,
+  Eye,
+  FileDiff,
+  LoaderCircle,
+  MessageSquare,
+  RotateCcw,
+  ShieldAlert,
+  Square,
+  Trash2,
+  XCircle
+} from 'lucide-react'
 import { toast } from 'sonner'
-import type { AgentConfig, ChatMessage, Project } from '@shared/types'
-import { Button } from '@/components/ui'
+import type { AgentConfig, ChatApproval, ChatChange, ChatMessage, ChatMode, ChatSource, Project, Task } from '@shared/types'
+import { Button, Dialog } from '@/components/ui'
 import { FileMentionTextarea } from '@/components/FileMentionTextarea'
 import { Markdown } from '@/components/Markdown'
 import { ModelPicker } from '@/components/ModelPicker'
 import { useStore } from '@/store/useStore'
 import { cn } from '@/lib/cn'
-import { createChatStore, EMPTY_CHAT } from './state'
+import { ChatApprovalCard } from './ChatApprovalCard'
+import { ChatSchedules } from './ChatSchedules'
+import {
+  EMPTY_CHAT,
+  formatChatError,
+  getChatStore,
+  isChatTurnBusy,
+  partitionApprovals,
+  type ApprovalActionState,
+  type ChatStore
+} from './state'
 
-const chat = createChatStore(window.aide)
+const SOURCE_BADGE: Record<Exclude<ChatSource, 'user'>, { label: string; cls: string }> = {
+  schedule: { label: 'Scheduled', cls: 'border-accent-2/35 bg-accent-2/10 text-accent-2' },
+  follow_up: { label: 'Follow-up', cls: 'border-accent/35 bg-accent/15 text-accent' },
+  watch: { label: 'Watch', cls: 'border-waiting/35 bg-waiting/15 text-waiting' }
+}
 
-export function ChatView({ project }: { project: Project }) {
+const CHANGE_BADGE: Record<ChatChange['status'], { code: string; label: string; undoVerb: string; cls: string }> = {
+  added: { code: 'A', label: 'Added', undoVerb: 'Remove added file', cls: 'border-success/35 bg-success/10 text-success' },
+  modified: { code: 'M', label: 'Modified', undoVerb: 'Restore previous version', cls: 'border-waiting/35 bg-waiting/10 text-waiting' },
+  deleted: { code: 'D', label: 'Deleted', undoVerb: 'Recreate deleted file', cls: 'border-failed/35 bg-failed/10 text-failed' }
+}
+
+export function formatChangePath(change: ChatChange): string {
+  if (change.repo === '.' || change.repo === '@workspace') return change.path
+  return `${change.repo}/${change.path}`
+}
+
+export function ChatView({ project, chatStore }: { project: Project; chatStore?: ChatStore }) {
+  const chat = chatStore ?? getChatStore()
   const state = useZustandStore(chat.store, (s) => s.projects[project.id] ?? EMPTY_CHAT)
+  const focusApproval = useZustandStore(chat.store, (s) => s.focusApproval)
   const [retry, setRetry] = useState(0)
   const [savingModel, setSavingModel] = useState(false)
+  const [savingMode, setSavingMode] = useState(false)
+  const [schedulesOpen, setSchedulesOpen] = useState(false)
+  const [agentConfirmOpen, setAgentConfirmOpen] = useState(false)
+  const [clearConfirmOpen, setClearConfirmOpen] = useState(false)
+  const [undoConfirmMessageId, setUndoConfirmMessageId] = useState<string | null>(null)
+  const [highlightedApprovalId, setHighlightedApprovalId] = useState<string | null>(null)
   const savingModelRef = useRef(false)
-  const models = useStore((s) => s.models)
-  const updateProject = useStore((s) => s.updateProject)
+  const savingModeRef = useRef(false)
   const scroll = useRef<HTMLDivElement>(null)
   const nearBottom = useRef(true)
   const composing = useRef(false)
-  const agent = project.settings.chatAgent ?? project.settings.agents.orchestrator
-  const running = state.messages.find((m) => m.status === 'running')
+  const highlightTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const approvalNodes = useRef(new Map<string, HTMLElement>())
+  const mountConnectEpoch = useRef<number | null>(null)
 
-  useEffect(() => chat.connect(project.id), [project.id, retry])
+  const models = useStore((s) => s.models)
+  const tasks = useStore((s) => s.tasks)
+  const updateProject = useStore((s) => s.updateProject)
+
+  const agent = project.settings.chatAgent ?? project.settings.agents.orchestrator
+  const chatMode: ChatMode = project.settings.chatMode ?? 'consult'
+  const watchEnabled = chatMode === 'agent' && project.settings.agentWatch !== false
+  const running = state.messages.find((m) => m.status === 'running')
+  const turnBusy = isChatTurnBusy(state)
+  const hasRunningApproval = state.approvals.some((a) => a.status === 'running')
+
+  const { byMessageId, orphans, pending: pendingApprovals, active: activeApprovals } = useMemo(
+    () => partitionApprovals(state.messages, state.approvals),
+    [state.messages, state.approvals]
+  )
+
+  const activeScheduleCount = useMemo(
+    () => state.schedules.filter((s) => s.status !== 'finished').length,
+    [state.schedules]
+  )
+
+  const undoTarget = useMemo(
+    () => (undoConfirmMessageId ? state.messages.find((m) => m.id === undoConfirmMessageId) ?? null : null),
+    [state.messages, undoConfirmMessageId]
+  )
+
+  useEffect(() => {
+    const disconnect = chat.connect(project.id)
+    mountConnectEpoch.current = chat.store.getState().projects[project.id]?.connectEpoch ?? null
+    return () => {
+      mountConnectEpoch.current = null
+      disconnect()
+    }
+  }, [chat, project.id, retry])
+
   useEffect(() => {
     if (nearBottom.current && scroll.current) scroll.current.scrollTop = scroll.current.scrollHeight
   }, [state.messages])
+
+  useEffect(() => () => {
+    if (highlightTimer.current) clearTimeout(highlightTimer.current)
+  }, [])
+
+  const registerApprovalRef = useCallback((id: string, node: HTMLElement | null) => {
+    if (node) approvalNodes.current.set(id, node)
+    else approvalNodes.current.delete(id)
+  }, [])
+
+  const scrollToApproval = useCallback((approvalId: string) => {
+    setSchedulesOpen(false)
+    nearBottom.current = false
+    const scrollNow = () => {
+      const node = approvalNodes.current.get(approvalId)
+      if (!node) return false
+      node.scrollIntoView({ behavior: 'smooth', block: 'center' })
+      setHighlightedApprovalId(approvalId)
+      if (highlightTimer.current) clearTimeout(highlightTimer.current)
+      highlightTimer.current = setTimeout(() => setHighlightedApprovalId((cur) => (cur === approvalId ? null : cur)), 2500)
+      return true
+    }
+    if (!scrollNow()) requestAnimationFrame(() => { scrollNow() })
+  }, [])
+
+  useEffect(() => {
+    if (!focusApproval || focusApproval.projectId !== project.id) return
+    const requiredEpoch = mountConnectEpoch.current
+    const current = chat.store.getState().projects[project.id] ?? EMPTY_CHAT
+    const synced =
+      requiredEpoch !== null &&
+      !current.loading &&
+      !current.approvalsLoading &&
+      current.historySyncedEpoch >= requiredEpoch &&
+      current.approvalsSyncedEpoch >= requiredEpoch
+    if (!synced) return
+    if (current.approvals.some((a) => a.id === focusApproval.approvalId)) {
+      scrollToApproval(focusApproval.approvalId)
+    }
+    chat.clearFocusApproval(focusApproval.nonce)
+  }, [
+    chat,
+    focusApproval,
+    project.id,
+    scrollToApproval,
+    state.approvals,
+    state.loading,
+    state.approvalsLoading,
+    state.historySyncedEpoch,
+    state.approvalsSyncedEpoch
+  ])
 
   function openTask(id: string) {
     const store = useStore.getState()
@@ -44,121 +178,950 @@ export function ChatView({ project }: { project: Project }) {
     try {
       await updateProject({ ...project, settings: { ...project.settings, chatAgent: selected } })
     } catch (error) {
-      toast.error('Could not change chat model', { description: String(error) })
+      toast.error('Could not change chat model', { description: formatChatError(error) })
     } finally {
       savingModelRef.current = false
       setSavingModel(false)
     }
   }
 
-  function send() {
-    if (!savingModelRef.current && !state.clearing) void chat.send(project.id)
+  async function applyChatMode(nextMode: ChatMode) {
+    if (savingModeRef.current || turnBusy) return
+    savingModeRef.current = true
+    setSavingMode(true)
+    try {
+      await updateProject({ ...project, settings: { ...project.settings, chatMode: nextMode } })
+      setAgentConfirmOpen(false)
+      if (nextMode === 'consult') {
+        toast('Switched to Consult mode', {
+          description: 'New autonomous agent turns are stopped and agent follow-ups are paused. Pending approvals are kept.'
+        })
+      } else {
+        toast.success('Agent mode enabled', {
+          description: `Scoped to ${project.path}. Irreversible actions still require desktop approval.`
+        })
+      }
+    } catch (error) {
+      toast.error('Could not change chat mode', { description: formatChatError(error) })
+    } finally {
+      savingModeRef.current = false
+      setSavingMode(false)
+    }
   }
+
+  function requestModeChange(nextMode: ChatMode) {
+    if (nextMode === chatMode || turnBusy || savingMode || savingModel) return
+    if (nextMode === 'agent') setAgentConfirmOpen(true)
+    else void applyChatMode('consult')
+  }
+
+  async function confirmUndo() {
+    if (!undoTarget) return
+    const targetId = undoTarget.id
+    setUndoConfirmMessageId(null)
+    const ok = await chat.undoTurn(project.id, targetId)
+    if (ok) {
+      toast.success('Turn changes restored')
+    } else {
+      const err = chat.store.getState().projects[project.id]?.undoErrors[targetId]
+      toast.error('Undo failed', { description: err || 'Could not restore files from checkpoint.' })
+    }
+  }
+
+  function send() {
+    if (!savingModelRef.current && !savingModeRef.current && !turnBusy) void chat.send(project.id)
+  }
+
+  const modeDisabled = turnBusy || savingMode || savingModel
 
   return (
     <div className="flex h-full min-h-0 flex-col">
-      <div className="flex shrink-0 items-center justify-between gap-4 border-b border-line px-6 py-3">
-        <div>
-          <h1 className="text-[14px] font-medium">Project chat</h1>
-          <p className="mt-0.5 text-[11px] text-muted">Read project files, research the web, and turn ideas into tasks.</p>
-        </div>
-        <div className="flex shrink-0 items-center gap-2">
-          <div className="flex w-60">
-            <ModelPicker models={models} value={agent} label="Chat model" requires={{ structuredOutput: true }}
-              disabled={savingModel || state.sending || state.clearing || !!running}
-              onChange={(selected) => void selectModel(selected)} />
+      <div className="flex shrink-0 flex-wrap items-center justify-between gap-3 border-b border-line px-6 py-3">
+        <div className="min-w-0">
+          <div className="flex items-center gap-2">
+            <h1 className="text-[14px] font-medium">Project chat</h1>
+            {chatMode === 'agent' && (
+              <button
+                type="button"
+                onClick={() => useStore.getState().set({ settingsOpen: true })}
+                title="Configure Watch in Project settings"
+                className={cn(
+                  'inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10.5px] font-medium transition-colors',
+                  watchEnabled
+                    ? 'border-accent/35 bg-accent/15 text-accent hover:bg-accent/20'
+                    : 'border-line bg-white/[0.04] text-muted hover:text-fg'
+                )}
+              >
+                <Eye size={10} /> {watchEnabled ? 'Watch on' : 'Watch off'}
+              </button>
+            )}
           </div>
-          <Button variant="ghost" size="sm" title="Clear chat history" aria-label="Clear chat history"
-            disabled={!state.loaded || state.loading || state.sending || state.clearing || !!running || state.messages.length === 0}
-            onClick={() => {
-              if (!window.confirm('Clear chat history for this project? Tasks created from chat are kept.')) return
-              void chat.clear(project.id)
-            }}>
+          <p className="mt-0.5 text-[11px] text-muted">
+            {chatMode === 'agent'
+              ? 'Autonomous inside project checkpoints; irreversible actions require your approval.'
+              : 'Read project files, research the web, and turn ideas into tasks.'}
+          </p>
+        </div>
+
+        <div className="flex shrink-0 flex-wrap items-center gap-2">
+          <ChatModeToggle
+            mode={chatMode}
+            disabled={modeDisabled}
+            busyReason={turnBusy ? 'Wait for the running or finalizing turn to finish before switching mode' : undefined}
+            onSelect={requestModeChange}
+          />
+          <Button
+            variant={schedulesOpen ? 'primary' : 'secondary'}
+            size="sm"
+            aria-pressed={schedulesOpen}
+            onClick={() => setSchedulesOpen((v) => !v)}
+          >
+            <CalendarClock size={13} />
+            Schedules
+            {activeScheduleCount > 0 && (
+              <span className={cn(
+                'rounded-full px-1.5 text-[10px] leading-4',
+                schedulesOpen ? 'bg-canvas/20 text-canvas' : 'bg-accent/20 text-accent'
+              )}>
+                {activeScheduleCount}
+              </span>
+            )}
+          </Button>
+          <div className="flex w-56">
+            <ModelPicker
+              models={models}
+              value={agent}
+              label="Chat model"
+              requires={{ structuredOutput: true }}
+              disabled={savingModel || savingMode || turnBusy}
+              onChange={(selected) => void selectModel(selected)}
+            />
+          </div>
+          <Button
+            variant="ghost"
+            size="sm"
+            title="Clear chat history"
+            aria-label="Clear chat history"
+            disabled={!state.loaded || state.loading || turnBusy || state.messages.length === 0}
+            onClick={() => setClearConfirmOpen(true)}
+          >
             <Trash2 size={13} /> {state.clearing ? 'Clearing…' : 'Clear'}
           </Button>
         </div>
       </div>
-      <div ref={scroll} onScroll={() => {
-        const el = scroll.current
-        if (el) nearBottom.current = el.scrollHeight - el.scrollTop - el.clientHeight < 100
-      }} className="min-h-0 flex-1 overflow-y-auto px-6 py-5">
-        <div className="mx-auto max-w-3xl space-y-5" role="log" aria-label="Project conversation">
-          {state.loading && <p className="text-[12px] text-muted">Loading conversation…</p>}
-          {!state.loading && state.messages.length === 0 && (
-            <div className="mx-auto max-w-md py-12 text-center">
-              <MessageSquare size={28} className="mx-auto mb-4 text-accent" />
-              <h2 className="text-[16px] font-medium">Think it through with AI</h2>
-              <p className="mt-2 text-[13px] leading-relaxed text-muted">
-                Ask about {project.name}. Your agent can read files in this project, use its CLAUDE.md and AGENTS.md instructions,
-                and search the web. Ask it to create tasks when you’re ready to put ideas on the board.
-                This conversation is saved with the project.
-              </p>
+
+      {activeApprovals.length > 0 && (
+        <PendingApprovalsBar
+          pending={pendingApprovals}
+          active={activeApprovals}
+          onJump={scrollToApproval}
+        />
+      )}
+
+      <div className="flex min-h-0 flex-1">
+        <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+          <div
+            ref={scroll}
+            onScroll={() => {
+              const el = scroll.current
+              if (el) nearBottom.current = el.scrollHeight - el.scrollTop - el.clientHeight < 100
+            }}
+            className="min-h-0 flex-1 overflow-y-auto px-6 py-5"
+          >
+            <div className="mx-auto max-w-3xl space-y-5" role="log" aria-label="Project conversation">
+              {state.approvalsError && (
+                <div role="alert" className="flex items-center justify-between gap-2 rounded-lg border border-failed/30 bg-failed/10 px-3 py-2 text-[12px] text-failed">
+                  <span>Approvals failed to load: {state.approvalsError}</span>
+                  <button type="button" className="underline" onClick={() => void chat.refreshApprovals(project.id)}>
+                    Retry
+                  </button>
+                </div>
+              )}
+
+              {!state.loading && state.loaded && orphans.length > 0 && (
+                <OrphanApprovalsSection
+                  approvals={orphans}
+                  approvalActions={state.approvalActions}
+                  reloadingApprovals={state.reloadingApprovals}
+                  highlightedApprovalId={highlightedApprovalId}
+                  registerApprovalRef={registerApprovalRef}
+                  onApprove={(id) => void chat.approve(project.id, id)}
+                  onReject={(id, note) => void chat.reject(project.id, id, note)}
+                  onReload={(id) => void chat.refreshApprovals(project.id, id)}
+                />
+              )}
+
+              {state.loading && <p className="text-[12px] text-muted">Loading conversation…</p>}
+              {!state.loading && state.messages.length === 0 && (
+                <div className="mx-auto max-w-md py-10 text-center">
+                  <MessageSquare size={28} className="mx-auto mb-4 text-accent" />
+                  <h2 className="text-[16px] font-medium">
+                    {chatMode === 'agent' ? 'Work autonomously with approvals' : 'Think it through with AI'}
+                  </h2>
+                  <p className="mt-2 text-[13px] leading-relaxed text-muted">
+                    {chatMode === 'agent'
+                      ? `In Agent mode, chat can edit checkpointed files in ${project.name}, run allowed commands, manage guarded board tasks, and queue follow-ups. Irreversible steps always wait for your approval.`
+                      : `Ask about ${project.name}. Your agent can read files in this project, use its CLAUDE.md and AGENTS.md instructions, and search the web. Ask it to create tasks when you’re ready to put ideas on the board.`}
+                  </p>
+                </div>
+              )}
+
+              {state.messages.map((message) => (
+                <ChatMessageCard
+                  key={message.id}
+                  message={message}
+                  tasks={tasks}
+                  approvals={byMessageId.get(message.id) ?? []}
+                  approvalActions={state.approvalActions}
+                  reloadingApprovals={state.reloadingApprovals}
+                  highlightedApprovalId={highlightedApprovalId}
+                  undoBusy={turnBusy || hasRunningApproval}
+                  undoing={state.undoingMessageId === message.id}
+                  undoError={state.undoErrors[message.id] ?? null}
+                  registerApprovalRef={registerApprovalRef}
+                  onOpenTask={openTask}
+                  onJumpApproval={scrollToApproval}
+                  onOpenSchedules={() => setSchedulesOpen(true)}
+                  onRequestUndo={() => setUndoConfirmMessageId(message.id)}
+                  onApprove={(id) => void chat.approve(project.id, id)}
+                  onReject={(id, note) => void chat.reject(project.id, id, note)}
+                  onReloadApproval={(id) => void chat.refreshApprovals(project.id, id)}
+                />
+              ))}
             </div>
-          )}
-          {state.messages.map((message) => <Message key={message.id} message={message} openTask={openTask} />)}
-        </div>
-      </div>
-      <div className="shrink-0 border-t border-line px-6 py-3">
-        <div className="mx-auto max-w-3xl">
-          {state.error && <div role="alert" className="mb-2 text-[12px] text-failed">
-            {state.error}
-            {!state.loaded && <button className="ml-2 underline" onClick={() => setRetry((v) => v + 1)}>Retry</button>}
-          </div>}
-          <FileMentionTextarea projectId={project.id} aria-label="Message" placeholder={`Ask about ${project.name}…`} rows={3} maxLength={32_000}
-            value={state.draft} onValueChange={(v) => chat.draft(project.id, v)}
-            onCompositionStart={() => { composing.current = true }} onCompositionEnd={() => { composing.current = false }}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter' && !e.shiftKey && !composing.current && !e.nativeEvent.isComposing && e.keyCode !== 229) {
-                e.preventDefault()
-                send()
-              }
-            }} />
-          <div className="mt-2 flex items-center justify-between">
-            <span className="text-[11px] text-faint">Enter to send · Shift+Enter for a new line</span>
-            {running ? <Button onClick={() => void chat.stop(project.id, running.id)} size="sm"><Square size={12} /> Stop</Button> :
-              <Button variant="primary" size="sm" onClick={send}
-                disabled={!state.loaded || state.loading || state.sending || state.clearing || savingModel || !state.draft.trim()}>
-                <ArrowUp size={13} /> {state.sending ? 'Sending…' : 'Send'}
-              </Button>}
+          </div>
+
+          <div className="shrink-0 border-t border-line px-6 py-3">
+            <div className="mx-auto max-w-3xl">
+              {state.error && (
+                <div role="alert" className="mb-2 text-[12px] text-failed">
+                  {state.error}
+                  {!state.loaded && (
+                    <button type="button" className="ml-2 underline" onClick={() => setRetry((v) => v + 1)}>
+                      Retry
+                    </button>
+                  )}
+                </div>
+              )}
+              <FileMentionTextarea
+                projectId={project.id}
+                aria-label="Message"
+                placeholder={chatMode === 'agent' ? `Give an Agent instruction for ${project.name}…` : `Ask about ${project.name}…`}
+                rows={3}
+                maxLength={32_000}
+                value={state.draft}
+                onValueChange={(v) => chat.draft(project.id, v)}
+                onCompositionStart={() => { composing.current = true }}
+                onCompositionEnd={() => { composing.current = false }}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' && !e.shiftKey && !composing.current && !e.nativeEvent.isComposing && e.keyCode !== 229) {
+                    e.preventDefault()
+                    send()
+                  }
+                }}
+              />
+              <div className="mt-2 flex items-center justify-between gap-2">
+                <ComposerStatus
+                  running={running}
+                  stopping={!!running && state.stoppingMessageId === running.id}
+                  undoing={state.undoingMessageId !== null}
+                />
+                {running ? (
+                  <Button
+                    variant="danger"
+                    size="sm"
+                    disabled={state.stoppingMessageId === running.id}
+                    onClick={() => void chat.stop(project.id, running.id)}
+                  >
+                    <Square size={12} /> {state.stoppingMessageId === running.id ? 'Stopping…' : 'Stop'}
+                  </Button>
+                ) : (
+                  <Button
+                    variant="primary"
+                    size="sm"
+                    onClick={send}
+                    disabled={!state.loaded || state.loading || turnBusy || savingModel || savingMode || !state.draft.trim()}
+                  >
+                    <ArrowUp size={13} /> {state.sending ? 'Sending…' : 'Send'}
+                  </Button>
+                )}
+              </div>
+            </div>
           </div>
         </div>
+
+        {schedulesOpen && (
+          <div className="w-[420px] max-w-[50vw] shrink-0 border-l border-line">
+            <ChatSchedules
+              projectId={project.id}
+              projectChatMode={chatMode}
+              schedules={state.schedules}
+              loading={state.schedulesLoading}
+              error={state.schedulesError}
+              creating={state.creatingSchedule}
+              pendingIds={state.pendingScheduleIds}
+              chatBusy={turnBusy}
+              tasks={tasks}
+              onCreate={(input) => chat.createSchedule(input)}
+              onUpdate={(scheduleId, patch) => chat.updateSchedule(project.id, scheduleId, patch)}
+              onRemove={(scheduleId) => chat.removeSchedule(project.id, scheduleId)}
+              onRunNow={(scheduleId) => chat.runScheduleNow(project.id, scheduleId)}
+              onOpenApproval={scrollToApproval}
+              onOpenTask={openTask}
+              onClose={() => setSchedulesOpen(false)}
+            />
+          </div>
+        )}
+      </div>
+
+      <AgentModeConfirmDialog
+        open={agentConfirmOpen}
+        project={project}
+        saving={savingMode}
+        onCancel={() => setAgentConfirmOpen(false)}
+        onConfirm={() => void applyChatMode('agent')}
+      />
+
+      <ClearConfirmDialog
+        open={clearConfirmOpen}
+        pendingApprovalCount={pendingApprovals.length}
+        scheduleCount={activeScheduleCount}
+        onCancel={() => setClearConfirmOpen(false)}
+        onConfirm={() => {
+          setClearConfirmOpen(false)
+          void chat.clear(project.id)
+        }}
+      />
+
+      <UndoConfirmDialog
+        open={!!undoTarget}
+        message={undoTarget}
+        undoing={state.undoingMessageId !== null}
+        onCancel={() => setUndoConfirmMessageId(null)}
+        onConfirm={() => void confirmUndo()}
+      />
+    </div>
+  )
+}
+
+export function ChatModeToggle({
+  mode,
+  disabled,
+  busyReason,
+  onSelect
+}: {
+  mode: ChatMode
+  disabled: boolean
+  busyReason?: string
+  onSelect: (mode: ChatMode) => void
+}) {
+  return (
+    <div
+      role="group"
+      aria-label="Chat mode"
+      title={busyReason}
+      className="inline-flex rounded-lg border border-line bg-black/25 p-0.5"
+    >
+      {(['consult', 'agent'] as const).map((option) => {
+        const active = mode === option
+        return (
+          <button
+            key={option}
+            type="button"
+            disabled={disabled}
+            aria-pressed={active}
+            onClick={() => onSelect(option)}
+            className={cn(
+              'inline-flex h-6 items-center gap-1 rounded-md px-2.5 text-[11.5px] font-medium transition-colors disabled:pointer-events-none disabled:opacity-45',
+              active
+                ? option === 'agent'
+                  ? 'bg-accent/25 text-fg shadow-xs'
+                  : 'bg-white/10 text-fg'
+                : 'text-muted hover:text-fg'
+            )}
+          >
+            {option === 'agent' && <Bot size={11} className={active ? 'text-accent' : undefined} />}
+            {option === 'consult' ? 'Consult' : 'Agent'}
+          </button>
+        )
+      })}
+    </div>
+  )
+}
+
+function ComposerStatus({ running, stopping, undoing }: { running?: ChatMessage; stopping: boolean; undoing: boolean }) {
+  if (undoing) {
+    return (
+      <span role="status" className="inline-flex items-center gap-1.5 text-[11.5px] text-muted">
+        <LoaderCircle size={12} className="animate-spin text-accent" /> Restoring checkpoint files…
+      </span>
+    )
+  }
+  if (running) {
+    const sourceLabel = running.source !== 'user' ? SOURCE_BADGE[running.source].label : null
+    return (
+      <span role="status" className="inline-flex items-center gap-1.5 text-[11.5px] text-muted">
+        <LoaderCircle size={12} className="animate-spin text-running" />
+        {stopping
+          ? 'Stopping turn and finalizing checkpoint…'
+          : sourceLabel
+            ? `Autonomous ${sourceLabel} turn is running… Stop is available.`
+            : running.mode === 'agent'
+              ? 'Agent turn is running…'
+              : 'Assistant is replying…'}
+      </span>
+    )
+  }
+  return <span className="text-[11px] text-faint">Enter to send · Shift+Enter for a new line</span>
+}
+
+export function PendingApprovalsBar({
+  pending,
+  active,
+  onJump
+}: {
+  pending: ChatApproval[]
+  active: ChatApproval[]
+  onJump: (approvalId: string) => void
+}) {
+  const executingCount = active.length - pending.length
+  return (
+    <div
+      role="region"
+      aria-label="Pending approvals"
+      className="flex shrink-0 flex-wrap items-center gap-2 border-b border-waiting/30 bg-waiting/[0.08] px-6 py-2 text-[12px]"
+    >
+      <ShieldAlert size={14} className="shrink-0 text-waiting" />
+      <span className="font-medium text-fg">
+        {pending.length > 0
+          ? `${pending.length} ${pending.length === 1 ? 'approval' : 'approvals'} waiting for your decision`
+          : `${executingCount} ${executingCount === 1 ? 'approved action' : 'approved actions'} in progress`}
+      </span>
+      <div className="flex flex-wrap items-center gap-1.5">
+        {(pending.length > 0 ? pending : active).map((approval) => (
+          <button
+            key={approval.id}
+            type="button"
+            onClick={() => onJump(approval.id)}
+            className="inline-flex max-w-60 items-center gap-1 rounded-md border border-waiting/35 bg-black/30 px-2 py-0.5 text-[11px] text-fg transition-colors hover:border-waiting hover:bg-black/45"
+          >
+            <span className="truncate">{approval.title}</span>
+            <ArrowUpRight size={11} className="shrink-0 text-waiting" />
+          </button>
+        ))}
       </div>
     </div>
   )
 }
 
-function Message({ message, openTask }: { message: ChatMessage; openTask: (id: string) => void }) {
-  const tasks = useStore((s) => s.tasks)
+export function OrphanApprovalsSection({
+  approvals,
+  approvalActions,
+  reloadingApprovals,
+  highlightedApprovalId,
+  registerApprovalRef,
+  onApprove,
+  onReject,
+  onReload
+}: {
+  approvals: ChatApproval[]
+  approvalActions: Record<string, ApprovalActionState>
+  reloadingApprovals: boolean
+  highlightedApprovalId: string | null
+  registerApprovalRef?: (id: string, node: HTMLElement | null) => void
+  onApprove: (id: string) => void
+  onReject: (id: string, note?: string) => void
+  onReload: (id: string) => void
+}) {
+  return (
+    <section
+      aria-label="Unanchored approvals"
+      className="space-y-2.5 rounded-xl border border-waiting/25 bg-waiting/[0.03] p-3.5"
+    >
+      <div className="flex items-center justify-between gap-2">
+        <div>
+          <h2 className="text-[12.5px] font-semibold text-fg">Approvals ({approvals.length})</h2>
+          <p className="text-[11px] text-muted">
+            Kept after clearing conversation history so pending decisions and execution results remain accessible.
+          </p>
+        </div>
+      </div>
+      <div className="space-y-2.5">
+        {approvals.map((approval) => (
+          <div key={approval.id} ref={(node) => registerApprovalRef?.(approval.id, node)}>
+            <ChatApprovalCard
+              approval={approval}
+              orphaned
+              pendingAction={approvalActions[approval.id]}
+              reloading={reloadingApprovals}
+              highlighted={highlightedApprovalId === approval.id}
+              onApprove={onApprove}
+              onReject={onReject}
+              onReload={onReload}
+            />
+          </div>
+        ))}
+      </div>
+    </section>
+  )
+}
+
+export function ChatMessageCard({
+  message,
+  tasks,
+  approvals,
+  approvalActions,
+  reloadingApprovals,
+  highlightedApprovalId,
+  undoBusy,
+  undoing,
+  undoError,
+  registerApprovalRef,
+  onOpenTask,
+  onJumpApproval,
+  onOpenSchedules,
+  onRequestUndo,
+  onApprove,
+  onReject,
+  onReloadApproval
+}: {
+  message: ChatMessage
+  tasks: Record<string, Task>
+  approvals: ChatApproval[]
+  approvalActions: Record<string, ApprovalActionState>
+  reloadingApprovals: boolean
+  highlightedApprovalId: string | null
+  undoBusy: boolean
+  undoing: boolean
+  undoError: string | null
+  registerApprovalRef?: (id: string, node: HTMLElement | null) => void
+  onOpenTask: (id: string) => void
+  onJumpApproval: (id: string) => void
+  onOpenSchedules: () => void
+  onRequestUndo: () => void
+  onApprove: (id: string) => void
+  onReject: (id: string, note?: string) => void
+  onReloadApproval: (id: string) => void
+}) {
   const user = message.role === 'user'
+  const sourceBadge = message.source !== 'user' ? SOURCE_BADGE[message.source] : null
+  const speakerLabel = !user
+    ? 'Assistant'
+    : message.source === 'user'
+      ? 'You'
+      : message.source === 'schedule'
+        ? 'Schedule trigger'
+        : message.source === 'follow_up'
+          ? 'Follow-up trigger'
+          : 'Watch trigger'
+
+  const showChanges = !user && (message.changes.length > 0 || message.changesTruncated || message.undoneAt !== null)
+
   return (
     <article className={cn('rounded-xl border px-4 py-3', user ? 'ml-12 border-line bg-white/[0.04]' : 'mr-4 border-line bg-black/10')}>
-      <div className="mb-2 flex items-center gap-2 text-[11px] text-muted">
-        <span className="font-medium text-fg">{user ? 'You' : 'Assistant'}</span>
+      <div className="mb-2 flex flex-wrap items-center gap-1.5 text-[11px] text-muted">
+        <span className="font-medium text-fg">{speakerLabel}</span>
+        {!user && (
+          <span
+            className={cn(
+              'rounded-md border px-1.5 py-0.5 text-[10px] font-medium',
+              message.mode === 'agent'
+                ? 'border-accent/35 bg-accent/15 text-accent'
+                : 'border-line bg-white/[0.04] text-muted'
+            )}
+          >
+            {message.mode === 'agent' ? 'Agent' : 'Consult'}
+          </span>
+        )}
+        {sourceBadge && (
+          <span className={cn('rounded-md border px-1.5 py-0.5 text-[10px] font-medium', sourceBadge.cls)}>
+            {sourceBadge.label}
+          </span>
+        )}
+        {message.source === 'user' && message.scheduleId && (
+          <span className="rounded-md border border-accent-2/30 bg-accent-2/10 px-1.5 py-0.5 text-[10px] font-medium text-accent-2">
+            Manual schedule run
+          </span>
+        )}
+        {message.approvalId && (
+          <button
+            type="button"
+            onClick={() => onJumpApproval(message.approvalId!)}
+            className="inline-flex items-center gap-0.5 rounded-md border border-waiting/35 bg-waiting/10 px-1.5 py-0.5 text-[10px] font-medium text-waiting hover:bg-waiting/20"
+          >
+            After approval <ArrowUpRight size={10} />
+          </button>
+        )}
         {!user && <span>{message.provider} · {message.model}</span>}
-        <time className="ml-auto" dateTime={new Date(message.createdAt).toISOString()}>{new Date(message.createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</time>
+        <time className="ml-auto" dateTime={new Date(message.createdAt).toISOString()}>
+          {new Date(message.createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+        </time>
       </div>
-      {message.content && (user ?
-        <div className="selectable whitespace-pre-wrap break-words text-[13px] leading-relaxed">{message.content}</div> :
-        <Markdown className="markdown-compact selectable break-words">{message.content}</Markdown>)}
-      {!user && message.status === 'running' && <div role="status" className="flex items-center gap-2 text-[12px] text-muted">
-        <LoaderCircle size={13} className="shrink-0 animate-spin" /> <span className="min-w-0 break-words">{message.activity.at(-1)?.text || 'Starting agent…'}</span>
-      </div>}
-      {!user && message.activity.length > 0 && <details className="mt-2 text-[11px] text-muted">
-        <summary className="cursor-pointer">Activity ({message.activity.length})</summary>
-        <ul className="mt-1 max-h-48 space-y-1 overflow-auto">
-          {message.activity.map((item, i) => <li key={i} className={cn('break-words whitespace-pre-wrap', item.kind === 'error' && 'text-failed')}>{item.text}</li>)}
-        </ul>
-      </details>}
-      {message.error && <p role="status" className={cn('mt-2 text-[12px] whitespace-pre-wrap', message.status === 'failed' ? 'text-failed' : 'text-muted')}>
-        {message.status === 'failed' ? 'Failed: ' : ''}{message.error}
-      </p>}
-      {message.createdTaskIds.length > 0 && <div className="mt-3 space-y-1 border-t border-line pt-2">
-        <p className="text-[11px] text-muted">Created tasks</p>
-        {message.createdTaskIds.map((id) => <button key={id} disabled={!tasks[id]} onClick={() => openTask(id)}
-          className="flex items-center gap-1 text-left text-[12px] text-accent hover:underline disabled:text-faint">
-          <ArrowUpRight size={12} /> {tasks[id]?.title || 'Task removed'}
-        </button>)}
-      </div>}
+
+      {message.content && (user ? (
+        <div className="selectable whitespace-pre-wrap break-words text-[13px] leading-relaxed">{message.content}</div>
+      ) : (
+        <Markdown className="markdown-compact selectable break-words">{message.content}</Markdown>
+      ))}
+
+      {!user && message.status === 'running' && (
+        <div role="status" className="mt-2 flex items-center gap-2 text-[12px] text-muted">
+          <LoaderCircle size={13} className="shrink-0 animate-spin" />
+          <span className="min-w-0 break-words">{message.activity.at(-1)?.text || 'Starting agent…'}</span>
+        </div>
+      )}
+
+      {!user && message.actions.length > 0 && (
+        <div data-section="chat-actions" className="mt-3 space-y-1.5 border-t border-line pt-2.5">
+          <p className="text-[11px] font-medium text-muted">Actions ({message.actions.length})</p>
+          <ul className="space-y-1">
+            {message.actions.map((action, index) => (
+              <li
+                key={`${action.ts}-${action.tool}-${index}`}
+                className="flex flex-wrap items-start gap-1.5 rounded-lg border border-line/70 bg-white/[0.02] px-2.5 py-1.5 text-[11.5px]"
+              >
+                {action.ok ? (
+                  <CheckCircle2 size={13} className="mt-0.5 shrink-0 text-success" />
+                ) : (
+                  <XCircle size={13} className="mt-0.5 shrink-0 text-failed" />
+                )}
+                <code className="shrink-0 rounded bg-white/[0.06] px-1 py-0.5 font-mono text-[10.5px] text-fg">
+                  {action.tool}
+                </code>
+                <span className={cn('min-w-0 flex-1 break-words', action.ok ? 'text-muted' : 'text-failed')}>
+                  {action.summary}
+                </span>
+                {action.taskId && (
+                  <button
+                    type="button"
+                    disabled={!tasks[action.taskId]}
+                    onClick={() => onOpenTask(action.taskId!)}
+                    className="inline-flex items-center gap-0.5 text-[11px] text-accent hover:underline disabled:text-faint"
+                  >
+                    <ArrowUpRight size={11} /> {tasks[action.taskId]?.title || 'Task'}
+                  </button>
+                )}
+                {action.approvalId && (
+                  <button
+                    type="button"
+                    onClick={() => onJumpApproval(action.approvalId!)}
+                    className="inline-flex items-center gap-0.5 text-[11px] text-waiting hover:underline"
+                  >
+                    <ArrowUpRight size={11} /> Approval
+                  </button>
+                )}
+                {action.scheduleId && (
+                  <button
+                    type="button"
+                    onClick={onOpenSchedules}
+                    className="inline-flex items-center gap-0.5 text-[11px] text-accent-2 hover:underline"
+                  >
+                    <ArrowUpRight size={11} /> Schedule
+                  </button>
+                )}
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+
+      {showChanges && (
+        <div data-section="changed-files" className="mt-3 space-y-2 border-t border-line pt-2.5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="inline-flex items-center gap-1.5 text-[11px] font-medium text-muted">
+              <FileDiff size={12} />
+              Changed files ({message.changes.length}{message.changesTruncated ? '+' : ''})
+            </span>
+            {message.undoneAt !== null ? (
+              <span className="rounded-full border border-line bg-white/[0.04] px-2 py-0.5 text-[10.5px] text-muted">
+                Undone {new Date(message.undoneAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+              </span>
+            ) : message.undoable ? (
+              <Button size="sm" variant="secondary" disabled={undoBusy || undoing} onClick={onRequestUndo}>
+                <RotateCcw size={11} /> {undoing ? 'Undoing…' : 'Undo'}
+              </Button>
+            ) : message.status !== 'running' ? (
+              <span className="text-[10.5px] text-faint">Undo unavailable</span>
+            ) : null}
+          </div>
+
+          {message.changesTruncated && (
+            <p className="flex items-start gap-1.5 rounded-lg border border-waiting/25 bg-waiting/10 px-2.5 py-1.5 text-[11px] text-waiting">
+              <AlertTriangle size={12} className="mt-0.5 shrink-0" />
+              <span>
+                Showing the first {message.changes.length} changed files (list truncated). Additional files changed in this turn remain covered by the checkpoint for Undo.
+              </span>
+            </p>
+          )}
+
+          {message.changes.length > 0 && (
+            <ul className="max-h-44 space-y-1 overflow-auto font-mono text-[11px]">
+              {message.changes.map((change, index) => {
+                const badge = CHANGE_BADGE[change.status]
+                return (
+                  <li key={`${change.repo}:${change.path}:${index}`} className="flex items-center gap-2">
+                    <span
+                      title={badge.label}
+                      className={cn('inline-flex h-4 w-4 shrink-0 items-center justify-center rounded border text-[10px] font-semibold', badge.cls)}
+                    >
+                      {badge.code}
+                    </span>
+                    <span className="min-w-0 truncate text-fg/90">{formatChangePath(change)}</span>
+                    {change.repo === '@workspace' && (
+                      <span className="shrink-0 text-[10px] text-faint">workspace</span>
+                    )}
+                  </li>
+                )
+              })}
+            </ul>
+          )}
+
+          {undoError && (
+            <p role="alert" className="rounded-lg border border-failed/30 bg-failed/10 px-2.5 py-1.5 text-[11.5px] text-failed">
+              Undo failed: {undoError}
+            </p>
+          )}
+        </div>
+      )}
+
+      {!user && message.activity.length > 0 && (
+        <details className="mt-2 text-[11px] text-muted">
+          <summary className="cursor-pointer">Activity ({message.activity.length})</summary>
+          <ul className="mt-1 max-h-48 space-y-1 overflow-auto">
+            {message.activity.map((item, i) => (
+              <li key={i} className={cn('break-words whitespace-pre-wrap', item.kind === 'error' && 'text-failed')}>
+                {item.text}
+              </li>
+            ))}
+          </ul>
+        </details>
+      )}
+
+      {message.error && (
+        <p role="status" className={cn('mt-2 text-[12px] whitespace-pre-wrap', message.status === 'failed' ? 'text-failed' : 'text-muted')}>
+          {message.status === 'failed' ? 'Failed: ' : ''}{message.error}
+        </p>
+      )}
+
+      {message.createdTaskIds.length > 0 && (
+        <div className="mt-3 space-y-1 border-t border-line pt-2">
+          <p className="text-[11px] text-muted">Created tasks</p>
+          {message.createdTaskIds.map((id) => (
+            <button
+              key={id}
+              type="button"
+              disabled={!tasks[id]}
+              onClick={() => onOpenTask(id)}
+              className="flex items-center gap-1 text-left text-[12px] text-accent hover:underline disabled:text-faint"
+            >
+              <ArrowUpRight size={12} /> {tasks[id]?.title || 'Task removed'}
+            </button>
+          ))}
+        </div>
+      )}
+
+      {approvals.length > 0 && (
+        <div className="mt-3 space-y-2.5 border-t border-line pt-3">
+          {approvals.map((approval) => (
+            <div key={approval.id} ref={(node) => registerApprovalRef?.(approval.id, node)}>
+              <ChatApprovalCard
+                approval={approval}
+                pendingAction={approvalActions[approval.id]}
+                reloading={reloadingApprovals}
+                highlighted={highlightedApprovalId === approval.id}
+                onApprove={onApprove}
+                onReject={onReject}
+                onReload={onReloadApproval}
+              />
+            </div>
+          ))}
+        </div>
+      )}
     </article>
+  )
+}
+
+export function AgentModeConfirmDialog({
+  open,
+  project,
+  saving,
+  onCancel,
+  onConfirm
+}: {
+  open: boolean
+  project: Project
+  saving: boolean
+  onCancel: () => void
+  onConfirm: () => void
+}) {
+  const repos = project.settings.repos ?? []
+  return (
+    <Dialog
+      open={open}
+      onClose={onCancel}
+      title="Enable Agent mode for this project?"
+      description="Review the exact project scope and real protection limits before opting in."
+      className="w-[580px]"
+    >
+      <div className="space-y-3 text-[12.5px] leading-relaxed text-muted">
+        <div className="rounded-xl border border-line bg-black/25 p-3">
+          <p className="text-[11px] font-semibold tracking-wide text-fg uppercase">Authorized scope</p>
+          <p className="mt-1 font-mono text-[11.5px] break-all text-fg">{project.path}</p>
+          {repos.length > 0 && (
+            <p className="mt-1 text-[11.5px] text-muted">
+              Registered repositories: <span className="font-mono text-fg">{repos.join(', ')}</span>
+            </p>
+          )}
+          <ul className="mt-2 list-disc space-y-1 pl-4 text-[12px]">
+            <li>
+              <span className="text-fg">Reversible work runs automatically:</span> editing files covered by aIDE checkpoints, running allowed project commands, creating/starting/steering guarded board tasks, and queuing follow-ups.
+            </li>
+            <li>
+              <span className="text-fg">Irreversible actions wait for desktop approval:</span> main-checkout commits, git push, deploy, apply/copy to main, task discard/remove, arbitrary guarded commands, and agent-proposed recurring schedules.
+            </li>
+            <li>
+              <span className="text-fg">Background Watch defaults to on in Agent mode</span> (configurable in Project settings). Schedules, follow-ups, and Watch run only while aIDE is open and awake.
+            </li>
+          </ul>
+        </div>
+
+        <div className="rounded-xl border border-waiting/30 bg-waiting/[0.06] p-3">
+          <p className="flex items-center gap-1.5 text-[11px] font-semibold tracking-wide text-waiting uppercase">
+            <AlertTriangle size={12} /> Real limits of protection
+          </p>
+          <ul className="mt-1.5 list-disc space-y-1 pl-4 text-[12px] text-fg/85">
+            <li>
+              Command rules and sandboxing are not a complete barrier against intentionally malicious code in the project. Commands such as test runners, build/install scripts, or Python/Node programs can perform actions beyond their command name, and denylists cannot detect every indirect network write or local database mutation.
+            </li>
+            <li>
+              Only providers and CLI versions with a verified guarded profile can run in Agent mode; unsupported models refuse to start rather than running unguarded.
+            </li>
+            <li>
+              Undo restores checkpointed files from a turn and can overwrite later manual edits to those same paths.
+            </li>
+          </ul>
+        </div>
+
+        <div className="flex justify-end gap-2 pt-1">
+          <Button variant="ghost" onClick={onCancel} disabled={saving}>
+            Cancel
+          </Button>
+          <Button variant="primary" onClick={onConfirm} disabled={saving}>
+            <Bot size={13} /> {saving ? 'Enabling…' : 'Enable Agent mode'}
+          </Button>
+        </div>
+      </div>
+    </Dialog>
+  )
+}
+
+export function ClearConfirmDialog({
+  open,
+  pendingApprovalCount,
+  scheduleCount,
+  onCancel,
+  onConfirm
+}: {
+  open: boolean
+  pendingApprovalCount: number
+  scheduleCount: number
+  onCancel: () => void
+  onConfirm: () => void
+}) {
+  return (
+    <Dialog
+      open={open}
+      onClose={onCancel}
+      title="Clear chat conversation?"
+      description="This removes saved chat messages for this project, but keeps your automation state intact."
+    >
+      <div className="space-y-3 text-[12.5px] leading-relaxed text-muted">
+        <ul className="list-disc space-y-1 pl-4">
+          <li>Tasks created from chat are kept on the board.</li>
+          <li>
+            Saved schedules and upcoming follow-ups are kept
+            {scheduleCount > 0 ? ` (${scheduleCount} active)` : ''}.
+          </li>
+          <li>
+            Approval requests and execution history are kept
+            {pendingApprovalCount > 0 ? ` (${pendingApprovalCount} pending)` : ''}. Approvals whose message is cleared remain accessible in the standalone Approvals list.
+          </li>
+        </ul>
+        <div className="flex justify-end gap-2 pt-1">
+          <Button variant="ghost" onClick={onCancel}>
+            Cancel
+          </Button>
+          <Button variant="danger" onClick={onConfirm}>
+            <Trash2 size={12} /> Clear conversation
+          </Button>
+        </div>
+      </div>
+    </Dialog>
+  )
+}
+
+export function UndoConfirmDialog({
+  open,
+  message,
+  undoing,
+  onCancel,
+  onConfirm
+}: {
+  open: boolean
+  message: ChatMessage | null
+  undoing: boolean
+  onCancel: () => void
+  onConfirm: () => void
+}) {
+  const changes = message?.changes ?? []
+  return (
+    <Dialog
+      open={open}
+      onClose={onCancel}
+      title="Undo file changes from this turn?"
+      description="Restoring the checkpoint overwrites any later manual edits to these paths."
+      className="w-[560px]"
+    >
+      <div className="space-y-3 text-[12.5px] text-muted">
+        <p>
+          aIDE will restore modified/deleted files to their pre-turn checkpoint and remove files added by this turn. Git index state is preserved, and Undo will refuse to run if repository history changed.
+        </p>
+
+        {message?.changesTruncated && (
+          <p className="rounded-lg border border-waiting/30 bg-waiting/10 px-2.5 py-1.5 text-[11.5px] text-waiting">
+            Only the first {changes.length} paths are listed below; additional files recorded in this turn&apos;s checkpoint will also be restored.
+          </p>
+        )}
+
+        <div className="rounded-xl border border-line bg-black/30 p-2.5">
+          <p className="mb-1.5 text-[11px] font-medium text-fg">
+            Paths to overwrite or remove ({changes.length}{message?.changesTruncated ? '+' : ''})
+          </p>
+          <ul className="max-h-56 space-y-1 overflow-auto font-mono text-[11px]">
+            {changes.map((change, index) => {
+              const badge = CHANGE_BADGE[change.status]
+              return (
+                <li key={`${change.repo}:${change.path}:${index}`} className="flex items-center gap-2">
+                  <span className={cn('inline-flex h-4 w-4 shrink-0 items-center justify-center rounded border text-[10px] font-semibold', badge.cls)}>
+                    {badge.code}
+                  </span>
+                  <span className="min-w-0 flex-1 truncate text-fg">{formatChangePath(change)}</span>
+                  <span className="shrink-0 font-sans text-[10.5px] text-faint">{badge.undoVerb}</span>
+                </li>
+              )
+            })}
+          </ul>
+        </div>
+
+        <div className="flex justify-end gap-2 pt-1">
+          <Button variant="ghost" onClick={onCancel} disabled={undoing}>
+            Cancel
+          </Button>
+          <Button variant="danger" onClick={onConfirm} disabled={undoing}>
+            <RotateCcw size={12} /> {undoing ? 'Restoring…' : 'Restore files'}
+          </Button>
+        </div>
+      </div>
+    </Dialog>
   )
 }
