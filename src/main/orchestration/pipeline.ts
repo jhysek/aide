@@ -105,6 +105,8 @@ const MAX_VERIFY_RETRIES = 2
 
 interface Control {
   cancelled: boolean
+  /** Protection admitted when this pipeline was registered; a later DB flag cannot protect a live process. */
+  agentGuard: boolean
   current: AgentProcess | null
   verification?: AbortController
   /** Providers (`claude`, `codex`, `gemini`) or OpenRouter models (`openrouter:model`) that hit limits or were unavailable during this pipeline run. */
@@ -238,6 +240,10 @@ export function isRunning(taskId: string): boolean {
   return active.has(taskId)
 }
 
+export function isGuardedTaskRunning(taskId: string): boolean {
+  return active.get(taskId)?.agentGuard === true
+}
+
 export function cancelTask(taskId: string): void {
   const ctl = active.get(taskId)
   if (!ctl) return
@@ -330,6 +336,7 @@ async function runAgent(
   agent: AgentConfig,
   opts: RunOpts
 ): Promise<{ res: AgentResult; agent: AgentConfig; interrupted?: boolean; resumed?: boolean }> {
+  if (ctl.agentGuard && !task.agentGuard) throw new Error('Task protection changed before execution')
   const switchTo = (to: AgentConfig, note: string): AgentConfig => {
     opts = { ...opts, resumeSessionId: null, accountId: undefined, note: [opts.note, note].filter(Boolean).join('\n') }
     return to
@@ -509,7 +516,8 @@ async function runOnce(
       taskGuard = await prepareTaskGuard(task, opts.cwd, agent.provider, launchProfile, !!opts.readOnly)
       agentOpts.guard = taskGuard
     }
-    const browserScript = launchProfile === 'worker' ? browserToolsScript() : null
+    // Browser MCP/CLI can mutate external services outside the task guard's enforcement.
+    const browserScript = !task.agentGuard && launchProfile === 'worker' ? browserToolsScript() : null
     if (browserScript) browserRun = createBrowserRunDir()
     const supportsPerRunMcp = adapterCapabilities(agent.provider).perRunMcp
     const browserImageResponses: 'allow' | 'omit' = (() => {
@@ -588,7 +596,8 @@ async function runOnce(
       rootContext,
       localContext,
       repoDesc: repoDesc ?? null,
-      codexApps: policy.codexApps ?? null
+      codexApps: policy.codexApps ?? null,
+      agentGuard: task.agentGuard
     })
 
     const prevAttempt = agentOpts.resumeSessionId
@@ -796,7 +805,7 @@ export interface StartOptions {
 
 export function startTask(taskId: string, opts: StartOptions = {}): void {
   if (active.has(taskId)) return
-  const ctl: Control = { cancelled: false, current: null, exhausted: new Set(), steering: [], interrupted: false, currentRole: null }
+  const ctl: Control = { cancelled: false, agentGuard: repo.getTask(taskId).agentGuard, current: null, exhausted: new Set(), steering: [], interrupted: false, currentRole: null }
   active.set(taskId, ctl)
   syncKeepAwake()
   void runPipeline(ctl, taskId, opts).finally(() => {
@@ -816,6 +825,21 @@ export function startTask(taskId: string, opts: StartOptions = {}): void {
   })
 }
 
+async function startChildTask(ctl: Control, parent: Task, childId: string, opts?: StartOptions): Promise<void> {
+  await withTaskLock(childId, () => {
+    if (ctl.cancelled) throw new CancelledError()
+    const child = repo.getTask(childId)
+    if (child.projectId !== parent.projectId || child.parentId !== parent.id) throw new Error('Child task belongs to another parent or project')
+    if (parent.agentGuard && isRunning(childId) && (!child.agentGuard || !isGuardedTaskRunning(childId))) throw new Error('Stop the active unguarded child task before restarting it')
+    if (parent.agentGuard && !child.agentGuard) {
+      repo.updateTask(child.id, { agentGuard: true })
+    }
+    const current = repo.getTask(childId)
+    if (parent.agentGuard && !current.agentGuard) throw new Error('Child task protection changed before execution')
+    startTask(childId, opts)
+  })
+}
+
 async function runPipeline(ctl: Control, taskId: string, opts: StartOptions): Promise<void> {
   let task = repo.getTask(taskId)
   const project = repo.getProject(task.projectId)
@@ -832,16 +856,7 @@ async function runPipeline(ctl: Control, taskId: string, opts: StartOptions): Pr
     if (children.length) {
       repo.updateTask(taskId, { column: 'done', runState: 'idle' })
       for (const child of children) if (child.column === 'in_progress' && child.runState !== 'needs_input') {
-        await withTaskLock(child.id, () => {
-          if (ctl.cancelled) throw new CancelledError()
-          const current = repo.getTask(child.id)
-          if (current.projectId !== project.id) throw new Error('Child task belongs to another project')
-          if (task.agentGuard && !current.agentGuard) {
-            if (isRunning(current.id)) throw new Error('Stop the active unguarded child task before restarting it')
-            repo.updateTask(current.id, { agentGuard: true })
-          }
-          startTask(current.id)
-        })
+        await startChildTask(ctl, task, child.id)
       }
       return
     }
@@ -919,6 +934,8 @@ async function runPipeline(ctl: Control, taskId: string, opts: StartOptions): Pr
       if (isWorkspace || !visible.includes(task.repo!) || !(await isRepositoryRoot(repoRoot(project.path, task.repo)))) {
         throw new Error('Guarded workers require an existing project repository and their own task worktree')
       }
+      // Conflict resolution can merge/commit before the first agent attempt prepares its guard.
+      if (task.branch && !task.branch.startsWith('aide/')) throw new Error('Guarded workers require an aide/ task branch')
     }
     if (isWorkspace && await isRepositoryRoot(project.path)) throw new Error('Workspace tasks require a project folder that is not a git repository. Files were kept.')
     const repoPath = isWorkspace ? project.path : repoRoot(project.path, task.repo)
@@ -1670,7 +1687,7 @@ async function dispatchTask(
       ...(uncopiedImages.length ? { feedbackImages: uncopiedImages } : {}),
       ...(uncopiedDocuments.length ? { feedbackDocuments: uncopiedDocuments } : {})
     }
-    startTask(c.id, Object.keys(childOpts).length ? childOpts : undefined)
+    await startChildTask(ctl, task, c.id, Object.keys(childOpts).length ? childOpts : undefined)
   }
   return { split: true }
 }

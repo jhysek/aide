@@ -22,7 +22,7 @@ import { subscribe } from '../src/main/events'
 import { isRunning, startTask, steerTask } from '../src/main/orchestration/pipeline'
 
 vi.mock('../src/main/chat/service', () => ({ chatHistory: () => ({ activeMessageId: null, messages: [] }) }))
-vi.mock('../src/main/orchestration/pipeline', () => ({ startTask: vi.fn(), steerTask: vi.fn(), cancelTask: vi.fn(), isRunning: vi.fn(() => false) }))
+vi.mock('../src/main/orchestration/pipeline', () => ({ startTask: vi.fn(), steerTask: vi.fn(), cancelTask: vi.fn(), isRunning: vi.fn(() => false), isGuardedTaskRunning: vi.fn(() => false) }))
 vi.mock('../src/main/orchestration/titles', () => ({ fallbackTitle: () => 'Task', generateTitle: vi.fn() }))
 vi.mock('../src/main/terminal/ptyManager', () => ({ killTerminal: vi.fn() }))
 vi.mock('../src/main/services/tasks', async (original) => ({
@@ -135,7 +135,7 @@ describe('agent action scope, protection and durable continuation', () => {
   it('inserts agentGuard atomically, exposes bounded fields and logs actions', async () => {
     const create = vi.spyOn(repo, 'createTask')
     const created = await call('create_task', { title: 'Guarded', description: 'x'.repeat(10000) })
-    expect(create).toHaveBeenCalledWith(expect.objectContaining({ agentGuard: true }))
+    expect(create).toHaveBeenCalledWith(expect.objectContaining({ agentGuard: true }), created.taskId)
     expect(repo.getTask(created.taskId).agentGuard).toBe(true)
     expect(executeGuardedTask).not.toHaveBeenCalled()
     const details = await call('get_task', { taskId: created.taskId })
@@ -145,14 +145,15 @@ describe('agent action scope, protection and durable continuation', () => {
     expect(repo.getChatMessage(session.messageId)?.actions).toMatchObject([{ tool: 'create_task', ok: true, taskId: created.taskId }])
   })
 
-  it('uses the protected executor and its exact start timestamp, with default followUp=true', async () => {
+  it('uses the protected create service and its exact start timestamp, with default followUp=true', async () => {
+    vi.spyOn(Date, 'now').mockReturnValue(12345)
     const created = await call('create_task', { title: 'Guarded', description: '', start: true })
     const followUp = repo.getChatSchedule(created.followUpScheduleId)!
     expect(followUp.spec).toEqual({ kind: 'onTaskSettled', taskId: created.taskId, startedAt: 12345 })
     expect(followUp.prompt).toBe(DEFAULT_TASK_FOLLOW_UP)
     expect(followUp.depth).toBe(1)
-    expect(executeGuardedTask).toHaveBeenCalledWith(expect.objectContaining({ operation: 'start' }), expect.any(Function))
-    expect(startTask).not.toHaveBeenCalled()
+    expect(executeGuardedTask).not.toHaveBeenCalled()
+    expect(startTask).toHaveBeenCalledWith(created.taskId, undefined)
     expect(steerTask).not.toHaveBeenCalled()
     expect(session.counters).toMatchObject({ create_task: 1, start_task: 1 })
   })
@@ -329,7 +330,7 @@ describe('agent action scope, protection and durable continuation', () => {
   })
 
   it('retains a created task in action history even when the subsequent protected start fails', async () => {
-    executeGuardedTask.mockRejectedValue(new AgentToolError('conflict', 'Unavailable'))
+    vi.mocked(startTask).mockImplementationOnce(() => { throw new AgentToolError('conflict', 'Unavailable') })
     await expect(call('create_task', { title: 't', description: '', start: true })).rejects.toMatchObject({ code: 'conflict' })
     const [created] = repo.listTasks(project.id)
     expect(created.agentGuard).toBe(true)

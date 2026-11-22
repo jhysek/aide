@@ -160,13 +160,13 @@ function topOrder(db: DbOrTx, projectId: string, column: Column): number {
   return siblings.reduce((m, t) => Math.min(m, t.order), 0) - 1
 }
 
-function insertTask(input: NewTask, db: DbOrTx = getDb()): Task {
+function insertTask(input: NewTask, db: DbOrTx = getDb(), id = nanoid(10)): Task {
   const parent = input.parentId ? db.select().from(tasks).where(eq(tasks.id, input.parentId)).get() : undefined
   if (parent && parent.projectId !== input.projectId) throw new Error('Parent task belongs to another project')
   const now = Date.now()
   const column = input.column ?? 'backlog'
   const task: Task = {
-    id: nanoid(10),
+    id,
     projectId: input.projectId,
     title: input.title,
     description: input.description,
@@ -193,8 +193,8 @@ function insertTask(input: NewTask, db: DbOrTx = getDb()): Task {
   return task
 }
 
-export function createTask(input: NewTask): Task {
-  const task = insertTask(input)
+export function createTask(input: NewTask, id?: string): Task {
+  const task = insertTask(input, getDb(), id)
   emit.taskChanged(task)
   return task
 }

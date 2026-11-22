@@ -2,8 +2,8 @@ import { isAbsolute } from 'node:path'
 import { AGENT_TOOL_LIMITS, MAX_FOLLOW_UP_DEPTH, type AgentToolName } from '@shared/agentTools'
 import type { ChatAction } from '@shared/types'
 import * as repo from '../repo'
-import { tasks, assertTaskInProject, executeGuardedTask } from '../services/tasks'
-import { isRunning } from '../orchestration/pipeline'
+import { tasks, assertTaskInProject, createGuardedTask, executeGuardedTask, updateGuardedTask } from '../services/tasks'
+import { isGuardedTaskRunning, isRunning } from '../orchestration/pipeline'
 import { withTaskLock } from '../services/taskLock'
 import { operationContext } from '../services/operationContext'
 import { resolveRepo, assertRepoFile } from '../services/repos'
@@ -76,12 +76,23 @@ export function createAgentToolActions(deps: AgentActionDependencies): AgentTool
     if ('taskId' in args) ids.taskId = args.taskId
     if ('scheduleId' in args) ids.scheduleId = args.scheduleId
 
+    const followUp = (taskId: string, options: { followUp: boolean; followUpPrompt?: string }, result: Awaited<ReturnType<typeof executeGuardedTask>>) => {
+      let followUpScheduleId: string | undefined
+      if (options.followUp) {
+        authorize()
+        assertTaskInProject(taskId, session.projectId)
+        const schedule = enqueueTaskFollowUp(session.projectId, options.followUpPrompt ?? DEFAULT_TASK_FOLLOW_UP, result, { depth: followUpDepth(session) })
+        ids.scheduleId = followUpScheduleId = schedule.id
+      }
+      return { taskId, runState: result.runState, ...(followUpScheduleId ? { followUpScheduleId } : {}) }
+    }
+
     const start = async (taskId: string, options: { comment?: string; followUp: boolean; followUpPrompt?: string }, steering = false) => {
-      const depth = options.followUp ? followUpDepth(session) : undefined
+      if (options.followUp) followUpDepth(session)
       const validate = () => {
         authorize()
         const task = assertTaskInProject(taskId, session.projectId)
-        if (isRunning(taskId) && !task.agentGuard) throw new AgentToolError('busy', 'Stop the active unguarded task before restarting it with protection')
+        if (isRunning(taskId) && (!task.agentGuard || !isGuardedTaskRunning(taskId))) throw new AgentToolError('busy', 'Stop the active unguarded task before restarting it with protection')
         if (!steering && task.runState === 'needs_input' && !options.comment) throw new AgentToolError('invalid_request', 'Answer the task question with comment')
       }
       validate()
@@ -91,14 +102,7 @@ export function createAgentToolActions(deps: AgentActionDependencies): AgentTool
         operation: task.runState === 'needs_input' ? 'requestChanges' : steering ? 'steer' : options.comment ? 'requestChanges' : 'start', comment: options.comment
       }, validate)
       if (result.taskId !== taskId) throw new AgentToolError('internal', 'Protected executor returned a different task')
-      let followUpScheduleId: string | undefined
-      if (options.followUp) {
-        authorize()
-        assertTaskInProject(taskId, session.projectId)
-        const schedule = enqueueTaskFollowUp(session.projectId, options.followUpPrompt ?? DEFAULT_TASK_FOLLOW_UP, result, { depth: depth! })
-        ids.scheduleId = followUpScheduleId = schedule.id
-      }
-      return { taskId, runState: result.runState, ...(followUpScheduleId ? { followUpScheduleId } : {}) }
+      return followUp(taskId, options, result)
     }
 
     const perform = async (): Promise<unknown> => {
@@ -134,18 +138,17 @@ export function createAgentToolActions(deps: AgentActionDependencies): AgentTool
             reserve(session, 'start_task')
           }
           authorize()
-          const task = repo.createTask({ projectId: session.projectId, title: a.title, description: a.description, mode: a.mode, agentGuard: true })
-          ids.taskId = task.id
-          const result = a.start ? await start(task.id, a) : { taskId: task.id, runState: task.runState }
+          const { task, started } = await createGuardedTask(
+            { projectId: session.projectId, title: a.title, description: a.description, mode: a.mode },
+            a.start, authorize, (task) => { ids.taskId = task.id }
+          )
+          const result = started ? followUp(task.id, a, started) : { taskId: task.id, runState: task.runState }
           return { ...result, column: assertTaskInProject(task.id, session.projectId).column }
         }
         case 'update_task': {
           const { taskId, ...patch } = inputSchemas.update_task.parse(input)
-          return withTaskLock(taskId, () => {
-            authorize()
-            repo.updateTask(taskId, patch)
-            return { taskId }
-          })
+          await updateGuardedTask({ projectId: session.projectId, taskId, patch }, authorize)
+          return { taskId }
         }
         case 'start_task': {
           const a = inputSchemas.start_task.parse(input)

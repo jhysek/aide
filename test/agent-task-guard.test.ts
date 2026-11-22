@@ -1,16 +1,16 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { execFileSync } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { AgentResult, AgentRunOptions } from '../src/main/agents/types'
-import type { Project } from '../src/shared/types'
+import { WORKSPACE_TARGET, type Project, type RepoAssignment } from '../src/shared/types'
 import { initDb, getDb } from '../src/main/db'
 import * as repo from '../src/main/repo'
 import { createAgentToolActions } from '../src/main/agentTools/actions'
 import type { BridgeSession } from '../src/main/agentTools/types'
 import { AgentToolError } from '../src/main/agentTools/types'
-import { executeGuardedTask } from '../src/main/services/tasks'
+import { createGuardedTask, executeGuardedTask, updateGuardedTask } from '../src/main/services/tasks'
 import { operationContext } from '../src/main/services/operationContext'
 import { withTaskLock } from '../src/main/services/taskLock'
 import { cancelTask, isRunning, startTask } from '../src/main/orchestration/pipeline'
@@ -22,6 +22,11 @@ import * as checkpoints from '../src/main/chat/checkpoint'
 import { subscribe } from '../src/main/events'
 import { canonicalPath } from '../src/main/git/paths'
 import { checkGuardPath } from '../src/main/agentGuard/paths'
+import { prepareTaskGuard } from '../src/main/orchestration/taskGuard'
+import * as worktrees from '../src/main/git/worktrees'
+import * as browserScript from '../src/main/browserTools/script'
+import * as browserRunDir from '../src/main/browserTools/runDir'
+import { BROWSER_TOOLS_SERVER } from '../src/shared/browserTools'
 
 // Only the model/process boundary is fake. Task service, locks, pipeline,
 // worktrees, guard preparation, scope checks and action dispatch are real.
@@ -32,12 +37,36 @@ vi.mock('../src/main/sleepGuard', () => ({ setKeepAwake: vi.fn() }))
 
 let dir: string, project: Project, session: BridgeSession, valid: boolean
 let launches: { opts: AgentRunOptions; finish: (result?: Partial<AgentResult>) => void }[]
+let readLaunches: AgentRunOptions[], readResult: Partial<AgentResult> | undefined, delayCancellation: boolean
 const dispatch = createAgentToolActions({ notify: () => false })
 const git = (cwd: string, ...args: string[]) => execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim()
 const result = (overrides: Partial<AgentResult> = {}): AgentResult => ({ exitCode: 0, sessionId: 'fake-session', finalText: 'Done', structured: null, isError: false, cancelled: false, ...overrides })
 const task = () => repo.createTask({ projectId: project.id, title: 'Change', description: 'Do the work', repo: '.', direct: true, skipReview: true })
 function gate() { let release!: () => void; const promise = new Promise<void>((r) => { release = r }); return { promise, release } }
 async function stopped(id: string) { await vi.waitFor(() => expect(isRunning(id)).toBe(false), { timeout: 5000 }) }
+const assignment = (path: string, extra: Partial<RepoAssignment> = {}): RepoAssignment => ({
+  repo: path, newRepo: false, title: `Change ${path}`, tier: 'light', workerIndex: 0, review: false,
+  executor: 'worker', summary: 'Change', instructions: 'Do the work', images: [], ...extra
+})
+
+function useWorkspace() {
+  const root = join(dir, 'workspace'), settings = project.settings
+  mkdirSync(root)
+  for (const name of ['api', 'web']) {
+    const path = join(root, name)
+    mkdirSync(path)
+    git(path, 'init', '-q', '-b', 'main')
+    git(path, 'config', 'user.name', 'Test')
+    git(path, 'config', 'user.email', 'test@example.com')
+    writeFileSync(join(path, 'README.md'), '# Base\n')
+    git(path, 'add', '.')
+    git(path, 'commit', '-qm', 'Initial')
+  }
+  project = repo.createProject('Workspace', root)
+  project = repo.updateProject(project.id, { settings: { ...settings, repos: ['api', 'web'] } })
+  session.projectId = project.id
+  session.messageId = repo.recordChatTurn(project.id, 'Work', settings.agents.orchestrator, { source: 'user', mode: 'agent' }).at(-1)!.id
+}
 
 beforeEach(() => {
   dir = mkdtempSync(join(tmpdir(), 'aide-task-guard-'))
@@ -68,17 +97,24 @@ beforeEach(() => {
   vi.spyOn(compatibility, 'checkRuntimeGuardCompatibility').mockImplementation((provider, profile) => provider === 'claude' ? { provider, profile, cliVersion: 'test', evidence: 'fake adapter unit fixture' } : null)
   vi.spyOn(compatibility, 'requireGuardCompatibility').mockImplementation(() => {})
   launches = []
+  readLaunches = []
+  readResult = undefined
+  delayCancellation = false
   vi.mocked(getAdapter).mockImplementation((provider) => ({ provider, run(opts) {
-    if (opts.readOnly) return { result: Promise.resolve(result({ structured: { tier: 'light', workerIndex: 0, review: false, executor: 'worker', summary: 'Continue', instructions: '', acceptanceCriteria: [], verificationCommands: [], targetFiles: [], referenceFiles: [], images: [], question: '' } })), cancel() {} }
+    if (opts.readOnly) {
+      readLaunches.push(opts)
+      return { result: Promise.resolve(result(readResult ?? { structured: { tier: 'light', workerIndex: 0, review: false, executor: 'worker', summary: 'Continue', instructions: '', acceptanceCriteria: [], verificationCommands: [], targetFiles: [], referenceFiles: [], images: [], question: '' } })), cancel() {} }
+    }
     let finish!: (r?: Partial<AgentResult>) => void
     const pending = new Promise<AgentResult>((resolve) => { finish = (r = {}) => resolve(result(r)) })
     launches.push({ opts, finish })
-    return { result: pending, cancel: () => finish({ exitCode: null, cancelled: true }) }
+    return { result: pending, cancel: () => { if (!delayCancellation) finish({ exitCode: null, cancelled: true }) } }
   } }))
 })
 
 afterEach(async () => {
   for (const t of repo.listTasks(project.id)) cancelTask(t.id)
+  for (const launch of launches) launch.finish({ exitCode: null, cancelled: true })
   for (const t of repo.listTasks(project.id)) await stopped(t.id)
   configureCheckpoints(null)
   vi.restoreAllMocks()
@@ -88,6 +124,87 @@ afterEach(async () => {
 })
 
 describe('production guarded task executor and pipeline', () => {
+  it.each([true, false])('only attaches an available browser artifact to unguarded workers (guarded=%s)', async (guarded) => {
+    const artifact = join(dir, 'artifacts', 'browserTools.js')
+    writeFileSync(artifact, '// available browser entry fixture\n')
+    vi.spyOn(browserScript, 'browserToolsScript').mockReturnValue(artifact)
+    const createBrowserRunDir = vi.spyOn(browserRunDir, 'createBrowserRunDir')
+    const t = task()
+    if (guarded) await dispatch(session, 'start_task', { taskId: t.id, followUp: false })
+    else startTask(t.id)
+    await vi.waitFor(() => expect(launches).toHaveLength(1))
+    const opts = launches[0].opts
+    expect(opts.mcpServers?.some((server) => server.name === BROWSER_TOOLS_SERVER) ?? false).toBe(!guarded)
+    expect(opts.systemAppend?.includes('Browser verification:') ?? false).toBe(!guarded)
+    expect(opts.systemAppend ?? '').not.toContain('Playwright CLI fallback')
+    if (guarded) {
+      expect(opts.guard).toBeDefined()
+      expect(createBrowserRunDir).not.toHaveBeenCalled()
+      expect(opts.readablePaths ?? []).toEqual([])
+    } else {
+      expect(createBrowserRunDir).toHaveBeenCalledOnce()
+      const run = createBrowserRunDir.mock.results[0].value
+      expect(opts.readablePaths).toContain(run.readableAnchor)
+      expect(opts.mcpServers?.find((server) => server.name === BROWSER_TOOLS_SERVER)?.args).toContain(artifact)
+    }
+    launches[0].finish()
+    await stopped(t.id)
+  })
+
+  it('creates and starts a protected task while holding its task lock from the first event', async () => {
+    let probe: Promise<void> | undefined, probeFinished = false
+    const events: { guard: boolean; running: boolean; lockHeld: boolean }[] = []
+    const off = subscribe((event) => {
+      if (event.type !== 'taskChanged') return
+      if (!probe) probe = withTaskLock(event.payload.id, () => { probeFinished = true })
+      events.push({ guard: event.payload.agentGuard, running: isRunning(event.payload.id), lockHeld: !probeFinished })
+    })
+    let created: any
+    try {
+      created = await dispatch(session, 'create_task', { title: 'Created', description: 'Work', start: true, followUp: false })
+    } finally { off() }
+    await probe
+    expect(events).toContainEqual({ guard: true, running: false, lockHeld: true })
+    expect(events).toContainEqual({ guard: true, running: true, lockHeld: true })
+    await vi.waitFor(() => expect(launches).toHaveLength(1))
+    expect(launches[0].opts.guard).toBeDefined()
+    launches[0].finish()
+    await stopped(created.taskId)
+  })
+
+  it('protects an idle task on agent update before a later public retry', async () => {
+    const t = task()
+    await dispatch(session, 'update_task', { taskId: t.id, title: ' Updated ' })
+    expect(repo.getTask(t.id)).toMatchObject({ title: 'Updated', agentGuard: true })
+    expect(isRunning(t.id)).toBe(false)
+    startTask(t.id)
+    await vi.waitFor(() => expect(launches).toHaveLength(1))
+    expect(launches[0].opts.guard).toBeDefined()
+    launches[0].finish()
+    await stopped(t.id)
+  })
+
+  it.each(['start_task', 'steer_task', 'update_task'] as const)('rejects an active unguarded task without changing it (%s)', async (name) => {
+    const t = task()
+    startTask(t.id)
+    const input = name === 'update_task' ? { taskId: t.id, title: 'Changed' }
+      : { taskId: t.id, comment: 'Continue', ...(name === 'start_task' ? { followUp: false } : {}) }
+    await expect(dispatch(session, name, input)).rejects.toMatchObject({ code: 'busy' })
+    expect(repo.getTask(t.id)).toMatchObject({ title: t.title, agentGuard: false })
+  })
+
+  it('does not mistake a DB flag for protection of an already running process', async () => {
+    const t = task()
+    startTask(t.id)
+    await vi.waitFor(() => expect(launches).toHaveLength(1))
+    expect(launches[0].opts.guard).toBeUndefined()
+    repo.updateTask(t.id, { agentGuard: true })
+    await expect(dispatch(session, 'steer_task', { taskId: t.id, comment: 'Continue' })).rejects.toMatchObject({ code: 'busy' })
+    await expect(dispatch(session, 'update_task', { taskId: t.id, title: 'Changed' })).rejects.toMatchObject({ code: 'busy' })
+    expect(launches).toHaveLength(1)
+    expect(repo.getTask(t.id).title).toBe(t.title)
+  })
+
   it('enables guard and registers start under the same task lock, then steers with a fresh guard', async () => {
     const t = task()
     const changed: { guard: boolean; running: boolean; lockHeld: boolean }[] = []
@@ -125,11 +242,13 @@ describe('production guarded task executor and pipeline', () => {
     expect(existsSync(launches[1].opts.guard!.contextFile)).toBe(false)
   })
 
-  it.each(['start_task', 'steer_task'] as const)('re-authorizes after acquiring the real task lock (%s)', async (name) => {
+  it.each(['start_task', 'steer_task', 'update_task'] as const)('re-authorizes after acquiring the real task lock (%s)', async (name) => {
     const t = task(), hold = gate(), locked = gate()
     const lock = withTaskLock(t.id, async () => { locked.release(); await hold.promise })
     await locked.promise
-    const pending = dispatch(session, name, { taskId: t.id, comment: 'Continue', ...(name === 'start_task' ? { followUp: false } : {}) }).catch((e) => e)
+    const input = name === 'update_task' ? { taskId: t.id, title: 'Changed' }
+      : { taskId: t.id, comment: 'Continue', ...(name === 'start_task' ? { followUp: false } : {}) }
+    const pending = dispatch(session, name, input).catch((e) => e)
     valid = false
     hold.release()
     await lock
@@ -192,6 +311,54 @@ describe('production guarded task executor and pipeline', () => {
     await stopped(t.id)
   })
 
+  it('prepares a fresh guard on a verified fallback and never falls back to an unverified provider', async () => {
+    vi.mocked(compatibility.checkRuntimeGuardCompatibility).mockImplementation((provider, profile) => provider === 'claude' || provider === 'codex'
+      ? { provider, profile, cliVersion: 'test', evidence: 'fake adapter unit fixture' } : null)
+    project = repo.updateProject(project.id, { settings: { ...project.settings, agents: { ...project.settings.agents,
+      workers: [project.settings.agents.workers[0], { provider: 'gemini', model: 'unsupported', tier: 'light' }, { provider: 'codex', model: 'fallback', tier: 'light' }] } } })
+    const t = task()
+    await dispatch(session, 'start_task', { taskId: t.id, followUp: false })
+    await vi.waitFor(() => expect(launches).toHaveLength(1))
+    const first = launches[0].opts.guard!.contextFile
+    launches[0].finish({ isError: true, rateLimited: true, errorMessage: 'Rate limit' })
+    await vi.waitFor(() => expect(launches).toHaveLength(2))
+    const fallback = launches[1].opts
+    expect(vi.mocked(getAdapter).mock.calls.map(([provider]) => provider)).toEqual(['claude', 'codex'])
+    expect(repo.getTask(t.id).agentGuard).toBe(true)
+    expect(existsSync(first)).toBe(false)
+    expect(fallback.guard!.contextFile).not.toBe(first)
+    expect(existsSync(fallback.guard!.contextFile)).toBe(true)
+    expect(fallback.resumeSessionId).toBeNull()
+    expect(JSON.parse(readFileSync(fallback.guard!.contextFile, 'utf8'))).toMatchObject({ roots: [canonicalPath(fallback.cwd)], allowGitCommit: true })
+    launches[1].finish({ isError: true, rateLimited: true, errorMessage: 'Rate limit' })
+    await stopped(t.id)
+    expect(repo.getTask(t.id)).toMatchObject({ agentGuard: true, runState: 'failed' })
+    expect(launches).toHaveLength(2)
+  })
+
+  it('keeps protection on retry and on a warm-session resume after a worker question', async () => {
+    const t = task()
+    await dispatch(session, 'start_task', { taskId: t.id, followUp: false })
+    await vi.waitFor(() => expect(launches).toHaveLength(1))
+    launches[0].finish({ isError: true, errorMessage: 'Temporary worker failure' })
+    await stopped(t.id)
+    expect(repo.getTask(t.id)).toMatchObject({ agentGuard: true, runState: 'failed' })
+    startTask(t.id)
+    await vi.waitFor(() => expect(launches).toHaveLength(2))
+    expect(launches[1].opts.guard).toBeDefined()
+    launches[1].finish({ finalText: '<needs_input>Which option?</needs_input>' })
+    await stopped(t.id)
+    expect(repo.getTask(t.id).runState).toBe('needs_input')
+    await dispatch(session, 'start_task', { taskId: t.id, comment: 'Use option A', followUp: false })
+    await vi.waitFor(() => expect(launches).toHaveLength(3))
+    expect(launches[2].opts.resumeSessionId).toBe('fake-session')
+    expect(launches[2].opts.guard).toBeDefined()
+    expect(launches[2].opts.guard!.contextFile).not.toBe(launches[1].opts.guard!.contextFile)
+    expect(repo.getTask(t.id).agentGuard).toBe(true)
+    launches[2].finish()
+    await stopped(t.id)
+  })
+
   it('refuses an active unguarded task in the production internal service', async () => {
     const t = task()
     startTask(t.id)
@@ -219,11 +386,114 @@ describe('production guarded task executor and pipeline', () => {
     expect(split.agentGuard).toBe(true)
   })
 
+  it('inherits guard through the real implementation split and launches only isolated children', async () => {
+    useWorkspace()
+    readResult = { structured: { summary: 'Both repositories', question: '', assignments: [assignment('api'), assignment('web')] } }
+    const parent = repo.createTask({ projectId: project.id, title: 'Parent', description: 'Both repositories', skipReview: true })
+    await dispatch(session, 'start_task', { taskId: parent.id, followUp: false })
+    await vi.waitFor(() => expect(launches).toHaveLength(2), { timeout: 5000 })
+    const children = repo.listTasks(project.id).filter((t) => t.parentId === parent.id)
+    expect(children).toHaveLength(2)
+    expect(children.every((t) => t.agentGuard)).toBe(true)
+    expect(readLaunches[0]).toMatchObject({ cwd: project.path, readOnly: true, guard: expect.any(Object) })
+    for (const { opts, finish } of launches) {
+      const child = children.find((t) => t.worktreePath === opts.cwd)!
+      expect(child).toBeDefined()
+      const context = JSON.parse(readFileSync(opts.guard!.contextFile, 'utf8'))
+      expect(context.roots).toEqual([canonicalPath(child.worktreePath!)])
+      expect(checkGuardPath(join(project.path, child.repo!, 'README.md'), context, opts.cwd).allow).toBe(false)
+      finish()
+    }
+    for (const t of [parent, ...children]) await stopped(t.id)
+  })
+
+  it('inherits guard through real planning child creation and protects their first worker', async () => {
+    readResult = { finalText: '# Plan\n<create_tasks>[{"title":"Child","description":"Implement","tier":"light","review":false}]</create_tasks>' }
+    const parent = repo.createTask({ projectId: project.id, title: 'Plan', description: 'Plan and split', mode: 'plan' })
+    await dispatch(session, 'start_task', { taskId: parent.id, followUp: false })
+    await stopped(parent.id)
+    const children = repo.listTasks(project.id).filter((t) => t.parentId === parent.id)
+    expect(children).toHaveLength(1)
+    expect(children[0].agentGuard).toBe(true)
+    startTask(children[0].id)
+    await vi.waitFor(() => expect(launches).toHaveLength(1), { timeout: 3000 })
+    expect(launches[0].opts.guard).toBeDefined()
+    launches[0].finish()
+    await stopped(children[0].id)
+  })
+
+  it.each([
+    [WORKSPACE_TARGET, false], ['new-repository', true]
+  ] as const)('rejects protected assignment %s (newRepo=%s) before worker execution', async (path, newRepo) => {
+    useWorkspace()
+    readResult = { structured: { summary: 'Unsupported target', question: '', assignments: [assignment(path, { newRepo })] } }
+    const t = repo.createTask({ projectId: project.id, title: 'Change', description: 'Work' })
+    await dispatch(session, 'start_task', { taskId: t.id, followUp: false })
+    await stopped(t.id)
+    expect(repo.getTask(t.id)).toMatchObject({ agentGuard: true, runState: 'failed', statusText: expect.stringContaining('workspace and new repositories are not supported') })
+    expect(launches).toHaveLength(0)
+    expect(existsSync(join(project.path, '.git'))).toBe(false)
+    expect(existsSync(join(project.path, 'new-repository'))).toBe(false)
+  })
+
+  it('rejects a directly assigned protected workspace worker before invoking any adapter', async () => {
+    useWorkspace()
+    const t = repo.createTask({ projectId: project.id, title: 'Loose files', description: 'Work', repo: WORKSPACE_TARGET })
+    await dispatch(session, 'start_task', { taskId: t.id, followUp: false })
+    await stopped(t.id)
+    expect(repo.getTask(t.id).runState).toBe('failed')
+    expect(getAdapter).not.toHaveBeenCalled()
+    expect(existsSync(join(project.path, '.git'))).toBe(false)
+  })
+
+  it('rejects a forged main-checkout binding without launching a worker or changing main', async () => {
+    const t = task(), head = git(project.path, 'rev-parse', 'HEAD')
+    repo.updateTask(t.id, { worktreePath: project.path, branch: 'main' })
+    await expect(prepareTaskGuard({ ...repo.getTask(t.id), agentGuard: true, branch: 'aide/forged' }, project.path, 'claude', 'worker', false))
+      .rejects.toThrow('only in its own worktree')
+    await dispatch(session, 'start_task', { taskId: t.id, followUp: false })
+    await stopped(t.id)
+    expect(repo.getTask(t.id).runState).toBe('failed')
+    expect(getAdapter).not.toHaveBeenCalled()
+    expect(git(project.path, 'rev-parse', 'HEAD')).toBe(head)
+    expect(readFileSync(join(project.path, 'README.md'), 'utf8')).toBe('# Base\n')
+  })
+
+  it('retains guard artifacts until the cancelled process actually settles', async () => {
+    delayCancellation = true
+    const t = task()
+    await dispatch(session, 'start_task', { taskId: t.id, followUp: false })
+    await vi.waitFor(() => expect(launches).toHaveLength(1))
+    const file = launches[0].opts.guard!.contextFile
+    cancelTask(t.id)
+    expect(isRunning(t.id)).toBe(true)
+    expect(existsSync(file)).toBe(true)
+    launches[0].finish({ exitCode: null, cancelled: true })
+    await stopped(t.id)
+    expect(existsSync(file)).toBe(false)
+  })
+
+  it('rejects a non-task branch before deterministic conflict merges or commits', async () => {
+    const merge = vi.spyOn(worktrees, 'mergeMainIntoWorktree'), commit = vi.spyOn(worktrees, 'commitAll')
+    const t = task(), path = join(project.path, '.aide', 'worktrees', 'shared')
+    git(project.path, 'worktree', 'add', '-b', 'shared', path)
+    repo.updateTask(t.id, { agentGuard: true, worktreePath: path, branch: 'shared' })
+    startTask(t.id, { resolveConflicts: true })
+    await stopped(t.id)
+    expect(repo.getTask(t.id)).toMatchObject({ runState: 'failed', statusText: expect.stringContaining('aide/ task branch') })
+    expect(merge).not.toHaveBeenCalled()
+    expect(commit).not.toHaveBeenCalled()
+    expect(getAdapter).not.toHaveBeenCalled()
+  })
+
   it('requires an authorization context even for direct internal callers', async () => {
     const t = task()
     await expect(executeGuardedTask({ projectId: project.id, taskId: t.id, operation: 'start' }, () => {})).rejects.toMatchObject({ code: 'forbidden' })
     expect(repo.getTask(t.id).agentGuard).toBe(false)
     expect(isRunning(t.id)).toBe(false)
+    await expect(updateGuardedTask({ projectId: project.id, taskId: t.id, patch: { title: 'Changed' } }, () => {})).rejects.toMatchObject({ code: 'forbidden' })
+    await expect(createGuardedTask({ projectId: project.id, title: 'Created', description: '' }, true, () => {})).rejects.toMatchObject({ code: 'forbidden' })
+    expect(repo.listTasks(project.id)).toHaveLength(1)
   })
 
   it('promotes idle legacy children under their lock when restarting a protected parent', async () => {
@@ -237,6 +507,17 @@ describe('production guarded task executor and pipeline', () => {
     launches[0].finish()
     await stopped(parent.id)
     await stopped(child.id)
+  })
+
+  it('refuses to restart a protected parent with an active unguarded legacy child', async () => {
+    const parent = repo.createTask({ projectId: project.id, title: 'Parent', description: '', agentGuard: true })
+    const child = repo.createTask({ projectId: project.id, parentId: parent.id, title: 'Child', description: '', repo: '.', direct: true, column: 'in_progress' })
+    repo.updateTask(child.id, { agentGuard: false })
+    startTask(child.id)
+    await dispatch(session, 'start_task', { taskId: parent.id, followUp: false })
+    await stopped(parent.id)
+    expect(repo.getTask(parent.id)).toMatchObject({ agentGuard: true, runState: 'failed', statusText: expect.stringContaining('active unguarded child') })
+    expect(repo.getTask(child.id).agentGuard).toBe(false)
   })
 
   it('runs planning read-only and checkpoints before saving the plan document', async () => {
@@ -259,5 +540,30 @@ describe('production guarded task executor and pipeline', () => {
     await stopped(t.id)
     expect(repo.getTask(t.id).runState).toBe('failed')
     expect(existsSync(join(project.path, 'docs'))).toBe(false)
+  })
+
+  it('snapshots the current dirty plan document before replacing it', async () => {
+    const capture = vi.spyOn(checkpoints, 'createCheckpoints')
+    mkdirSync(join(project.path, 'docs'))
+    writeFileSync(join(project.path, 'docs', 'plan.md'), 'Uncommitted user plan\n')
+    const t = repo.createTask({ projectId: project.id, title: 'Plan', description: 'Revise', mode: 'plan' })
+    repo.updateTask(t.id, { documentPath: 'docs/plan.md' })
+    await dispatch(session, 'start_task', { taskId: t.id, followUp: false })
+    await stopped(t.id)
+    const manifest = await capture.mock.results[0].value as checkpoints.CheckpointManifest
+    expect(git(project.path, 'show', `${manifest.repos[0].commit}:docs/plan.md`)).toBe('Uncommitted user plan')
+    expect(readFileSync(join(project.path, 'docs', 'plan.md'), 'utf8')).toBe('Done\n')
+    expect(readLaunches[0]).toMatchObject({ readOnly: true, guard: expect.any(Object) })
+  })
+
+  it('rejects a plan output directory that resolves outside the project', async () => {
+    const outside = join(dir, 'outside')
+    mkdirSync(outside)
+    symlinkSync(outside, join(project.path, 'docs'))
+    const t = repo.createTask({ projectId: project.id, title: 'Plan', description: 'Write', mode: 'plan' })
+    await dispatch(session, 'start_task', { taskId: t.id, followUp: false })
+    await stopped(t.id)
+    expect(repo.getTask(t.id).runState).toBe('failed')
+    expect(existsSync(join(outside, `${new Date().toISOString().slice(0, 10)}-plan.md`))).toBe(false)
   })
 })
