@@ -132,6 +132,9 @@ export function checkGuardCommand(command: string, ctx: GuardContext, cwd: strin
   } catch { return deny('Cannot resolve command paths') }
 }
 
+/** Bash input fields that cannot widen the sandbox (dangerouslyDisableSandbox is accepted only when not true). */
+const BASH_INPUT_KEYS = new Set(['command', 'description', 'timeout', 'run_in_background', 'dangerouslyDisableSandbox'])
+
 /** The hook accepts only the native tools its launch profile has explicitly exposed. */
 export function checkGuardTool(input: unknown, ctx: GuardContext): GuardVerdict {
   try {
@@ -142,6 +145,10 @@ export function checkGuardTool(input: unknown, ctx: GuardContext): GuardVerdict 
     const tool = event.tool_input as Record<string, unknown>
     if (event.tool_name === 'Bash') {
       if (typeof tool.command !== 'string' || tool.dangerouslyDisableSandbox === true) throw Error('Invalid or unsandboxed Bash request')
+      // Fail closed on any other field: auto mode's per-command `allowed_domains` opens sandbox network
+      // hosts for one command (smoke-proven deploy via a project script), and new CLI fields may widen more.
+      const extra = Object.keys(tool).find((key) => !BASH_INPUT_KEYS.has(key))
+      if (extra !== undefined) throw Error(`Bash parameter is not allowed in guarded runs: ${extra.slice(0, 40)}`)
       return checkGuardCommand(tool.command, ctx, event.cwd)
     }
     if (['Edit', 'Write', 'MultiEdit', 'NotebookEdit'].includes(String(event.tool_name))) {

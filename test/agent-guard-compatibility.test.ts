@@ -7,6 +7,8 @@ import {
   detectCliVersion,
   GUARD_UNAVAILABLE_MESSAGE,
   guardCompatibility,
+  guardUnavailableMessage,
+  guardUnavailableReason,
   isVerifiedGuardEntry,
   parseCliVersion,
   requireGuardCompatibility,
@@ -25,7 +27,8 @@ const sampleGuard: AgentGuardSpec = {
   contextFile: '/tmp/aide-guard/context.json',
   script: '/app/out/main/agentGuard.js',
   execPath: '/app/Electron',
-  codexRules: codexRules({ allowGitCommit: false })
+  codexRules: codexRules({ allowGitCommit: false }),
+  sandboxDenyWrite: []
 }
 
 const fullProof = {
@@ -88,7 +91,7 @@ describe('agent guard compatibility admission', () => {
   it('refuses every unverified provider/CLI/profile by default without spawning CLIs or real models', () => {
     const probe = vi.fn(() => '2.1.330 (Claude Code)')
     for (const provider of ['claude', 'codex', 'openrouter', 'gemini', 'cursor'] as const) {
-      for (const profile of ['agent', 'worker']) {
+      for (const profile of ['agent', 'worker', 'read-only', 'chat', 'image']) {
         expect(guardCompatibility(provider, '2.1.330', profile)).toBeNull()
         expect(() => requireGuardCompatibility(provider, '2.1.330', profile)).toThrow(GUARD_UNAVAILABLE_MESSAGE)
         expect(checkRuntimeGuardCompatibility(provider, profile, { probe })).toBeNull()
@@ -96,6 +99,23 @@ describe('agent guard compatibility admission', () => {
       }
     }
     expect(probe).not.toHaveBeenCalled()
+    // Claude is also refused for every profile and version until a smoke run is accepted.
+    for (const profile of ['agent', 'worker', 'read-only', 'chat', 'image', 'title']) {
+      for (const version of ['2.1.329', '2.1.330', '2.1.331', '2.1.330-beta', '2.1', '']) {
+        expect(guardCompatibility('claude', version, profile)).toBeNull()
+        expect(() => requireGuardCompatibility('claude', version, profile)).toThrow(GUARD_UNAVAILABLE_MESSAGE)
+      }
+      expect(checkRuntimeGuardCompatibility('claude', profile, { probe })).toBeNull()
+      expect(() => requireRuntimeGuardCompatibility('claude', profile, { probe })).toThrow(GUARD_UNAVAILABLE_MESSAGE)
+    }
+    // No verified entry exists, so no CLI is ever probed.
+    expect(probe).not.toHaveBeenCalled()
+    expect(checkRuntimeGuardCompatibility('claude', 'agent')).toBeNull()
+  })
+
+  it('keeps the verified profile list empty until the release gate accepts a real smoke run', () => {
+    expect(guardUnavailableReason('claude', '2.1.330')).toBe('Claude Code 2.1.330 is not a verified guarded profile (verified: none); repeat the Agent guard smoke test for this version')
+    expect(guardUnavailableReason('claude', '2.1.331', 'worker')).toContain('(verified: none)')
   })
 
   it('rejects execpolicy-only checks, network-off substitutes, incomplete proofs, and Gemini even with synthetic evidence', () => {
@@ -159,15 +179,38 @@ describe('agent guard compatibility admission', () => {
     expect(() => requireRuntimeGuardCompatibility('claude', 'agent', { probe: failingProbe, profiles: verified })).toThrow(GUARD_UNAVAILABLE_MESSAGE)
   })
 
-  it('parses CLI versions cleanly and never probes Gemini', () => {
+  it('names a concrete unavailability reason per provider and CLI version, starting with the stable message', () => {
+    const verified: GuardCompatibility[] = [
+      { provider: 'claude', cliVersion: '2.1.330', profile: 'agent', evidence: 'smoke:claude-2.1.330-agent', proof: fullProof }
+    ]
+    expect(guardUnavailableReason('claude', '2.1.331', 'agent', verified)).toBe('Claude Code 2.1.331 is not a verified guarded profile (verified: 2.1.330); repeat the Agent guard smoke test for this version')
+    expect(guardUnavailableReason('claude', '2.1.330', 'agent', [])).toContain('(verified: none)')
+    expect(guardUnavailableReason('claude', null, 'agent', verified)).toBe('Claude Code is not installed or its version could not be read')
+    expect(guardUnavailableReason('codex', '0.169.0', 'agent', [])).toBe('Codex rules/sandbox do not stop commands run through project scripts; execution protection not proven')
+    expect(guardUnavailableReason('openrouter', '0.169.0', 'agent', [])).toContain('OpenRouter runs through the Codex CLI')
+    expect(guardUnavailableReason('gemini', null)).toContain('Gemini has no pre-execution guard')
+    expect(guardUnavailableReason('cursor', null)).toContain('Cursor has no verified pre-execution guard')
+    const message = guardUnavailableMessage([
+      { provider: 'claude', cliVersion: '2.1.331' }, { provider: 'codex', cliVersion: null }, { provider: 'claude', cliVersion: '2.1.331' }, { provider: 'gemini', cliVersion: null }
+    ], 'agent', verified)
+    expect(message.startsWith(`${GUARD_UNAVAILABLE_MESSAGE}: claude (CLI 2.1.331): Claude Code 2.1.331 is not a verified`)).toBe(true)
+    expect(message).toContain('; codex (CLI not installed): Codex CLI is not installed')
+    expect(message).toContain('; gemini (CLI not checked): Gemini has no pre-execution guard')
+    expect(message.match(/claude \(CLI/g)).toHaveLength(1)
+    expect(guardUnavailableMessage([])).toBe(GUARD_UNAVAILABLE_MESSAGE)
+  })
+
+  it('parses CLI versions cleanly and never probes Gemini or Cursor', () => {
     expect(parseCliVersion('claude', '2.1.330 (Claude Code)')).toBe('2.1.330')
     expect(parseCliVersion('codex', 'codex-cli 0.169.0')).toBe('0.169.0')
     expect(parseCliVersion('openrouter', 'codex-cli 0.169.0-beta.1')).toBe('0.169.0-beta.1')
     expect(parseCliVersion('gemini', 'agy 1.5.13')).toBeNull()
+    expect(parseCliVersion('cursor', 'cursor 1.2.3')).toBeNull()
     expect(parseCliVersion('claude', 'unknown output')).toBeNull()
 
     const probe = vi.fn(() => 'codex-cli 0.169.0')
     expect(detectCliVersion('gemini', probe)).toBeNull()
+    expect(detectCliVersion('cursor', probe)).toBeNull()
     expect(probe).not.toHaveBeenCalled()
     expect(detectCliVersion('openrouter', probe)).toBe('0.169.0')
     expect(probe).toHaveBeenCalledWith('codex', ['--version'])

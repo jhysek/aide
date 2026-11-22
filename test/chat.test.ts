@@ -10,7 +10,7 @@ vi.mock('../src/main/events', () => ({ emit: { taskChanged: vi.fn(), chatChanged
 vi.mock('../src/main/orchestration/context', async (orig) => ({ ...await orig<typeof import('../src/main/orchestration/context')>(), loadProjectContext: vi.fn(), projectInstructions: vi.fn(() => 'Project instructions') }))
 vi.mock('../src/main/orchestration/pipeline', () => ({ startTask: vi.fn(), isRunning: vi.fn(() => false), isGuardedTaskRunning: vi.fn(() => false) }))
 vi.mock('../src/main/chat/checkpoint', () => ({ createCheckpoints: vi.fn(), diffSinceCheckpoint: vi.fn(), restoreCheckpoint: vi.fn() }))
-vi.mock('../src/main/agentGuard/compatibility', () => ({ checkRuntimeGuardCompatibility: vi.fn(), GUARD_UNAVAILABLE_MESSAGE: 'Agent guard unavailable for this provider/CLI version' }))
+vi.mock('../src/main/agentGuard/compatibility', async (orig) => ({ ...await orig<typeof import('../src/main/agentGuard/compatibility')>(), checkRuntimeGuardCompatibility: vi.fn(), detectCliVersion: vi.fn(() => null) }))
 vi.mock('../src/main/agentGuard/script', () => ({ agentGuardScript: vi.fn() }))
 vi.mock('../src/main/agentGuard/setup', () => ({ prepareGuard: vi.fn() }))
 vi.mock('../src/main/agentTools/script', async (orig) => ({ ...await orig<typeof import('../src/main/agentTools/script')>(), agentToolsScript: vi.fn() }))
@@ -84,7 +84,7 @@ beforeEach(() => {
   vi.mocked(agentToolsScript).mockReturnValue(null)
   vi.mocked(agentGuardScript).mockReturnValue(null)
   guardCleanup = vi.fn()
-  vi.mocked(prepareGuard).mockReset().mockReturnValue({ contextFile: '/private/guard.json', script: '/private/guard.js', execPath: process.execPath, codexRules: 'deny', cleanup: guardCleanup })
+  vi.mocked(prepareGuard).mockReset().mockReturnValue({ contextFile: '/private/guard.json', script: '/private/guard.js', execPath: process.execPath, codexRules: 'deny', sandboxDenyWrite: [], cleanup: guardCleanup })
   manifest = {
     coverage: { roots: [project.path], repos: [], forbiddenRoots: ['/private'], uncoveredPaths: [], looseSnapshot: true },
     checkpoints: [{ id: 'checkpoint', expiresAt: Date.now() + 60_000 }], warnings: []

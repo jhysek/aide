@@ -8,7 +8,7 @@ import * as compatibility from '../src/main/agentGuard/compatibility'
 import * as script from '../src/main/agentGuard/script'
 import { checkGuardCommand, checkGuardPath, checkGuardTool, GUARD_INPUT_LIMIT, validateGuardContext } from '../src/main/agentGuard/paths'
 import { hookOutput, runHook } from '../src/main/agentGuard/hook'
-import { prepareGuard } from '../src/main/agentGuard/setup'
+import { gitMetadataDirs, prepareGuard } from '../src/main/agentGuard/setup'
 import { canonicalPath } from '../src/main/git/paths'
 
 let dir: string, root: string, repo: string, outside: string, contextFile: string, ctx: GuardContext
@@ -238,6 +238,16 @@ describe('Claude hook protocol', () => {
     }
   })
 
+  it('denies Bash fields that could widen the sandbox, such as per-command allowed_domains', () => {
+    for (const extra of [{ allowed_domains: ['localhost:8080'] }, { allowed_domains: [] }, { allowedDomains: ['example.com'] }, { sandbox: false }]) {
+      const verdict = output(runHook(contextFile, JSON.stringify(event('Bash', { command: 'git status', ...extra }))))
+      expect(verdict.permissionDecision).toBe('deny')
+      expect(verdict.permissionDecisionReason).toContain('Bash parameter is not allowed in guarded runs')
+    }
+    const plain = { command: 'git status', description: 'Show status', timeout: 1000, run_in_background: false, dangerouslyDisableSandbox: false }
+    expect(runHook(contextFile, JSON.stringify(event('Bash', plain)))).toBe('')
+  })
+
   it('protects its own context and explicit private settings, including shell access', () => {
     ctx.roots = [dir]; ctx.looseSnapshot = true; writeContext()
     expect(output(runHook(contextFile, JSON.stringify(event('Write', { file_path: contextFile })))).permissionDecision).toBe('deny')
@@ -283,9 +293,32 @@ describe('private setup and compatibility admission', () => {
       expect(prepared.script).toBe(artifact)
       expect(prepared.execPath).toBe(process.execPath)
       expect(prepared.codexRules).toContain('decision="forbidden"')
+      expect(prepared.sandboxDenyWrite).toEqual([canonicalPath(join(repo, '.git'))])
     } finally { prepared.cleanup(); prepared.cleanup() }
     expect(existsSync(dirname(prepared.contextFile))).toBe(false)
     expect(existsSync(artifact)).toBe(true)
+  })
+})
+
+describe('sandbox git metadata protection', () => {
+  it('denies sandboxed writes to a checkout .git and to a worktree git dir plus its shared common dir', () => {
+    vi.spyOn(script, 'agentGuardScript').mockReturnValue(join(dir, 'guard.js'))
+    writeFileSync(join(dir, 'guard.js'), '// built artifact fixture')
+    vi.spyOn(compatibility, 'requireGuardCompatibility').mockImplementation(() => {})
+    git(repo, 'config', 'user.email', 'test@example.com'); git(repo, 'config', 'user.name', 'Test')
+    git(repo, 'commit', '-qm', 'Initial')
+    const wt = join(root, '.aide', 'worktrees', 'task')
+    git(repo, 'worktree', 'add', '-q', '-b', 'aide/task', wt)
+    const common = canonicalPath(join(repo, '.git'))
+    const prepared = prepareGuard({ provider: 'claude', cliVersion: 'test', profile: 'worker', context: { ...ctx, roots: [wt], repos: [wt], allowGitCommit: true } })
+    try {
+      // Worker commits are hook-allowed but never sandbox-writable: aIDE commits the worktree itself.
+      expect(prepared.sandboxDenyWrite).toEqual([canonicalPath(join(common, 'worktrees', 'task')), common])
+    } finally { prepared.cleanup() }
+    const plain = mkdtempSync(join(dir, 'plain-'))
+    expect(gitMetadataDirs(plain)).toEqual([])
+    writeFileSync(join(plain, '.git'), 'not a gitdir pointer')
+    expect(() => gitMetadataDirs(plain)).toThrow('Unreadable git metadata')
   })
 })
 

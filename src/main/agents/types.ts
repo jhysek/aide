@@ -9,6 +9,9 @@ export interface AgentGuardSpec {
   script: string
   execPath: string
   codexRules: string
+  /** Canonical git metadata directories that sandboxed shell commands must never write
+   * (smoke-proven gap: project scripts could otherwise commit or move refs through .git). */
+  sandboxDenyWrite: string[]
 }
 
 export interface AdapterCapabilities {

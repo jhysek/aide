@@ -186,6 +186,7 @@ describe('guarded agent launch profiles and adapters', () => {
     script: '/tmp/app dir/agentGuard;v1.js',
     execPath: '/Applications/aIDE App/Electron',
     codexRules: codexRules({ allowGitCommit: false }),
+    sandboxDenyWrite: ['/tmp/aide guard/project/.git'],
     ...overrides
   })
 
@@ -284,7 +285,9 @@ describe('guarded agent launch profiles and adapters', () => {
       enabled: true,
       allowUnsandboxedCommands: false,
       failIfUnavailable: true,
-      excludedCommands: []
+      excludedCommands: [],
+      filesystem: { denyWrite: ['/tmp/aide guard/project/.git'] },
+      network: { allowedDomains: ['registry.npmjs.org'], strictAllowlist: true, allowLocalBinding: false }
     })
     const writeHook = settingsJson.hooks.PreToolUse.find((h: any) => h.matcher === 'Bash|Edit|Write|MultiEdit|NotebookEdit')
     expect(writeHook).toBeDefined()

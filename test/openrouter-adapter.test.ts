@@ -231,7 +231,8 @@ describe('Codex-backed OpenRouter adapter', () => {
       contextFile: '/tmp/guard/context.json',
       script: '/app/out/main/agentGuard.js',
       execPath: '/app/Electron',
-      codexRules: codexRules({ allowGitCommit: false })
+      codexRules: codexRules({ allowGitCommit: false }),
+      sandboxDenyWrite: []
     }
     const result = await openrouterAdapter.run({ ...opts, profile: 'agent', readOnly: false, guard }, () => {}).result
     expect(result.isError).toBe(true)
@@ -261,7 +262,8 @@ describe('Codex-backed OpenRouter adapter', () => {
       contextFile: '/tmp/guard/context.json',
       script: '/app/out/main/agentGuard.js',
       execPath: '/app/Electron',
-      codexRules: codexRules({ allowGitCommit: false })
+      codexRules: codexRules({ allowGitCommit: false }),
+      sandboxDenyWrite: []
     }
 
     try {

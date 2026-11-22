@@ -23,7 +23,7 @@ import { createCheckpoints, diffSinceCheckpoint, restoreCheckpoint, type Checkpo
 import { withChatProjectLock } from './approvals'
 import { prepareGuard } from '../agentGuard/setup'
 import { agentGuardScript } from '../agentGuard/script'
-import { checkRuntimeGuardCompatibility, GUARD_UNAVAILABLE_MESSAGE } from '../agentGuard/compatibility'
+import { checkRuntimeGuardCompatibility, detectCliVersion, guardUnavailableMessage } from '../agentGuard/compatibility'
 import { AgentToolsBridge } from '../agentTools/bridge'
 import { createAgentToolActions } from '../agentTools/actions'
 import { agentToolsScript, prepareAgentToolsContext } from '../agentTools/script'
@@ -126,7 +126,9 @@ function activityForEvent(event: AgentEvent): Omit<ChatActivity, 'ts'> | null {
   switch (event.type) {
     case 'tool':
       if (event.name === 'StructuredOutput' || event.name === 'finish') return null
-      return { kind: 'tool', text: `${event.name}${event.input ? `: ${event.input.slice(0, 400)}` : ''}` }
+      // Activity is persisted and streamed remotely. Tool arguments and provider-supplied names
+      // can contain guard paths, bridge tokens or checkpoint identities, including on denied calls.
+      return { kind: 'tool', text: 'Using a tool…' }
     case 'tool_result': return { kind: event.isError ? 'error' : 'progress', text: event.isError ? 'Tool reported an error' : 'Tool finished' }
     case 'session': return { kind: 'progress', text: 'Reading project context…' }
     case 'thinking': case 'text': return { kind: 'progress', text: 'Preparing reply…' }
@@ -166,13 +168,19 @@ async function execute(project: Project, turn: ActiveTurn): Promise<void> {
     let agentScript: string | null = null
     if (turn.mode === 'agent') {
       authorize()
+      const candidates = chain
       chain = chain.filter((agent) => {
         const compatibility = agent.provider !== 'gemini' && agent.provider !== 'cursor' && checkRuntimeGuardCompatibility(agent.provider, 'agent')
         if (!compatibility) return false
         compatibilities.set(agent, compatibility)
         return true
       })
-      if (!chain.length) throw new Error(GUARD_UNAVAILABLE_MESSAGE)
+      // Never fall back to an unguarded adapter; name each refused provider, its CLI version and why.
+      if (!chain.length) {
+        throw new Error(guardUnavailableMessage(candidates.map((agent) => ({
+          provider: agent.provider, cliVersion: agent.provider === 'gemini' ? null : detectCliVersion(agent.provider)
+        }))))
+      }
       agentScript = agentToolsScript()
       if (!agentScript || !isFile(agentScript) || !agentGuardScript()) throw new Error('Agent guard or aide_agent artifact is missing; build the application first.')
       turn.checkpoint = await createCheckpoints(project)

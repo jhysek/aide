@@ -58,6 +58,10 @@ function validateClaudeGuard(guard: AgentGuardSpec): void {
       throw Error(`Invalid Claude agent guard ${field}`)
     }
   }
+  if (!Array.isArray(guard.sandboxDenyWrite) || guard.sandboxDenyWrite.some((path) =>
+    typeof path !== 'string' || !path.trim() || !isAbsolute(path) || path.includes('\0'))) {
+    throw Error('Invalid Claude agent guard sandboxDenyWrite')
+  }
 }
 
 function claudeGuardSettings(guard: AgentGuardSpec): { file: string; cleanup: () => void } {
@@ -78,7 +82,12 @@ function claudeGuardSettings(guard: AgentGuardSpec): { file: string; cleanup: ()
         enabled: true,
         allowUnsandboxedCommands: false,
         failIfUnavailable: true,
-        excludedCommands: []
+        excludedCommands: [],
+        // Bash may otherwise write the cwd's .git and a worktree's shared .git (smoke-proven).
+        filesystem: { denyWrite: [...guard.sandboxDenyWrite] },
+        // Lock domain expansion while retaining package downloads. An empty allowlist would only
+        // prove network-off isolation, which does not qualify for the Agent release gate.
+        network: { allowedDomains: ['registry.npmjs.org'], strictAllowlist: true, allowLocalBinding: false }
       },
       hooks: {
         PreToolUse: [

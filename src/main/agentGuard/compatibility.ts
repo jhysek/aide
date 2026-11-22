@@ -29,7 +29,13 @@ export interface GuardCompatibility {
   proof?: GuardExecutionProof
 }
 
-// Deliberately empty: parser/execpolicy checks and network-off fallbacks do not prove protection during execution.
+/**
+ * Only exact CLI versions proven by the real execution smoke test (test/agent-guard-cli-smoke.test.ts,
+ * AIDE_AGENT_CLI_SMOKE=1). Empty until the release-gate review accepts a fully passing run; a CLI
+ * update disables Agent mode until the smoke test passes again for the new version.
+ * Parser/execpolicy checks and network-off fallbacks never qualify, so Codex, OpenRouter and Gemini
+ * stay absent. The chat turn uses 'agent'; its guarded tasks use 'worker' and 'read-only' (taskGuard.ts).
+ */
 const VERIFIED_PROFILES: readonly GuardCompatibility[] = Object.freeze([])
 
 export function isVerifiedGuardEntry(entry: GuardCompatibility): boolean {
@@ -88,7 +94,10 @@ export type CliVersionProbe = (cmd: string, args: string[]) => string
 const defaultProbe: CliVersionProbe = (cmd, args) =>
   execFileSync(cmd, args, { encoding: 'utf8', timeout: 3_000, env: agentEnv(), stdio: ['ignore', 'pipe', 'pipe'] })
 
-export function detectCliVersion(provider: Provider, probe: CliVersionProbe = defaultProbe): string | null {
+/** The default suite replaces this so admission never depends on a locally installed CLI (test/setup.ts). */
+export const cliVersionProbe: { current: CliVersionProbe } = { current: defaultProbe }
+
+export function detectCliVersion(provider: Provider, probe: CliVersionProbe = cliVersionProbe.current): string | null {
   if (provider === 'gemini' || provider === 'cursor') return null
   const cmd = provider === 'claude' ? 'claude' : 'codex'
   try {
@@ -112,6 +121,42 @@ export function checkRuntimeGuardCompatibility(
   const cliVersion = detectCliVersion(provider, opts?.probe)
   if (!cliVersion) return null
   return guardCompatibility(provider, cliVersion, prof, profiles)
+}
+
+const CLI_NAMES: Record<Provider, string> = { claude: 'Claude Code', codex: 'Codex CLI', openrouter: 'Codex CLI (OpenRouter)', gemini: 'Gemini CLI', cursor: 'Cursor CLI' }
+
+/** A concrete, user-visible reason why a provider cannot run a guarded Agent turn. */
+export function guardUnavailableReason(
+  provider: Provider,
+  cliVersion: string | null,
+  profile = 'agent',
+  profiles: readonly GuardCompatibility[] = VERIFIED_PROFILES
+): string {
+  if (provider === 'gemini') return 'Gemini has no pre-execution guard; it is never used for writing Agent runs'
+  if (provider === 'cursor') return 'Cursor has no verified pre-execution guard; it is never used for writing Agent runs'
+  const name = CLI_NAMES[provider]
+  if (!cliVersion) return `${name} is not installed or its version could not be read`
+  const verified = profiles
+    .filter((entry) => entry.provider === provider && entry.profile === profile && isVerifiedGuardEntry(entry))
+    .map((entry) => entry.cliVersion)
+  if (verified.includes(cliVersion)) return `${name} ${cliVersion} is verified, but the guarded run could not be prepared`
+  if (provider === 'claude' || verified.length) {
+    return `${name} ${cliVersion} is not a verified guarded profile (verified: ${verified.join(', ') || 'none'}); repeat the Agent guard smoke test for this version`
+  }
+  const via = provider === 'openrouter' ? 'OpenRouter runs through the Codex CLI, whose ' : 'Codex '
+  return `${via}rules/sandbox do not stop commands run through project scripts; execution protection not proven`
+}
+
+/** Starts with GUARD_UNAVAILABLE_MESSAGE so existing substring checks keep matching. */
+export function guardUnavailableMessage(
+  entries: readonly { provider: Provider; cliVersion: string | null }[],
+  profile = 'agent',
+  profiles: readonly GuardCompatibility[] = VERIFIED_PROFILES
+): string {
+  const seen = new Set<Provider>()
+  const details = entries.filter((entry) => !seen.has(entry.provider) && seen.add(entry.provider)).map(({ provider, cliVersion }) =>
+    `${provider} (CLI ${provider === 'gemini' || provider === 'cursor' ? 'not checked' : cliVersion ?? 'not installed'}): ${guardUnavailableReason(provider, cliVersion, profile, profiles)}`)
+  return details.length ? `${GUARD_UNAVAILABLE_MESSAGE}: ${details.join('; ')}` : GUARD_UNAVAILABLE_MESSAGE
 }
 
 export function requireRuntimeGuardCompatibility(
