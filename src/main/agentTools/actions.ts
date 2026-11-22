@@ -81,7 +81,7 @@ export function createAgentToolActions(deps: AgentActionDependencies): AgentTool
       if (options.followUp) {
         authorize()
         assertTaskInProject(taskId, session.projectId)
-        const schedule = enqueueTaskFollowUp(session.projectId, options.followUpPrompt ?? DEFAULT_TASK_FOLLOW_UP, result, { depth: followUpDepth(session) })
+        const schedule = enqueueTaskFollowUp(session.projectId, options.followUpPrompt ?? DEFAULT_TASK_FOLLOW_UP, result, { depth: followUpDepth(session), parentMessageId: session.messageId })
         ids.scheduleId = followUpScheduleId = schedule.id
       }
       return { taskId, runState: result.runState, ...(followUpScheduleId ? { followUpScheduleId } : {}) }
@@ -98,7 +98,7 @@ export function createAgentToolActions(deps: AgentActionDependencies): AgentTool
       validate()
       const task = assertTaskInProject(taskId, session.projectId)
       const result = await executeGuardedTask({
-        projectId: session.projectId, taskId,
+        projectId: session.projectId, taskId, messageId: session.messageId,
         operation: task.runState === 'needs_input' ? 'requestChanges' : steering ? 'steer' : options.comment ? 'requestChanges' : 'start', comment: options.comment
       }, validate)
       if (result.taskId !== taskId) throw new AgentToolError('internal', 'Protected executor returned a different task')
@@ -188,7 +188,7 @@ export function createAgentToolActions(deps: AgentActionDependencies): AgentTool
         case 'schedule_follow_up': {
           const a = inputSchemas.schedule_follow_up.parse(input)
           const runAt = Date.now() + a.inMinutes * 60_000
-          const schedule = enqueueFollowUp(session.projectId, a.prompt, { depth: followUpDepth(session), at: runAt })
+          const schedule = enqueueFollowUp(session.projectId, a.prompt, { depth: followUpDepth(session), at: runAt, parentMessageId: session.messageId })
           ids.scheduleId = schedule.id
           return { scheduleId: schedule.id, runAt }
         }

@@ -1,5 +1,5 @@
 import type { RemoteResponse } from './protocol'
-import { operationContext } from '../services/operationContext'
+import { authorizeOperation, operationContext } from '../services/operationContext'
 import { ServiceError } from '../services/errors'
 import { deviceScope, requireDevice } from './devices'
 import { executeCommand } from './commands'
@@ -14,6 +14,7 @@ const envelope = v.object({ deviceId: v.id, requestId: v.optional(v.id), command
  */
 export async function dispatch(request: unknown): Promise<RemoteResponse> {
   try {
+    authorizeOperation()
     const req = envelope(request)
     // Authenticate before revealing operation availability; control need not imply read.
     requireDevice(req.deviceId)
@@ -24,6 +25,7 @@ export async function dispatch(request: unknown): Promise<RemoteResponse> {
     if (op.kind === 'mutation' && !req.commandId) v.invalid('A mutation requires commandId.')
     op.authorize(params, { device })
     const run = () => {
+      authorizeOperation()
       // A queued command may outlive revocation or project removal.
       const current = requireDevice(req.deviceId, op.permission)
       op.authorize(params, { device: current })

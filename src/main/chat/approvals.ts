@@ -18,7 +18,7 @@ import { withRepositoryLock } from '../services/taskLock'
 import { chatHistory } from './service'
 import { activateSchedule } from './schedules'
 import { outputTail, runProjectShell } from './shell'
-import { authorizeOperation } from '../services/operationContext'
+import { authorizeOperation, operationsStopping } from '../services/operationContext'
 
 const nonempty = (max: number) => z.string().min(1).max(max).refine((s) => !!s.trim())
 const id = nonempty(200)
@@ -283,7 +283,7 @@ function finishApproval(id: string, from: ChatApprovalStatus, status: 'succeeded
     const existingFollowUp = tx.select().from(schema.chatSchedules).where(and(
       eq(schema.chatSchedules.approvalId, id), eq(schema.chatSchedules.purpose, 'follow_up')
     )).all().some((schedule) => schedule.spec.kind === 'once')
-    if (approval.continueAfter && !existingFollowUp) {
+    if (!operationsStopping() && approval.continueAfter && !existingFollowUp) {
       const now = Date.now()
       followUp = tx.insert(schema.chatSchedules).values({
         id: randomUUID(), projectId: approval.projectId, purpose: 'follow_up', title: 'Follow-up',
@@ -292,6 +292,7 @@ function finishApproval(id: string, from: ChatApprovalStatus, status: 'succeeded
         status: repo.getProject(approval.projectId).settings.chatMode === 'agent' ? 'active' : 'paused',
         nextRunAt: now, createdAt: now, updatedAt: now, revision: 0
       }).returning().get()
+      if (followUp) repo.inheritChatFailureContext(approval.messageId, followUp.id, tx)
     }
     return approval
   })
@@ -301,6 +302,7 @@ function finishApproval(id: string, from: ChatApprovalStatus, status: 'succeeded
 }
 
 export function approve(id: string): ChatApproval {
+  authorizeOperation()
   const approval = repo.getChatApproval(id)
   if (!approval) throw new Error('Approval not found')
   if (approval.status === 'pending' && approval.expiresAt <= Date.now()) {
@@ -326,6 +328,7 @@ export function reject(id: string): ChatApproval {
 
 async function executeApproval(approval: ChatApproval): Promise<void> {
   for (;;) {
+    if (operationsStopping()) return
     if (repo.getChatApproval(approval.id)?.status !== 'approved') return
     if (chatHistory(approval.projectId).activeMessageId) {
       await new Promise((resolve) => setTimeout(resolve, 25))
@@ -335,10 +338,12 @@ async function executeApproval(approval: ChatApproval): Promise<void> {
       if (repo.getChatApproval(approval.id)?.status !== 'approved') return true
       let started = false
       const validate = async () => {
+        authorizeOperation()
         if (repo.getChatApproval(approval.id)?.status !== 'approved') throw new StaleApproval('Approval is no longer approved')
         if (chatHistory(approval.projectId).activeMessageId) throw new ChatConflict()
         let current: Awaited<ReturnType<typeof describeAction>>
         try { current = await describeAction(approval.projectId, approval.action) } catch (error) { throw new StaleApproval(errorText(error)) }
+        authorizeOperation()
         if (current.fingerprint !== repo.getChatApprovalFingerprint(approval.id)) throw new StaleApproval('The approved state changed. Request a new approval.')
         if (chatHistory(approval.projectId).activeMessageId) throw new ChatConflict()
         started = !!repo.transitionChatApproval(approval.id, 'approved', 'running')
@@ -355,6 +360,7 @@ async function executeApproval(approval: ChatApproval): Promise<void> {
           const cwd = commandCwd(approval.projectId, action.cwd)
           result = await withRepositoryLock(cwd, async () => {
             await validate()
+            authorizeOperation()
             return runProjectShell(repo.getProject(approval.projectId).path, cwd, action.command, action.timeoutSec)
           })
         } else {

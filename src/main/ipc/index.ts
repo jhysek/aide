@@ -16,13 +16,14 @@ import { models, usage } from '../services/system'
 import { getKeepAwake, setKeepAwake as setKeepAwakeService } from '../power/keepAwake'
 import { ensureTerminal, killTerminal, resizeTerminal, writeTerminal } from '../terminal/ptyManager'
 import { registerWindowSink } from './windowSink'
+import { authorizeOperation } from '../services/operationContext'
 import { addAccount, listAccounts, loginAccount, onSubscriptionsChanged, removeAccount, renameAccount, setActiveAccount } from '../subscriptions/service'
 import { getGlobalRoleDefaults, getGlobalWorkers, getMigratedOpenRouterModels, onRoleDefaultsChanged, onWorkersChanged, setGlobalRoleDefaults, setGlobalWorkers } from '../agents/workers'
 
 export function registerIpc(): void {
   registerWindowSink()
   const handle = (channel: string, fn: (...args: any[]) => unknown) =>
-    ipcMain.handle(channel, (_e, ...args) => fn(...args))
+    ipcMain.handle(channel, (_e, ...args) => { authorizeOperation(); return fn(...args) })
   // Desktop-only handlers and notifications. They never enter remote operations/events.
   handle(IPC.openrouterConnection, connection)
   handle(IPC.openrouterSaveKey, (input) => { const view = saveKey(input); void refreshCatalog(true); return view })

@@ -3,6 +3,7 @@ import type { TaskStartResult } from '@shared/remote'
 import { MAX_FOLLOW_UP_DEPTH, MAX_SCHEDULES_PER_PROJECT } from '@shared/agentTools'
 import { computeNextRun, validateScheduleSpec, type PublicChatScheduleSpec } from '@shared/chatSchedule'
 import * as repo from '../repo'
+import { authorizeOperation } from '../services/operationContext'
 
 export interface ScheduleInput {
   title: string
@@ -129,12 +130,14 @@ export function prepareRunNow(projectId: string, id: string) {
 
 export type FollowUpOptions = {
   approvalId?: string
+  parentMessageId?: string
   depth: number
   /** Omit for an immediately due continuation. */
   at?: number
 } & ({ taskId: string; startedAt: number } | { taskId?: undefined; startedAt?: never })
 
 export function enqueueFollowUp(projectId: string, prompt: string, options: FollowUpOptions): ChatSchedule {
+  authorizeOperation()
   const project = repo.getProject(projectId)
   prompt = text(prompt, 'Prompt', 8000)
   if (!Number.isInteger(options.depth) || options.depth < 0 || options.depth > MAX_FOLLOW_UP_DEPTH) {
@@ -158,14 +161,14 @@ export function enqueueFollowUp(projectId: string, prompt: string, options: Foll
   return repo.createChatSchedule({
     projectId, title: spec.kind === 'onTaskSettled' ? 'Review task outcome' : 'Follow-up', prompt, spec,
     purpose: 'follow_up', createdBy: 'system', mode: 'agent', depth: options.depth,
-    approvalId: options.approvalId ?? null,
+    approvalId: options.approvalId ?? null, parentMessageId: options.parentMessageId,
     status: project.settings.chatMode === 'agent' ? 'active' : 'paused',
     nextRunAt: spec.kind === 'once' ? spec.at : null
   })
 }
 
 /** Preserve the pipeline registration timestamp, even if storing the plan happens later. */
-export function enqueueTaskFollowUp(projectId: string, prompt: string, start: TaskStartResult, options: Pick<FollowUpOptions, 'approvalId' | 'depth'>): ChatSchedule {
+export function enqueueTaskFollowUp(projectId: string, prompt: string, start: TaskStartResult, options: Pick<FollowUpOptions, 'approvalId' | 'depth' | 'parentMessageId'>): ChatSchedule {
   return enqueueFollowUp(projectId, prompt, { ...options, taskId: start.taskId, startedAt: start.startedAt })
 }
 

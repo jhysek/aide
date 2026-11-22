@@ -385,9 +385,30 @@ export interface StartChatTurnMeta {
   depth?: number
   triggerKey?: string
   triggerTaskIds?: string[]
+  watchFailureKey?: string
 }
 
 type ChatRow = typeof chatMessages.$inferSelect
+
+/** Private failure identities survive history clearing and continuation registration. */
+function failureContext(kind: 'message' | 'schedule', id: string, db: DbOrTx): string[] {
+  return (db.select().from(schema.appSettings).where(eq(schema.appSettings.key, `chat:failureContext:${kind}:${id}`)).get()?.value as string[] | undefined) ?? []
+}
+
+export function getChatFailureContext(messageId: string): string[] {
+  return failureContext('message', messageId, getDb())
+}
+
+export function saveChatFailureContext(kind: 'message' | 'schedule', id: string, keys: string[], db: DbOrTx = getDb()): void {
+  if (!keys.length) return
+  const key = `chat:failureContext:${kind}:${id}`
+  const value = [...new Set(keys)]
+  db.insert(schema.appSettings).values({ key, value }).onConflictDoUpdate({ target: schema.appSettings.key, set: { value } }).run()
+}
+
+export function inheritChatFailureContext(messageId: string, scheduleId: string, db: DbOrTx = getDb()): void {
+  saveChatFailureContext('schedule', scheduleId, failureContext('message', messageId, db), db)
+}
 
 /** Deliberately enumerate public fields: checkpoint metadata never crosses transports. */
 function chatMessage(row: ChatRow): ChatMessage {
@@ -448,6 +469,11 @@ export function recordChatTurn(projectId: string, content: string, agent: AgentC
         eq(chatAutonomousRuns.projectId, projectId), eq(chatAutonomousRuns.triggerKey, meta.triggerKey)
       )).get()
       if (duplicate) throw new AutonomousReservationError('duplicate')
+      if (meta.watchFailureKey) {
+        const key = `chat:watchFailure:${projectId}:${meta.watchFailureKey}`
+        if (tx.select().from(schema.appSettings).where(eq(schema.appSettings.key, key)).get()) throw new AutonomousReservationError('duplicate failure')
+        tx.insert(schema.appSettings).values({ key, value: now }).run()
+      }
       const budget = autonomousBudget(projectId, now, tx)
       if (budget.turns >= MAX_AUTONOMOUS_TURNS_PER_DAY || (meta.source === 'watch' && (
         budget.watchTurns >= WATCH_TURNS_PER_HOUR || (meta.triggerTaskIds ?? []).some((id) =>
@@ -457,6 +483,10 @@ export function recordChatTurn(projectId: string, content: string, agent: AgentC
         id: nanoid(16), projectId, messageId: messages[1].id, source: meta.source,
         triggerKey: meta.triggerKey, taskIds: [...new Set(meta.triggerTaskIds ?? [])], createdAt: now
       }).run()
+    }
+    if (meta?.source !== 'user') {
+      const inherited = meta?.scheduleId ? failureContext('schedule', meta.scheduleId, tx) : []
+      saveChatFailureContext('message', messages[1].id, [...inherited, ...(meta?.watchFailureKey ? [meta.watchFailureKey] : [])], tx)
     }
     tx.insert(chatMessages).values(messages).run()
     return messages.map(chatMessage)
@@ -548,7 +578,7 @@ export function markChatTurnUndone(messageId: string, timestamp: number): ChatMe
 }
 
 export type NewChatSchedule = Pick<ChatSchedule, 'projectId' | 'title' | 'prompt' | 'spec'> &
-  Partial<Omit<ChatSchedule, 'id' | 'projectId' | 'title' | 'prompt' | 'spec' | 'createdAt' | 'updatedAt' | 'revision'>>
+  Partial<Omit<ChatSchedule, 'id' | 'projectId' | 'title' | 'prompt' | 'spec' | 'createdAt' | 'updatedAt' | 'revision'>> & { parentMessageId?: string }
 export type ChatSchedulePatch = Partial<Omit<ChatSchedule, 'id' | 'projectId' | 'createdAt' | 'updatedAt' | 'revision'>>
 
 export function listChatSchedules(projectId: string): ChatSchedule[] {
@@ -561,14 +591,18 @@ export function getChatSchedule(id: string): ChatSchedule | undefined {
 
 export function createChatSchedule(input: NewChatSchedule): ChatSchedule {
   const now = Date.now()
-  const row = getDb().insert(chatSchedules).values({
-    id: nanoid(16), projectId: input.projectId, title: input.title, prompt: input.prompt, spec: input.spec,
-    purpose: input.purpose ?? 'recurring', mode: input.mode ?? 'consult', status: input.status ?? 'active',
-    createdBy: input.createdBy ?? 'user', depth: input.depth ?? 0, approvalId: input.approvalId ?? null,
-    nextRunAt: input.nextRunAt ?? null, lastRunAt: input.lastRunAt ?? null,
-    lastMessageId: input.lastMessageId ?? null, lastStatus: input.lastStatus ?? null,
-    createdAt: now, updatedAt: now, revision: 0
-  }).returning().get()!
+  const row = getDb().transaction((tx) => {
+    const schedule = tx.insert(chatSchedules).values({
+      id: nanoid(16), projectId: input.projectId, title: input.title, prompt: input.prompt, spec: input.spec,
+      purpose: input.purpose ?? 'recurring', mode: input.mode ?? 'consult', status: input.status ?? 'active',
+      createdBy: input.createdBy ?? 'user', depth: input.depth ?? 0, approvalId: input.approvalId ?? null,
+      nextRunAt: input.nextRunAt ?? null, lastRunAt: input.lastRunAt ?? null,
+      lastMessageId: input.lastMessageId ?? null, lastStatus: input.lastStatus ?? null,
+      createdAt: now, updatedAt: now, revision: 0
+    }).returning().get()!
+    if (input.parentMessageId) inheritChatFailureContext(input.parentMessageId, schedule.id, tx)
+    return schedule
+  })
   emit.chatScheduleChanged(row)
   return row
 }
@@ -702,6 +736,11 @@ export function getChatAutonomousBudget(projectId: string, now = Date.now()): Ch
   return autonomousBudget(projectId, now, getDb())
 }
 
+export function hasChatAutonomousTrigger(projectId: string, triggerKey: string): boolean {
+  return !!getDb().select({ id: chatAutonomousRuns.id }).from(chatAutonomousRuns)
+    .where(and(eq(chatAutonomousRuns.projectId, projectId), eq(chatAutonomousRuns.triggerKey, triggerKey))).get()
+}
+
 class AutonomousReservationError extends Error {}
 
 /** A refusal leaves no messages, budget entry or schedule advancement behind. */
@@ -719,7 +758,12 @@ export function reserveAutonomousChatTurn(projectId: string, content: string, ag
           .returning().get()
         if (!changed) throw new AutonomousReservationError('schedule conflict')
       }
-      return recordChatTurn(projectId, content, agent, meta)
+      const messages = recordChatTurn(projectId, content, agent, meta)
+      if (changed) {
+        changed = tx.update(chatSchedules).set({ lastMessageId: messages[1].id, lastStatus: 'running' })
+          .where(eq(chatSchedules.id, changed.id)).returning().get()!
+      }
+      return messages
     }, { behavior: 'immediate' })
     if (changed) emit.chatScheduleChanged(changed)
     return messages

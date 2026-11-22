@@ -7,6 +7,9 @@ import { computeNextRun, describeSchedule, validateScheduleSpec } from '../src/s
 import { getDb, initDb } from '../src/main/db'
 import * as repo from '../src/main/repo'
 import { subscribe } from '../src/main/events'
+import { ChatScheduler, recoverScheduledTurns, runScheduleNow } from '../src/main/chat/scheduler'
+import { startChatTurn } from '../src/main/chat/service'
+import { ServiceError } from '../src/main/services/errors'
 import {
   activateSchedule, createSchedule, enqueueFollowUp, enqueueTaskFollowUp,
   listSchedules, pauseSchedule, prepareRunNow, removeSchedule, resumeSchedule, updateSchedule
@@ -15,7 +18,7 @@ import {
 vi.mock('../src/main/orchestration/pipeline', () => ({ cancelTask: vi.fn(), startTask: vi.fn(), isRunning: vi.fn() }))
 vi.mock('../src/main/orchestration/titles', () => ({ fallbackTitle: vi.fn(), generateTitle: vi.fn() }))
 vi.mock('../src/main/terminal/ptyManager', () => ({ killTerminal: vi.fn() }))
-vi.mock('../src/main/chat/service', () => ({ cancelChat: vi.fn() }))
+vi.mock('../src/main/chat/service', () => ({ cancelChat: vi.fn(), chatBusy: vi.fn(() => false), startChatTurn: vi.fn() }))
 
 import { projects } from '../src/main/services/projects'
 import { tasks } from '../src/main/services/tasks'
@@ -92,6 +95,188 @@ describe('schedule specifications', () => {
     const first = Date.parse('2026-04-05T01:45:00+11:00')
     expect(computeNextRun(spec, first - 1)).toBe(first)
     expect(computeNextRun(spec, first)).toBe(Date.parse('2026-04-06T01:45:00+10:30'))
+  })
+})
+
+describe('scheduler', () => {
+  let dir: string
+  let project: Project
+  let scheduler: ChatScheduler
+  let busy: boolean
+  let accept: ReturnType<typeof vi.fn<typeof startChatTurn>>
+  let notifyBudget: ReturnType<typeof vi.fn>
+  const due = (spec: ChatScheduleSpec = { kind: 'once', at: Date.now() }) => repo.createChatSchedule({
+    projectId: project.id, title: 'Due', prompt: 'Inspect', spec, mode: 'agent', nextRunAt: Date.now()
+  })
+  beforeEach(() => {
+    vi.useFakeTimers()
+    vi.setSystemTime(Date.parse('2026-11-21T12:00:00Z'))
+    dir = mkdtempSync(join(tmpdir(), 'aide-scheduler-'))
+    initDb(dir)
+    project = repo.createProject('Scheduler', dir)
+    project = repo.updateProject(project.id, { settings: { ...project.settings, chatMode: 'agent' } })
+    busy = false
+    notifyBudget = vi.fn()
+    accept = vi.fn((id, content, meta, reservation) => {
+      const messages = meta.source === 'user'
+        ? repo.recordChatTurn(id, content, project.settings.agents.orchestrator, meta)
+        : repo.reserveAutonomousChatTurn(id, content, project.settings.agents.orchestrator, { ...meta, source: meta.source }, reservation)
+      if (!messages) throw new ServiceError('conflict', 'Rejected')
+      busy = true
+      return { messages, activeMessageId: messages[1].id }
+    })
+    vi.mocked(startChatTurn).mockImplementation(accept)
+    scheduler = new ChatScheduler({ start: accept, busy: () => busy, notifyBudget })
+  })
+  afterEach(() => {
+    scheduler.stop()
+    vi.useRealTimers()
+    vi.restoreAllMocks()
+    getDb().$client.close()
+    rmSync(dir, { recursive: true, force: true })
+  })
+
+  it('starts/stops idempotently, ticks every 30 seconds and rejects reentrancy', () => {
+    const plan = due({ kind: 'interval', everyMinutes: 15 })
+    const regular = accept.getMockImplementation()!
+    accept.mockImplementation((...args) => { scheduler.tick(); return regular(...args) })
+    scheduler.start()
+    scheduler.start()
+    expect(accept).toHaveBeenCalledTimes(1)
+    expect(vi.getTimerCount()).toBe(1)
+    busy = false
+    repo.updateChatSchedule(plan.id, { nextRunAt: Date.now() + 30_000 })
+    vi.advanceTimersByTime(29_999)
+    expect(accept).toHaveBeenCalledTimes(1)
+    vi.advanceTimersByTime(1)
+    expect(accept).toHaveBeenCalledTimes(2)
+    scheduler.stop()
+    scheduler.stop()
+    expect(vi.getTimerCount()).toBe(0)
+    vi.advanceTimersByTime(60_000)
+    expect(accept).toHaveBeenCalledTimes(2)
+  })
+
+  it('expires approvals before follow-ups and prioritizes follow-ups over regular plans', () => {
+    const regular = due()
+    const followUp = enqueueFollowUp(project.id, 'Continue', { depth: 1 })
+    const approval = repo.createChatApproval({ projectId: project.id, messageId: 'old', title: 'Expired', reason: 'Test',
+      action: { kind: 'command', command: 'echo ok', cwd: '', timeoutSec: 10 }, preview: 'echo ok', fingerprint: 'x', expiresAt: Date.now() })
+    const run = accept.getMockImplementation()!
+    accept.mockImplementation((...args) => {
+      expect(repo.getChatApproval(approval.id)?.status).toBe('expired')
+      return run(...args)
+    })
+    scheduler.start()
+    expect(accept.mock.calls[0][2]).toMatchObject({ source: 'follow_up', scheduleId: followUp.id })
+    expect(repo.getChatSchedule(regular.id)).toEqual(regular)
+  })
+
+  it('defers busy plans without consuming them, then accepts exactly once', () => {
+    const plan = due()
+    busy = true
+    scheduler.start()
+    scheduler.tick()
+    expect(accept).not.toHaveBeenCalled()
+    expect(repo.getChatSchedule(plan.id)).toEqual(plan)
+    busy = false
+    scheduler.tick()
+    scheduler.tick()
+    const message = accept.mock.results[0].value!.messages[1]
+    expect(repo.getChatSchedule(plan.id)).toMatchObject({ status: 'finished', lastRunAt: Date.now(), lastMessageId: message.id, lastStatus: 'running' })
+    expect(repo.getChatAutonomousBudget(project.id).turns).toBe(1)
+  })
+
+  it('catches up once at 24h, skips older once and advances stale recurring plans', () => {
+    const recent = due()
+    const old = due()
+    const recurring = due({ kind: 'interval', everyMinutes: 15 })
+    repo.updateChatSchedule(recent.id, { nextRunAt: Date.now() - 24 * 3_600_000 })
+    repo.updateChatSchedule(old.id, { nextRunAt: Date.now() - 24 * 3_600_000 - 1 })
+    repo.updateChatSchedule(recurring.id, { nextRunAt: Date.now() - 2 * 86400_000 })
+    scheduler.start()
+    expect(accept).toHaveBeenCalledTimes(1)
+    expect(accept.mock.calls[0][2].scheduleId).toBe(recent.id)
+    expect(repo.getChatSchedule(old.id)).toMatchObject({ status: 'finished', nextRunAt: null, lastStatus: 'interrupted' })
+    expect(repo.getChatSchedule(recurring.id)).toMatchObject({ status: 'active', nextRunAt: Date.now() + 15 * 60_000 })
+  })
+
+  it('catches up recurring plans once without replaying their backlog', () => {
+    const plan = due({ kind: 'interval', everyMinutes: 15 })
+    repo.updateChatSchedule(plan.id, { nextRunAt: Date.now() - 3 * 3_600_000 })
+    scheduler.start()
+    busy = false
+    scheduler.tick()
+    expect(accept).toHaveBeenCalledTimes(1)
+    expect(repo.getChatSchedule(plan.id)?.nextRunAt).toBe(Date.now() + 15 * 60_000)
+  })
+
+  it('does not replay an accepted trigger after DB recovery and restart', () => {
+    const plan = due()
+    scheduler.start()
+    scheduler.stop()
+    getDb().$client.close()
+    initDb(dir)
+    repo.recoverStaleChatTurns()
+    recoverScheduledTurns()
+    const recovered = repo.getChatSchedule(plan.id)!
+    recoverScheduledTurns()
+    expect(repo.getChatSchedule(plan.id)).toEqual(recovered)
+    busy = false
+    scheduler.start()
+    scheduler.tick()
+    expect(accept).toHaveBeenCalledTimes(1)
+    expect(repo.getChatSchedule(plan.id)).toMatchObject({ status: 'finished', lastStatus: 'interrupted' })
+    expect(repo.listChatMessages(project.id).at(-1)?.status).toBe('interrupted')
+  })
+
+  it('rolls back plan and ledger together if message insertion fails', () => {
+    const plan = due()
+    getDb().$client.exec("CREATE TRIGGER reject_chat BEFORE INSERT ON chat_messages BEGIN SELECT RAISE(ABORT, 'injected failure'); END;")
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {})
+    scheduler.start()
+    expect(error).toHaveBeenCalled()
+    expect(repo.getChatSchedule(plan.id)).toEqual(plan)
+    expect(repo.getChatAutonomousBudget(project.id).turns).toBe(0)
+    getDb().$client.exec('DROP TRIGGER reject_chat')
+    scheduler.tick()
+    expect(repo.getChatSchedule(plan.id)?.status).toBe('finished')
+  })
+
+  it('rechecks Consult before each new agent start', () => {
+    const plan = due()
+    project = repo.updateProject(project.id, { settings: { ...project.settings, chatMode: 'consult' } })
+    scheduler.start()
+    expect(accept).not.toHaveBeenCalled()
+    expect(repo.getChatSchedule(plan.id)).toEqual(plan)
+    repo.updateProject(project.id, { settings: { ...project.settings, chatMode: 'agent' } })
+    scheduler.tick()
+    expect(accept).toHaveBeenCalledOnce()
+  })
+
+  it('notifies a persisted budget limit once across ticks, clear and restart', () => {
+    const plan = due()
+    for (let i = 0; i < 50; i++) repo.reserveAutonomousChatTurn(project.id, 'Seed', project.settings.agents.orchestrator, { source: 'follow_up', triggerKey: `seed:${i}` })
+    scheduler.start()
+    scheduler.tick()
+    repo.clearChatMessages(project.id)
+    scheduler.stop()
+    getDb().$client.close()
+    initDb(dir)
+    scheduler.start()
+    expect(notifyBudget).toHaveBeenCalledExactlyOnceWith(project.id, 'day')
+    expect(accept).not.toHaveBeenCalled()
+    expect(repo.getChatSchedule(plan.id)).toEqual(plan)
+  })
+
+  it('Run now uses user source and preserves both recurring and future once deadlines', () => {
+    for (const spec of [{ kind: 'interval' as const, everyMinutes: 15 }, { kind: 'once' as const, at: Date.now() + 60_000 }]) {
+      const plan = createSchedule(project.id, { title: 'Manual', prompt: 'Check', spec })
+      runScheduleNow(project.id, plan.id)
+      expect(accept.mock.lastCall![2]).toMatchObject({ source: 'user', scheduleId: plan.id })
+      expect(repo.getChatSchedule(plan.id)).toEqual(plan)
+    }
+    expect(repo.getChatAutonomousBudget(project.id).turns).toBe(0)
   })
 })
 

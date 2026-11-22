@@ -1,5 +1,6 @@
 import type { AideApi } from '@shared/api'
 import type { TaskStartResult } from '@shared/remote'
+import { reserveTaskRepair } from '../chat/failures'
 import { relative } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import type { Service } from './types'
@@ -363,6 +364,7 @@ export interface GuardedTaskInput {
   taskId: string
   operation: 'start' | 'requestChanges' | 'steer'
   comment?: string
+  messageId?: string
 }
 
 function authorizeGuardedTask(projectId: string, validate: () => void): void {
@@ -391,6 +393,7 @@ function runGuardedTask(input: GuardedTaskInput, validate: () => void): TaskStar
   const current = checkGuardedTask(input, validate)
   if (!current.agentGuard) throw new ServiceError('conflict', 'Task protection changed before execution')
   if (current.runState === 'needs_input' && !input.comment?.trim()) throw new ServiceError('invalid_request', 'A task answer is required')
+  if (input.messageId) reserveTaskRepair(current, input.messageId)
   if (input.operation === 'steer' && isRunning(task.id)) return operations.steer(task.id, input.comment!)
   if (input.comment || current.runState === 'needs_input') return operations.requestChanges(task.id, input.comment!)
   return operations.start(task.id)

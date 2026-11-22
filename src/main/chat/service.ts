@@ -1,6 +1,6 @@
 import { resolveMcpForRun, mcpRunMessage } from '../mcp/inject'
 import { ServiceError } from '../services/errors'
-import { checkpointOperation } from '../services/operationContext'
+import { authorizeOperation, checkpointOperation, operationsStopping } from '../services/operationContext'
 import type { AgentEvent, ChatActivity, ChatMessage, ChatMode, ChatSnapshot, Project } from '@shared/types'
 import { AGENT_TOOL_NAMES, AGENT_TOOLS_SERVER, AGENT_TURN_TIMEOUT_MS, MAX_FOLLOW_UP_DEPTH } from '@shared/agentTools'
 import type { AgentProcess, AgentResult } from '../agents/types'
@@ -83,7 +83,9 @@ export function sendChat(projectId: string, content: string): ChatSnapshot {
   return startChatTurn(projectId, content, { source: 'user', depth: 0 })
 }
 
-export function startChatTurn(projectId: string, content: string, meta: StartChatTurnMeta): ChatSnapshot {
+export function startChatTurn(projectId: string, content: string, meta: StartChatTurnMeta,
+  schedule?: Parameters<typeof repo.reserveAutonomousChatTurn>[4]): ChatSnapshot {
+  authorizeOperation()
   if (typeof content !== 'string' || !content.trim()) throw new ServiceError('invalid_request', 'Enter a message to send.')
   if (content.length > 32_000) throw new ServiceError('invalid_request', 'Messages must be at most 32,000 characters.')
   const project = repo.getProject(projectId)
@@ -102,7 +104,7 @@ export function startChatTurn(projectId: string, content: string, meta: StartCha
     const agent = project.settings.chatAgent ?? project.settings.agents.orchestrator
     const messages = meta.source === 'user'
       ? repo.recordChatTurn(projectId, content.trim(), agent, turn.meta)
-      : repo.reserveAutonomousChatTurn(projectId, content.trim(), agent, { ...turn.meta, source: meta.source })
+      : repo.reserveAutonomousChatTurn(projectId, content.trim(), agent, { ...turn.meta, source: meta.source }, schedule)
     if (!messages) throw new ServiceError('conflict', 'Autonomous trigger was already reserved or its budget is exhausted.')
     turn.messageId = messages[1].id
     checkpointOperation({ projectId, messageId: turn.messageId })
@@ -136,7 +138,7 @@ function activityForEvent(event: AgentEvent): Omit<ChatActivity, 'ts'> | null {
 async function execute(project: Project, turn: ActiveTurn): Promise<void> {
   const current = () => isChatTurnActive(project.id, turn.messageId)
   const authorize = () => {
-    if (!current() || turn.mode !== 'agent' || repo.getProject(project.id).settings.chatMode !== 'agent') {
+    if (operationsStopping() || !current() || turn.mode !== 'agent' || repo.getProject(project.id).settings.chatMode !== 'agent') {
       throw new AgentToolError('revoked', 'Agent turn is no longer authorized')
     }
   }

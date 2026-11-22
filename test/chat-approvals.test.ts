@@ -17,7 +17,7 @@ import {
   approve, expireApprovals, listApprovals, recoverApprovals, reject, requestApproval,
   requestScheduleApproval, startApprovalMaintenance, withChatProjectLock
 } from '../src/main/chat/approvals'
-import { outputTail, runShell } from '../src/main/chat/shell'
+import { cancelAllShells, outputTail, runShell } from '../src/main/chat/shell'
 import * as shell from '../src/main/chat/shell'
 import { canonicalPath } from '../src/main/git/paths'
 
@@ -575,6 +575,21 @@ describe('project shell isolation', () => {
 })
 
 describe('durability and recovery', () => {
+  it('preserves failure identity through approval continuations and a DB reopen', async () => {
+    repo.saveChatFailureContext('message', messageId, ['task:original-failure'])
+    const a = await request(command('true'))
+    repo.transitionChatApproval(a.id, 'pending', 'approved')
+    recoverApprovals()
+    const followUp = repo.listChatSchedules(project.id)[0]
+    repo.clearChatMessages(project.id)
+    getDb().$client.close()
+    initDb(join(dir, 'db'))
+    const messages = repo.reserveAutonomousChatTurn(project.id, followUp.prompt, project.settings.agents.orchestrator, {
+      source: 'follow_up', triggerKey: `approval:${a.id}`, scheduleId: followUp.id
+    })!
+    expect(repo.getChatFailureContext(messages[1].id)).toEqual(['task:original-failure'])
+  })
+
   it('fails approved/running after restart without executing and expires pending', async () => {
     const a = await request(command('printf bad > restarted'))
     const b = await request(command('printf bad > running'))
@@ -637,6 +652,20 @@ describe('durability and recovery', () => {
 })
 
 describe('shell runner', () => {
+  it('cancels running approval process groups and awaits cleanup, including TERM-resistant descendants', async () => {
+    const a = await request(command(`node -e 'process.on("SIGTERM",()=>{}); require("fs").writeFileSync("quit-ready", "ready"); setTimeout(()=>require("fs").writeFileSync("quit-write", "escaped"), 900)' </dev/null >/dev/null 2>&1 & wait`))
+    approve(a.id)
+    await vi.waitFor(() => expect(existsSync(join(root, 'quit-ready'))).toBe(true))
+    const spawned = vi.mocked(childProcess.spawn).mock.results.at(-1)!.value
+    await Promise.all([cancelAllShells(), cancelAllShells()])
+    expect(spawned.exitCode !== null || spawned.signalCode !== null).toBe(true)
+    expect(() => process.kill(spawned.pid, 0)).toThrow()
+    expect(await settled(a.id)).toMatchObject({ status: 'failed', result: expect.stringContaining('cancelled during application shutdown') })
+    await pause(950)
+    expect(existsSync(join(root, 'quit-write'))).toBe(false)
+    await cancelAllShells()
+  })
+
   it('streams decoded output and reports exit codes', async () => {
     const chunks: string[] = []
     const result = await runShell(root, 'printf hello; printf error >&2; exit 7', 10, (s) => chunks.push(s))

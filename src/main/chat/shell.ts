@@ -4,12 +4,23 @@ import { platform } from 'node:os'
 import { relative } from 'node:path'
 import { terminalEnv } from '../env'
 import { canonicalPath, projectPath } from '../git/paths'
+import { operationsStopping } from '../services/operationContext'
 
 export interface ShellResult {
   ok: boolean
   exitCode: number | null
   output: string
   timedOut: boolean
+  cancelled?: boolean
+}
+
+const activeShells = new Set<{ cancel(): void; done: Promise<void> }>()
+
+/** Wait for child close as well as killing the detached group and closing its pipes. */
+export async function cancelAllShells(): Promise<void> {
+  const shells = [...activeShells]
+  for (const shell of shells) shell.cancel()
+  await Promise.all(shells.map((shell) => shell.done))
 }
 
 /** Retain complete UTF-8 characters in a byte-bounded tail. */
@@ -54,6 +65,7 @@ export function projectShellCommand(projectRoot: string, cwd: string, command: s
 
 function runShellProcess(cwd: string, executable: string, args: string[], timeoutSec: number, onOutput?: (chunk: string) => void): Promise<ShellResult> {
   if (!Number.isFinite(timeoutSec) || timeoutSec < 0) throw new Error('Invalid shell timeout')
+  if (operationsStopping()) return Promise.resolve({ ok: false, exitCode: null, output: 'Application is shutting down.', timedOut: false, cancelled: true })
   return new Promise((resolve) => {
     const child = spawn(executable, args, {
       cwd, env: terminalEnv(), detached: true, stdio: ['ignore', 'pipe', 'pipe']
@@ -63,21 +75,38 @@ function runShellProcess(cwd: string, executable: string, args: string[], timeou
     let size = 0
     let truncated = false
     let timedOut = false
+    let cancelled = false
     let spawnError: Error | undefined
     let killTimer: ReturnType<typeof setTimeout> | undefined
     let settled = false
+    let closed = false
+    let resolveCleanup!: () => void
+    const operation = {
+      cancel: () => { cancelled = true; terminate() },
+      done: new Promise<void>((resolve) => { resolveCleanup = resolve })
+    }
+    activeShells.add(operation)
+    const cleanup = () => {
+      if (!settled || !closed) return
+      activeShells.delete(operation)
+      resolveCleanup()
+    }
     const signalGroup = (signal: NodeJS.Signals) => {
       if (!child.pid) return
       try { process.kill(-child.pid, signal) } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== 'ESRCH') child.kill(signal)
       }
     }
-    const timer = timeoutSec > 0 ? setTimeout(() => {
-      timedOut = true
+    const terminate = () => {
+      if (settled || killTimer) return
       signalGroup('SIGTERM')
       // Keep this timer even when the shell exits: descendants can ignore TERM
       // and close their pipes while remaining in the process group.
       killTimer = setTimeout(finish, 250)
+    }
+    const timer = timeoutSec > 0 ? setTimeout(() => {
+      timedOut = true
+      terminate()
     }, timeoutSec * 1000) : undefined
     const retain = (text: string) => {
       if (!text || settled) return
@@ -109,16 +138,22 @@ function runShellProcess(cwd: string, executable: string, args: string[], timeou
       settled = true
       clearTimeout(timer)
       clearTimeout(killTimer)
-      const error = spawnError?.message ?? (timedOut ? `Command timed out after ${timeoutSec} seconds.`
+      const error = spawnError?.message ?? (cancelled ? 'Command cancelled during application shutdown.' : timedOut ? `Command timed out after ${timeoutSec} seconds.`
         : child.signalCode ? `Command terminated by signal ${child.signalCode}.`
           : child.exitCode !== 0 ? `Command exited with code ${child.exitCode}.` : '')
       resolve({
-        ok: !spawnError && !timedOut && child.exitCode === 0 && !child.signalCode,
+        ok: !spawnError && !timedOut && !cancelled && child.exitCode === 0 && !child.signalCode,
         exitCode: spawnError ? null : child.exitCode, timedOut,
+        ...(cancelled ? { cancelled: true } : {}),
         output: [truncated ? 'Earlier output truncated.' : '', outputTail(Buffer.concat(chunks), limit).trim(), error].filter(Boolean).join('\n')
       })
+      cleanup()
     }
     child.on('error', (error) => { spawnError = error; finish() })
-    child.on('close', () => { if (!timedOut) finish() })
+    child.on('close', () => {
+      closed = true
+      if (!timedOut && !cancelled) finish()
+      cleanup()
+    })
   })
 }

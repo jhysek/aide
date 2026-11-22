@@ -12,14 +12,21 @@ import { initDb } from './db'
 import { loadShellPath } from './env'
 import { registerIpc } from './ipc'
 import { recoverStaleChatTurns, recoverStaleRuns } from './repo'
-import { cancelAllChats } from './chat/service'
+import { cancelAllChats, configureChatRuntime } from './chat/service'
+import { recoverApprovals } from './chat/approvals'
+import { pruneCheckpoints } from './chat/checkpoint'
+import { ChatScheduler, recoverScheduledTurns, settleScheduledTurn } from './chat/scheduler'
+import { notifyChatBudget, notifyChatResult, notifyChatUser, startChatNotifications, stopChatNotifications } from './chat/notifications'
+import { stopNewOperations, operationsStopping } from './services/operationContext'
 import { cancelAll } from './orchestration/pipeline'
 import { stopKeepAwake } from './sleepGuard'
 import { stopKeepAwake as stopUserKeepAwake } from './power/keepAwake'
 import { killAllTerminals } from './terminal/ptyManager'
+import { cancelAllShells } from './chat/shell'
 
 // main is bundled to out/main/index.js, so resources/ is two levels up
 const iconPath = join(__dirname, '../../resources/icon.png')
+const chatScheduler = new ChatScheduler({ notifyBudget: notifyChatBudget })
 
 function createWindow(): void {
   const win = new BrowserWindow({
@@ -61,7 +68,7 @@ app.setName('aide')
 if (process.env.AIDE_USER_DATA) app.setPath('userData', process.env.AIDE_USER_DATA)
 if (process.env.AIDE_DEBUG_PORT) app.commandLine.appendSwitch('remote-debugging-port', process.env.AIDE_DEBUG_PORT)
 
-app.whenReady().then(() => {
+app.whenReady().then(async () => {
   if (process.platform === 'darwin') app.dock?.setIcon(iconPath)
   loadShellPath()
   initDb(app.getPath('userData'))
@@ -76,20 +83,45 @@ app.whenReady().then(() => {
   configureSubscriptions(join(app.getPath('userData'), 'subscriptions'))
   recoverStaleRuns()
   recoverStaleChatTurns()
+  recoverScheduledTurns()
+  recoverApprovals()
+  const pruned = await pruneCheckpoints()
+  if (pruned.errors.length) console.error('Chat checkpoint pruning failed', pruned.errors)
+  if (operationsStopping()) return
   registerIpc()
   void refreshCatalog()
   void reconcile()
   setInterval(() => { void reconcile() }, 60_000).unref()
   startRemoteAccess()
   createWindow()
+  startChatNotifications(() => {
+    if (!BrowserWindow.getAllWindows().length) createWindow()
+    return BrowserWindow.getAllWindows()[0]
+  })
+  configureChatRuntime({
+    notify: notifyChatUser,
+    settled: (message) => {
+      if (operationsStopping()) return
+      settleScheduledTurn(message)
+      notifyChatResult(message)
+    }
+  })
+  chatScheduler.start()
 
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) createWindow()
   })
 })
 
-app.on('before-quit', () => {
-  void openRouterGateway.close()
+let quitCleanup: Promise<void> | undefined
+let quitCleanupComplete = false
+app.on('before-quit', (event) => {
+  if (quitCleanupComplete) return
+  event.preventDefault()
+  if (quitCleanup) return
+  stopNewOperations()
+  chatScheduler.stop()
+  stopChatNotifications()
   getMcpOAuth().cancelAll()
   stopRemoteAccess()
   cancelAllChats()
@@ -97,6 +129,11 @@ app.on('before-quit', () => {
   stopKeepAwake()
   stopUserKeepAwake()
   killAllTerminals()
+  quitCleanup = Promise.all([cancelAllShells(), openRouterGateway.close()]).then(() => {
+    quitCleanupComplete = true
+    app.quit()
+  })
+  void quitCleanup.catch((error) => console.error('Quit cleanup failed', error))
 })
 
 app.on('window-all-closed', () => {
