@@ -11,6 +11,18 @@ const ALLOWED = new Set(['model', 'input', 'instructions', 'tools', 'tool_choice
 /** Accepted for compatibility with Codex but never forwarded (local telemetry identifiers). */
 const STRIPPED = ['client_metadata', 'user', 'safety_identifier']
 const INPUT_TYPES = new Set(['message', 'function_call', 'function_call_output', 'custom_tool_call', 'custom_tool_call_output', 'local_shell_call', 'reasoning'])
+/**
+ * Codex items that only record server-executed/OpenAI-only state (or encrypted blobs other providers cannot read)
+ * and mean nothing to OpenRouter. They are dropped from forwarded history. `agent_message` is multi-agent
+ * plumbing (multi_agent is disabled for OpenRouter), so it is dropped too.
+ */
+const DROPPED_INPUT_TYPES = new Set(['web_search_call', 'image_generation_call', 'compaction', 'compaction_summary', 'context_compaction', 'compaction_trigger', 'configuration_update', 'other', 'agent_message'])
+/** Codex deferred tool discovery. The items are dropped; any client tool definitions they carry are merged into `tools`. */
+const TOOL_DISCOVERY_ITEMS = new Set(['tool_search_call', 'tool_search_output', 'additional_tools'])
+/** Codex-internal client mechanism (deferred tool discovery); meaningless upstream, so dropped from `tools`. */
+const INTERNAL_TOOLS = new Set(['tool_search'])
+/** Per-item fields OpenRouter's Responses API may reject. */
+const STRIPPED_ITEM_FIELDS = ['internal_chat_message_metadata_passthrough', 'encrypted_function_args']
 const TOOL_TYPES = new Set(['function', 'custom', 'local_shell'])
 /** Server-executed (billed) upstream tools. Codex runs with them disabled, so they are dropped rather than failing the run. */
 const SERVER_TOOL = /^(web_search(_preview\w*)?|image_generation|file_search|code_interpreter|computer_use\w*|mcp)$/
@@ -74,7 +86,7 @@ function normalizeTools(tools: unknown): { tools: Record<string, any>[]; names: 
   }
   for (const tool of tools as unknown[]) {
     const type = toolType(tool)
-    if (SERVER_TOOL.test(type)) continue
+    if (SERVER_TOOL.test(type) || INTERNAL_TOOLS.has(type)) continue
     if (type === 'namespace' && record(tool) && typeof tool.name === 'string' && Array.isArray(tool.tools)) {
       let first = true
       for (const inner of tool.tools as unknown[]) {
@@ -117,8 +129,23 @@ export function boundRequest(input: unknown, model: string, meta: OpenRouterMode
     delete c.cache_control
     delete c.prompt_cache_breakpoint
   }
+  const discovered: unknown[] = []
+  if (Array.isArray(body.input)) {
+    body.input = body.input.filter((item: unknown) => {
+      if (!record(item)) return true // refused below
+      if (DROPPED_INPUT_TYPES.has(item.type)) return false
+      if (TOOL_DISCOVERY_ITEMS.has(item.type)) {
+        if (Array.isArray(item.tools)) discovered.push(...item.tools)
+        return false
+      }
+      return true
+    })
+  }
   for (const item of Array.isArray(body.input) ? body.input : []) {
-    if (!record(item) || (item.type && !INPUT_TYPES.has(item.type))) refuse('This OpenRouter route supports text, local tool calls, and image input only.')
+    if (!record(item)) refuse('Invalid Responses input item.')
+    if (item.type && !INPUT_TYPES.has(item.type)) refuse(`Unsupported Codex input item type '${toolType(item)}' for OpenRouter. Supported: text, local tool calls, and image input.`)
+    for (const field of STRIPPED_ITEM_FIELDS) delete item[field]
+    if (item.type !== 'reasoning') delete item.encrypted_content
     if (item.type === 'message' || !item.type) {
       if (!['user', 'assistant', 'system', 'developer'].includes(item.role)) refuse('Invalid message role.')
       if (typeof item.content !== 'string' && !Array.isArray(item.content)) refuse('Invalid message content.')
@@ -137,6 +164,7 @@ export function boundRequest(input: unknown, model: string, meta: OpenRouterMode
     delete item.prompt_cache_breakpoint
   }
   let toolNames: ToolNames = new Map()
+  if (discovered.length) body.tools = [...(Array.isArray(body.tools) ? body.tools : []), ...discovered]
   if (body.tools !== undefined) ({ tools: body.tools, names: toolNames } = normalizeTools(body.tools))
   // A choice of a dropped server tool falls back to the model's choice among client tools.
   if (record(body.tool_choice) && SERVER_TOOL.test(toolType(body.tool_choice))) body.tool_choice = 'auto'

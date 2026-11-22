@@ -333,6 +333,28 @@ describe('catalog and request capability bounds', () => {
     expect(() => validateCapabilities({ ...metadata(), inputModalities: ['text'] }, { images: ['img'] })).toThrow(/cannot read images/)
     expect(() => validateCapabilities(metadata(), { imageGeneration: true })).toThrow(/reported as missing/)
   })
+  it('drops Codex-only input items, merges discovered tools, strips metadata, and refuses unknown types', () => {
+    const msg = { type: 'message', role: 'user', content: 'hi', internal_chat_message_metadata_passthrough: { a: 1 } }
+    const dropped = ['web_search_call', 'image_generation_call', 'compaction', 'compaction_summary', 'context_compaction', 'compaction_trigger', 'configuration_update', 'other', 'agent_message', 'tool_search_call'].map((type) => ({ type, encrypted_content: 'x' }))
+    const bounded = boundRequest(request({
+      input: [
+        ...dropped, msg,
+        { type: 'function_call', call_id: 'c', name: 'read', arguments: '{}', encrypted_function_args: 'zz' },
+        { type: 'reasoning', encrypted_content: 'keep', summary: [] },
+        { type: 'additional_tools', role: 'developer', tools: [{ type: 'function', name: 'extra', parameters: { type: 'object' } }, { type: 'web_search' }] },
+        { type: 'tool_search_output', tools: [{ type: 'function', name: 'found', parameters: { type: 'object' } }] }
+      ],
+      tools: [{ type: 'function', name: 'read', parameters: { type: 'object' } }, { type: 'tool_search' }]
+    }), model, metadata())
+    expect(bounded.body.input.map((i: any) => i.type)).toEqual(['message', 'function_call', 'reasoning'])
+    expect(bounded.body.input[0]).not.toHaveProperty('internal_chat_message_metadata_passthrough')
+    expect(bounded.body.input[1]).not.toHaveProperty('encrypted_function_args')
+    expect(bounded.body.input[2].encrypted_content).toBe('keep')
+    expect(bounded.body.tools.map((x: any) => x.name)).toEqual(['read', 'extra', 'found'])
+    expect(() => boundRequest(request({ input: [{ type: 'additional_tools', tools: [{ type: 'function', name: 'read', parameters: {} }] }], tools: [{ type: 'function', name: 'read', parameters: {} }] }), model, metadata())).toThrow(/Duplicate tool names/)
+    expect(() => boundRequest(request({ input: [{ type: 'xyz', content: 'secret' }] }), model, metadata())).toThrow(/Unsupported Codex input item type 'xyz'/)
+    expect(() => boundRequest(request({ input: [{ type: 'message', role: 'user', content: [{ type: 'input_image', image_url: 'https://x/y.png' }] }] }), model, metadata())).toThrow(/Remote image URLs/)
+  })
   it('enforces matching price ceilings, token limits, cache controls, and local tools', () => {
     const bounded = boundRequest(request({ max_output_tokens: 100000, tools: [{ type: 'function', name: 'read', parameters: { type: 'object' } }], service_tier: 'priority' }), model, metadata())
     expect(bounded.units).toBe(1_200_000)
@@ -732,10 +754,10 @@ describe('Codex 0.169 request compatibility', () => {
     // tool_choice on a dropped server tool falls back to auto; a namespaced choice is flattened.
     expect(boundRequest(namespaced({ tool_choice: { type: 'image_generation' } }), model, metadata()).body.tool_choice).toBe('auto')
     expect(boundRequest(namespaced({ tool_choice: { type: 'function', namespace: 'mcp__eshop_cz', name: 'get_product' } }), model, metadata()).body.tool_choice).toEqual({ type: 'function', name: 'mcp__eshop_cz__get_product' })
-    for (const tools of [[{ type: 'tool_search' }, { type: 'web_search' }], [{ type: 'namespace', name: 'mcp__x', tools: [{ type: 'computer_use_preview' }, { type: 'mcp', server_label: 'remote' }, { type: 'file_search' }, { type: 'tool_search' }] }]]) {
+    for (const tools of [[{ type: 'mystery_tool' }, { type: 'web_search' }], [{ type: 'namespace', name: 'mcp__x', tools: [{ type: 'computer_use_preview' }, { type: 'mcp', server_label: 'remote' }, { type: 'file_search' }, { type: 'mystery_tool' }] }]]) {
       let message = ''
       try { boundRequest(codexRequest({ tools }), model, metadata()) } catch (error) { message = (error as Error).message }
-      expect(message).toMatch(/^Unsupported tool type\(s\): (namespace\/)?tool_search\. /)
+      expect(message).toMatch(/^Unsupported tool type\(s\): (namespace\/)?mystery_tool\. /)
     }
     expect(() => boundRequest(codexRequest({ tools: [{ type: 'function', name: 'mcp__x__a' }, { type: 'namespace', name: 'mcp__x', tools: [{ type: 'function', name: 'a' }] }] }), model, metadata())).toThrow(/Duplicate tool names/)
     expect(() => boundRequest(codexRequest({ tools: Array.from({ length: 3 }, (_, i) => ({ type: 'namespace', name: `mcp__s${i}`, tools: Array.from({ length: 400 }, (_, j) => ({ type: 'function', name: `t${j}` })) })) }), model, metadata())).toThrow(/1024 tools/)
