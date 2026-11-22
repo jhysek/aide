@@ -292,9 +292,9 @@ function DrawerContent({ task, expanded }: { task: Task; expanded: boolean }) {
               <div className="flex items-center gap-1.5 text-[12px] font-semibold text-waiting">
                 <CircleHelp size={14} /> The agent needs your input
               </div>
-              <p className="selectable mt-1.5 max-h-48 overflow-y-auto text-[13px] leading-relaxed whitespace-pre-wrap text-fg/90">
+              <Markdown className="markdown-compact selectable mt-1.5 max-h-48 overflow-y-auto break-words text-fg/90">
                 {task.statusText}
-              </p>
+              </Markdown>
             </div>
           )}
           {task.statusText && task.runState !== 'needs_input' && (

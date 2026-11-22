@@ -147,7 +147,7 @@ export function DocumentsView({ project }: { project: Project }) {
                     {needsInput && linkedTask.statusText && (
                       <div className="mb-2 rounded-lg border border-waiting/40 bg-waiting/10 p-3">
                         <div className="flex items-center gap-1.5 text-[12px] font-semibold text-waiting"><CircleHelp size={14} /> The planner needs your input</div>
-                        <p className="selectable mt-1.5 max-h-48 overflow-y-auto text-[13px] leading-relaxed whitespace-pre-wrap text-fg/90">{linkedTask.statusText}</p>
+                        <Markdown className="markdown-compact selectable mt-1.5 max-h-48 overflow-y-auto break-words text-fg/90">{linkedTask.statusText}</Markdown>
                       </div>
                     )}
                     {linkedTask.runState === 'failed' && linkedTask.statusText && <p className="selectable mb-2 text-[12px] text-failed">{linkedTask.statusText}</p>}
