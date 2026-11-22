@@ -17,13 +17,25 @@ describe('openrouter usage helpers', () => {
   it('unlimited has no percent', () => {
     expect(budgetPercent({ ...base, limitUsd: null, remainingUsd: null })).toBeNull()
   })
-  it('partial counts reserved', () => {
-    expect(budgetPercent(base)).toBe(25)
+  it('calculates billed spending without reservations', () => {
+    expect(budgetPercent(base)).toBe(20)
+    expect(budgetPercent({
+      ...base,
+      limitUsd: 5,
+      spentUsd: 0.0029,
+      reservedUsd: 4.8,
+      remainingUsd: 0.1971
+    })).toBeCloseTo(0.058)
   })
-  it('exhausted is 100', () => {
+  it('keeps reservation exhaustion separate from spending percent', () => {
     expect(isExhausted({ ...base, remainingUsd: 0 })).toBe(true)
-    expect(budgetPercent({ ...base, remainingUsd: 0 })).toBe(100)
+    expect(budgetPercent({ ...base, reservedUsd: 8, remainingUsd: 0 })).toBe(20)
+  })
+  it('handles zero limits and clamps spending', () => {
+    expect(isExhausted({ ...base, limitUsd: 0, remainingUsd: 0 })).toBe(true)
     expect(budgetPercent({ ...base, limitUsd: 0, remainingUsd: 0 })).toBe(100)
+    expect(budgetPercent({ ...base, spentUsd: -1 })).toBe(0)
+    expect(budgetPercent({ ...base, spentUsd: 11 })).toBe(100)
   })
   it('formats tiny amounts', () => {
     expect(formatUsd(0.00123)).toBe('$0.0012')
