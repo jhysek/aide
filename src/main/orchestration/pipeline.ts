@@ -465,7 +465,7 @@ async function runOnce(
     repo.addRunEvent(run.id, task.id, { type: 'system', text: `${label(agent)} uses Claude Code, which has no native bitmap generation. If no image generation tool is available, images will be reported as missing.` })
   }
   if (role === 'imageGenerator' && agent.provider === 'openrouter') {
-    repo.addRunEvent(run.id, task.id, { type: 'system', text: `${label(agent)} runs on OpenRouter through Codex, which does not support native image generation. Requested images will be reported as missing.` })
+    repo.addRunEvent(run.id, task.id, { type: 'system', text: `${label(agent)} runs on the OpenRouter API, which does not support native image generation. Requested images will be reported as missing.` })
   }
   const planning = promptKind === 'planner'
   const who = `${planning ? 'Planner' : roleTitle(role)} · ${label(agent)}`

@@ -264,7 +264,9 @@ CREATE TABLE IF NOT EXISTS openrouter_requests (
 CREATE INDEX IF NOT EXISTS openrouter_week ON openrouter_requests(week_start);
 CREATE TABLE IF NOT EXISTS openrouter_sessions (
   id TEXT PRIMARY KEY,
-  model TEXT NOT NULL
+  model TEXT NOT NULL,
+  messages TEXT,
+  updated_at INTEGER
 );
 CREATE TABLE IF NOT EXISTS app_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS remote_notifications (

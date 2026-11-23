@@ -26,7 +26,7 @@ vi.mock('electron', () => ({
 }))
 vi.mock('../src/main/openrouter/catalog', () => ({ refreshCatalog: vi.fn() }))
 vi.mock('../src/main/openrouter/ledger', () => ({ reconcile: vi.fn() }))
-vi.mock('../src/main/openrouter/gateway', () => ({ openRouterGateway: { close: () => lifecycle.gateway } }))
+vi.mock('../src/main/openrouter/client', () => ({ openRouterClient: { close: () => lifecycle.gateway } }))
 vi.mock('../src/main/remote/relay', () => ({ startRemoteAccess: vi.fn(), stopRemoteAccess: vi.fn() }))
 vi.mock('../src/main/mcp/registry', () => ({ configureMcpStorage: vi.fn() }))
 vi.mock('../src/main/mcp/oauth', () => ({ configureMcpOAuth: vi.fn(), getMcpOAuth: () => ({ cancelAll: vi.fn() }) }))

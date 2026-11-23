@@ -48,7 +48,7 @@ export interface OpenRouterModelMetadata {
   pricing: Record<string, string>
 }
 
-/** Role requirements an OpenRouter model must meet on the Codex-backed route. */
+/** Role requirements an OpenRouter model must meet on the direct OpenRouter API route. */
 export interface OpenRouterRequirements {
   structuredOutput?: boolean
   imageInput?: boolean
@@ -63,6 +63,6 @@ export function openRouterIssues(meta: OpenRouterModelMetadata | undefined, req:
   if (meta.outputModalities.some((m) => m !== 'text')) issues.push('Only text-output models are supported on this route.')
   if (req.structuredOutput && !meta.supportedParameters.includes('structured_outputs')) issues.push('No structured output, which this role requires.')
   if (req.imageInput && !meta.inputModalities.includes('image')) issues.push('Cannot read attached images.')
-  if (req.imageGeneration) issues.push('Native image generation is unavailable through Codex; requested images will be reported as missing.')
+  if (req.imageGeneration) issues.push('Native image generation is unavailable on the OpenRouter API route; requested images will be reported as missing.')
   return issues
 }

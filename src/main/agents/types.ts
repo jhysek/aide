@@ -21,7 +21,7 @@ export interface AdapterCapabilities {
   /** Supports the built-in aide_project MCP server. */
   projectTools: boolean
   /** How read-only access is enforced by the adapter. */
-  readOnlyEnforcement: 'tools-dontAsk' | 'sandbox-read-only' | 'settings-and-seatbelt' | 'mode-ask-and-seatbelt'
+  readOnlyEnforcement: 'tools-dontAsk' | 'sandbox-read-only' | 'settings-and-seatbelt' | 'mode-ask-and-seatbelt' | 'api-tools-only'
   /** Whether the adapter can explicitly enable/disable native web research. */
   webSearchControl: 'explicit' | 'forced-off' | 'unsupported'
   /** Whether the adapter can suppress automatic native project-document loading (e.g. AGENTS.md). */

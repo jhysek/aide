@@ -281,7 +281,7 @@ function SettingsBody({ project, onClose }: { project: Project; onClose: () => v
           </p>
         </Section>
 
-        <Section title="Codex integrations" description="Bundled apps for subscription Codex. Configured MCP servers remain available; OpenRouter always disables bundled apps.">
+        <Section title="Codex integrations" description="Bundled apps for subscription Codex. Configured MCP servers remain available.">
           <label className="flex items-center gap-2 text-[12.5px] text-muted">
             <input
               type="checkbox"
@@ -305,7 +305,7 @@ function SettingsBody({ project, onClose }: { project: Project; onClose: () => v
           {Object.keys(draft.settings.mcpOverrides ?? {}).length > 0 && <Button size="sm" variant="ghost" onClick={() => setSetting('mcpOverrides', undefined)}>Use global defaults</Button>}
         </Section>}
 
-        <Section title="Agents" description="Who does what. Subscriptions are used through the Claude Code, Codex, Antigravity (`agy`) and Cursor Agent (`cursor-agent`) CLIs; OpenRouter models use your API key through Codex and the shared weekly limit.">
+        <Section title="Agents" description="Who does what. Subscriptions are used through the Claude Code, Codex, Antigravity (`agy`) and Cursor Agent (`cursor-agent`) CLIs; OpenRouter models use your API key directly via the OpenRouter API and the shared weekly limit.">
           <div className="mb-2 flex flex-wrap gap-1.5">
             <Button size="sm" variant="ghost" onClick={() => useStore.getState().set({ globalSettingsOpen: true, globalSettingsTab: 'subscriptions' })}>Manage subscriptions</Button>
             <Button size="sm" variant="ghost" onClick={() => useStore.getState().set({ globalSettingsOpen: true, globalSettingsTab: 'workers' })}>

@@ -38,7 +38,7 @@ export function setBudget(input: unknown): OpenRouterBudget {
   return budget()
 }
 export class OpenRouterRefusal extends Error {
-  constructor(public code: 'aide_budget_exhausted' | 'aide_pricing_unavailable' | 'aide_unsupported_request', message: string) { super(message) }
+  constructor(public code: 'aide_budget_exhausted' | 'aide_pricing_unavailable' | 'aide_unsupported_request' | 'aide_missing_key', message: string) { super(message) }
 }
 export interface Reservation { id: string; credential_id: string; week_start: number; model: string; reserved_units: number; actual_units: number | null; generation_id: string | null; created_at: number; finished_at: number | null }
 export function reserve(model: string, credentialId: string, units: number, now = Date.now()): string {

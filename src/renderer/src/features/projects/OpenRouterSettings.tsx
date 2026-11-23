@@ -222,7 +222,7 @@ export function OpenRouterSettingsPanel() {
       <summary className="cursor-pointer">About OpenRouter in aIDE</summary>
       <div className="mt-2 space-y-2">
         <p>Includes task roles, chat, titles, retries and follow-up rounds across every project. Weeks start Monday at 00:00 UTC. Subscription quotas and API-equivalent estimates are separate.</p>
-        <p>Requires Codex CLI. Models need tool calling; planning, review and chat also need structured output. Native image generation and paid web search are unavailable. Unbounded pricing is refused before spending.</p>
+        <p>Runs directly against the OpenRouter Chat Completions API with aIDE&rsquo;s built-in tool runtime (no Codex CLI required). Models need tool calling; planning, review and chat also need structured output. Native image generation and paid web search are unavailable. Unbounded pricing is refused before spending.</p>
         <a href="https://openrouter.ai/settings/keys" target="_blank" rel="noreferrer" className="text-accent underline">OpenRouter keys · optional additional key-side limit</a>
       </div>
     </details>

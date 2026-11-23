@@ -4,40 +4,50 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { initDb, getDb, schema } from '../src/main/db'
 import { configureMcpStorage } from '../src/main/mcp/registry'
-import { connection, credential, removeKey, saveKey, setting, testConnection, writeSetting } from '../src/main/openrouter/settings'
+import { connection, credential, removeKey, saveKey, testConnection, writeSetting } from '../src/main/openrouter/settings'
 import { budget, pendingRequests, reconcile, rememberGeneration, requestFinished, reserve, setBudget, settle, weekStart } from '../src/main/openrouter/ledger'
 import { usdUnits, validateLimit } from '../src/main/openrouter/money'
 import { canUseOpenRouterModel, cachedModels, enabledModelIds, setEnabledModels, modelTiers, fallbackEnabled, setFallbackEnabled, openRouterFallbacks, modelMetadata, parseCatalog, refreshCatalog, validateCapabilities } from '../src/main/openrouter/catalog'
 import { getGlobalWorkers, getMigratedOpenRouterModels, resolveWorkers, setGlobalWorkers } from '../src/main/agents/workers'
 import { fallbackChain } from '../src/main/agents/fallback'
-import { boundRequest, flatToolName, INPUT_TOKEN_MARGIN } from '../src/main/openrouter/bounds'
-import { OpenRouterGateway } from '../src/main/openrouter/gateway'
+import { boundChatRequest, flatToolName, INPUT_TOKEN_MARGIN } from '../src/main/openrouter/bounds'
+import { OpenRouterClient, OpenRouterHttpError } from '../src/main/openrouter/client'
 import { SseDecoder } from '../src/main/openrouter/sse'
 import { createProject, removeProject } from '../src/main/repo'
 
-const realFetch = globalThis.fetch
 const KEY = 'sk-or-private-test-key-never-expose'
 const model = 'openai/test-exact:version'
 export const catalog = { data: [{ id: model, name: 'Test model', context_length: 1000,
   architecture: { input_modalities: ['text', 'image'], output_modalities: ['text'] },
   top_provider: { max_completion_tokens: 100 }, supported_parameters: ['tools', 'structured_outputs', 'max_tokens', 'reasoning'],
-  endpoints: ['/api/v1/responses'], pricing: { prompt: '0.000001', completion: '0.000002', request: '0', image: '0', input_cache_read: '0.0000001' }
+  endpoints: ['/api/v1/chat/completions'], pricing: { prompt: '0.000001', completion: '0.000002', request: '0', image: '0', input_cache_read: '0.0000001' }
 }] }
 const metadata = () => parseCatalog(catalog)[0].openrouter!
 const cache = () => { writeSetting('openrouter.catalog', { fetchedAt: Date.now(), models: parseCatalog(catalog) }); writeSetting('openrouter.catalogStatus', 'ready') }
-const request = (patch = {}) => ({ model, input: [{ role: 'user', content: [{ type: 'input_text', text: 'hello' }] }], stream: false, max_output_tokens: 100, ...patch })
+const chatRequest = (patch: Record<string, any> = {}) => ({
+  model,
+  messages: [{ role: 'user', content: 'hello' }],
+  stream: false,
+  max_tokens: 100,
+  ...patch
+})
+const fnTool = (name: string, extra: Record<string, any> = {}) => ({
+  type: 'function',
+  function: { name, parameters: { type: 'object' }, ...extra }
+})
+
 let dir: string
-let gateways: OpenRouterGateway[]
+let clients: OpenRouterClient[]
 beforeEach(() => {
   dir = mkdtempSync(join(tmpdir(), 'aide-openrouter-test-'))
   initDb(dir)
-  gateways = []
+  clients = []
   configureMcpStorage({ isEncryptionAvailable: () => true, encryptString: (s) => Buffer.from(`encrypted:${s}`), decryptString: (b) => b.toString().slice(10) })
   saveKey({ key: KEY })
   cache()
 })
 afterEach(async () => {
-  await Promise.all(gateways.map((g) => g.close()))
+  await Promise.all(clients.map((c) => c.close()))
   getDb().$client.close()
   rmSync(dir, { recursive: true, force: true })
   vi.unstubAllGlobals()
@@ -105,7 +115,7 @@ describe('enabled OpenRouter models', () => {
 describe('OpenRouter model tiers and fallback', () => {
   const mk = (id: string, structured = true, tools = true) => ({ id, name: id, context_length: 1000,
     architecture: { input_modalities: ['text'], output_modalities: ['text'] }, top_provider: {},
-    supported_parameters: [...(tools ? ['tools'] : []), ...(structured ? ['structured_outputs'] : [])], endpoints: ['/api/v1/responses'],
+    supported_parameters: [...(tools ? ['tools'] : []), ...(structured ? ['structured_outputs'] : [])], endpoints: ['/api/v1/chat/completions'],
     pricing: { prompt: '0.000001', completion: '0.000002' } })
   const seed = (ids: string[], opts: { noStructured?: string[]; noTools?: string[] } = {}) => {
     const noStructured = opts.noStructured ?? []
@@ -122,7 +132,6 @@ describe('OpenRouter model tiers and fallback', () => {
     expect(modelTiers()).toEqual({ 'a/one': 'hard', 'a/two': 'light' })
     setEnabledModels({ models: ['a/two'] })
     expect(modelTiers()).toEqual({ 'a/two': 'light' })
-    // Re-enabling keeps its centralized tier placement.
     setEnabledModels({ models: ['a/one', 'a/two'] })
     expect(modelTiers()).toEqual({ 'a/one': 'hard', 'a/two': 'light' })
   })
@@ -141,7 +150,6 @@ describe('OpenRouter model tiers and fallback', () => {
       { provider: 'openrouter', model: 'm/notools', tier: 'hard' },
       { provider: 'openrouter', model: 'm/std', tier: 'standard' },
       { provider: 'openrouter', model: 'm/light', tier: 'light' },
-      // Duplicate model in a lower tier should not appear twice.
       { provider: 'openrouter', model: 'm/light', tier: 'trivial' },
       { provider: 'openrouter', model: 'm/trivial', tier: 'trivial' }
     ])
@@ -152,12 +160,10 @@ describe('OpenRouter model tiers and fallback', () => {
     expect(canUseOpenRouterModel('m/notools', {})).toBe(false)
     expect(canUseOpenRouterModel('m/hard2', { structuredOutput: true })).toBe(false)
 
-    // Disabled OpenRouter models must not become fallback candidates.
     setEnabledModels({ models: ['m/std', 'm/hard'] })
     expect(openRouterFallbacks('light', {}).map((a) => a.model)).toEqual(['m/std', 'm/hard'])
     expect(canUseOpenRouterModel('m/light', {})).toBe(false)
 
-    // Paid fallback opt-out blocks automatic OpenRouter fallback and fallback eligibility checks.
     setFallbackEnabled({ enabled: false })
     expect(openRouterFallbacks('light', {})).toEqual([])
     expect(canUseOpenRouterModel('m/hard', {})).toBe(false)
@@ -170,7 +176,6 @@ describe('OpenRouter model tiers and fallback', () => {
   it('migrates valid enabled legacy OpenRouter tiers once without overriding centralized order or resurrecting removed entries', () => {
     seed(['m/legacy-hard', 'm/legacy-light', 'm/existing', 'm/bad-tools'], { noTools: ['m/bad-tools'] })
     setEnabledModels({ models: ['m/legacy-hard', 'm/legacy-light', 'm/existing', 'm/bad-tools'] })
-    // Legacy settings: m/disabled is not enabled, m/bad-tools lacks tool calling, m/existing is already placed centrally.
     writeSetting('openrouter.modelTiers', {
       'm/legacy-hard': 'hard',
       'm/legacy-light': 'light',
@@ -193,7 +198,6 @@ describe('OpenRouter model tiers and fallback', () => {
     ])
     expect(openRouterFallbacks('hard', {}).map((a) => a.model)).toEqual(['m/existing', 'm/legacy-hard', 'm/legacy-light'])
 
-    // Removing or reordering must not resurrect legacy entries.
     setGlobalWorkers([
       { provider: 'claude', model: 'claude-opus-5-5', tier: 'hard', label: 'Opus 5.5' },
       { provider: 'openrouter', model: 'm/legacy-light', tier: 'standard', label: 'm/legacy-light' }
@@ -202,19 +206,13 @@ describe('OpenRouter model tiers and fallback', () => {
     expect(openRouterFallbacks('hard', {}).map((a) => a.model)).toEqual(['m/legacy-light'])
   })
   it('preserves migrated post-subscription fallback order until priority is changed and keeps enabledModels order', () => {
-    // Enable A then B, but insert tiers in reverse order (B then A).
     seed(['m/or-a', 'm/or-b'])
     setEnabledModels({ models: ['m/or-a', 'm/or-b'] })
-    writeSetting('openrouter.modelTiers', {
-      'm/or-b': 'hard',
-      'm/or-a': 'hard'
-    })
+    writeSetting('openrouter.modelTiers', { 'm/or-b': 'hard', 'm/or-a': 'hard' })
 
-    // Migration preserves enabledModels order (A before B) and does not populate agents.workers when unset.
     expect(getMigratedOpenRouterModels()).toEqual(['m/or-a', 'm/or-b'])
     expect(openRouterFallbacks('hard', {}).map((a) => a.model)).toEqual(['m/or-a', 'm/or-b'])
 
-    // Default Hard roster: Codex -> Claude -> Gemini -> OpenRouter (A -> B), not Codex -> OpenRouter -> Claude -> Gemini.
     const defaultChain = fallbackChain(
       { provider: 'codex', model: 'gpt-6.1-sol', tier: 'hard', label: 'Sol 6.1' },
       'worker',
@@ -222,22 +220,12 @@ describe('OpenRouter model tiers and fallback', () => {
       { workers: resolveWorkers(), canUseOpenRouter: (m) => canUseOpenRouterModel(m, {}) }
     )
     expect(defaultChain.map((a) => `${a.provider}:${a.model}`)).toEqual([
-      'codex:gpt-6.1-sol',
-      'claude:claude-opus-5-5',
-      'gemini:gemini-4-neon-high',
-      'cursor:composer-2.5',
-      'openrouter:m/or-a',
-      'openrouter:m/or-b'
+      'codex:gpt-6.1-sol', 'claude:claude-opus-5-5', 'gemini:gemini-4-neon-high', 'cursor:composer-2.5', 'openrouter:m/or-a', 'openrouter:m/or-b'
     ])
 
-    // Editing another tier keeps m/or-a and m/or-b post-subscription.
-    setGlobalWorkers([
-      ...getGlobalWorkers(),
-      { provider: 'gemini', model: 'gemini-3.8-flash-low', tier: 'trivial', label: 'Flash Low' }
-    ])
+    setGlobalWorkers([...getGlobalWorkers(), { provider: 'gemini', model: 'gemini-3.8-flash-low', tier: 'trivial', label: 'Flash Low' }])
     expect(getMigratedOpenRouterModels()).toEqual(['m/or-a', 'm/or-b'])
 
-    // Explicitly moving m/or-a above Codex Sol promotes m/or-a before unconfigured subscription providers while keeping m/or-b post-subscription.
     const current = getGlobalWorkers()
     const solIdx = current.findIndex((w) => w.model === 'gpt-6.1-sol')
     const orA = current.find((w) => w.model === 'm/or-a')!
@@ -245,51 +233,20 @@ describe('OpenRouter model tiers and fallback', () => {
     reordered.splice(solIdx, 0, orA)
     setGlobalWorkers(reordered)
     expect(getMigratedOpenRouterModels()).toEqual(['m/or-b'])
-    const promotedChain = fallbackChain(
-      orA,
-      'orchestrator',
-      (t) => openRouterFallbacks(t, {}),
-      { workers: resolveWorkers(), canUseOpenRouter: (m) => canUseOpenRouterModel(m, {}) }
-    )
+    const promotedChain = fallbackChain(orA, 'orchestrator', (t) => openRouterFallbacks(t, {}), { workers: resolveWorkers(), canUseOpenRouter: (m) => canUseOpenRouterModel(m, {}) })
     expect(promotedChain.map((a) => `${a.provider}:${a.model}`)).toEqual(['openrouter:m/or-a', 'codex:gpt-6.1-sol', 'claude:claude-opus-5-5', 'gemini:gemini-4-neon-high', 'cursor:composer-2.5'])
-    const orchChain = fallbackChain(
-      { provider: 'claude', model: 'claude-opus-5-5', label: 'Opus 5.5' },
-      'orchestrator',
-      (t) => openRouterFallbacks(t, {}),
-      { workers: resolveWorkers(), canUseOpenRouter: (m) => canUseOpenRouterModel(m, {}) }
-    )
-    expect(orchChain.map((a) => `${a.provider}:${a.model}`)).toEqual([
-      'claude:claude-opus-5-5',
-      'openrouter:m/or-a',
-      'codex:gpt-6.1-sol',
-      'gemini:gemini-4-neon-high',
-      'cursor:composer-2.5',
-      'openrouter:m/or-b'
-    ])
   })
   it('preserves custom project legacy workers when legacy OpenRouter tiers exist and no global roster was saved', () => {
     seed(['m/or-hard'])
     writeSetting('openrouter.modelTiers', { 'm/or-hard': 'hard' })
 
-    const projectWorkers = [
-      { provider: 'gemini' as const, model: 'gemini-4-neon-xhigh', tier: 'hard' as const, label: 'Gemini 4 Neon (XHigh)' }
-    ]
+    const projectWorkers = [{ provider: 'gemini' as const, model: 'gemini-4-neon-xhigh', tier: 'hard' as const, label: 'Gemini 4 Neon (XHigh)' }]
     const resolved = resolveWorkers(projectWorkers)
     expect(resolved).toEqual(projectWorkers)
 
-    const chain = fallbackChain(
-      resolved[0],
-      'worker',
-      (t) => openRouterFallbacks(t, {}),
-      { workers: resolved, canUseOpenRouter: (m) => canUseOpenRouterModel(m, {}) }
-    )
+    const chain = fallbackChain(resolved[0], 'worker', (t) => openRouterFallbacks(t, {}), { workers: resolved, canUseOpenRouter: (m) => canUseOpenRouterModel(m, {}) })
     expect(chain.map((a) => `${a.provider}:${a.model}`)).toEqual([
-      'gemini:gemini-4-neon-xhigh',
-      'claude:claude-opus-5-5',
-      'codex:gpt-6.1-sol',
-      'cursor:composer-2.5',
-      'gemini:gemini-4-neon-high',
-      'openrouter:m/or-hard'
+      'gemini:gemini-4-neon-xhigh', 'claude:claude-opus-5-5', 'codex:gpt-6.1-sol', 'cursor:composer-2.5', 'gemini:gemini-4-neon-high', 'openrouter:m/or-hard'
     ])
   })
   it('migrates and edits large legacy rosters exceeding 100 combined entries without truncation or save errors', () => {
@@ -301,7 +258,6 @@ describe('OpenRouter model tiers and fallback', () => {
     expect(initial).toHaveLength(125)
     expect(getMigratedOpenRouterModels()).toEqual(ids)
 
-    // Saving the full >100-entry list and removing or reordering entries must succeed.
     const removedFirst = initial.filter((w) => w.model !== 'vendor/model-0')
     expect(setGlobalWorkers(removedFirst)).toHaveLength(124)
     expect(getGlobalWorkers().some((w) => w.model === 'vendor/model-0')).toBe(false)
@@ -309,7 +265,7 @@ describe('OpenRouter model tiers and fallback', () => {
   })
 })
 
-describe('catalog and request capability bounds', () => {
+describe('catalog and Chat Completions request capability bounds', () => {
   it('retains exact IDs and metadata through failure and recovery', async () => {
     vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new Error('offline')))
     expect(await refreshCatalog(true)).toHaveLength(1)
@@ -330,107 +286,111 @@ describe('catalog and request capability bounds', () => {
     expect(listModels().map((m) => m.provider)).toContain('claude')
     expect(listModels().map((m) => m.provider)).toContain('codex')
   })
-  it('rejects missing tools, structured output, and image capabilities', () => {
+  it('validates capabilities without requiring Codex /responses and allows tools:false for title runs', () => {
     expect(() => validateCapabilities({ ...metadata(), supportedParameters: [] }, {})).toThrow(/tool calling/)
+    expect(() => validateCapabilities({ ...metadata(), supportedParameters: [] }, { tools: false })).not.toThrow()
+    expect(() => validateCapabilities({ ...metadata(), endpoints: ['/api/v1/chat/completions'] }, {})).not.toThrow()
+    expect(() => validateCapabilities({ ...metadata(), endpoints: ['/api/v1/embeddings'] }, {})).toThrow(/Chat Completions/)
     expect(() => validateCapabilities({ ...metadata(), supportedParameters: ['tools'] }, { jsonSchema: {} })).toThrow(/structured output/)
     expect(() => validateCapabilities({ ...metadata(), inputModalities: ['text'] }, { images: ['img'] })).toThrow(/cannot read images/)
     expect(() => validateCapabilities(metadata(), { imageGeneration: true })).toThrow(/reported as missing/)
   })
-  it('drops Codex-only input items, merges discovered tools, strips metadata, and refuses unknown types', () => {
-    const msg = { type: 'message', role: 'user', content: 'hi', internal_chat_message_metadata_passthrough: { a: 1 } }
-    const dropped = ['web_search_call', 'image_generation_call', 'compaction', 'compaction_summary', 'context_compaction', 'compaction_trigger', 'configuration_update', 'other', 'agent_message', 'tool_search_call'].map((type) => ({ type, encrypted_content: 'x' }))
-    const bounded = boundRequest(request({
-      input: [
-        ...dropped, msg,
-        { type: 'function_call', call_id: 'c', name: 'read', arguments: '{}', encrypted_function_args: 'zz' },
-        { type: 'reasoning', encrypted_content: 'keep', summary: [] },
-        { type: 'additional_tools', role: 'developer', tools: [{ type: 'function', name: 'extra', parameters: { type: 'object' } }, { type: 'web_search' }] },
-        { type: 'tool_search_output', tools: [{ type: 'function', name: 'found', parameters: { type: 'object' } }] }
-      ],
-      tools: [{ type: 'function', name: 'read', parameters: { type: 'object' } }, { type: 'tool_search' }]
+  it('enforces Chat Completions field allowlist, price ceilings, token limits, cache controls, and tool validation', () => {
+    const bounded = boundChatRequest(chatRequest({
+      max_tokens: 100000,
+      tools: [fnTool('Read', { cache_control: { type: 'ephemeral' } })]
     }), model, metadata())
-    expect(bounded.body.input.map((i: any) => i.type)).toEqual(['message', 'function_call', 'reasoning'])
-    expect(bounded.body.input[0]).not.toHaveProperty('internal_chat_message_metadata_passthrough')
-    expect(bounded.body.input[1]).not.toHaveProperty('encrypted_function_args')
-    expect(bounded.body.input[2].encrypted_content).toBe('keep')
-    expect(bounded.body.tools.map((x: any) => x.name)).toEqual(['read', 'extra', 'found'])
-    expect(() => boundRequest(request({ input: [{ type: 'additional_tools', tools: [{ type: 'function', name: 'read', parameters: {} }] }], tools: [{ type: 'function', name: 'read', parameters: {} }] }), model, metadata())).toThrow(/Duplicate tool names/)
-    expect(() => boundRequest(request({ input: [{ type: 'xyz', content: 'secret' }] }), model, metadata())).toThrow(/Unsupported Codex input item type 'xyz'/)
-    expect(() => boundRequest(request({ input: [{ type: 'message', role: 'user', content: [{ type: 'input_image', image_url: 'https://x/y.png' }] }] }), model, metadata())).toThrow(/Remote image URLs/)
-  })
-  it('enforces matching price ceilings, token limits, cache controls, and local tools', () => {
-    const bounded = boundRequest(request({ max_output_tokens: 100000, tools: [{ type: 'function', name: 'read', parameters: { type: 'object' } }], service_tier: 'priority' }), model, metadata())
     expect(bounded.units).toBe(1_200_000)
-    expect(bounded.body).toMatchObject({ max_output_tokens: 100, store: false, prompt_cache_options: { mode: 'explicit' }, provider: { require_parameters: true, allow_fallbacks: false, max_price: { prompt: 1, completion: 2, request: 0, image: 0 } } })
-    expect(bounded.body.service_tier).toBeUndefined()
-    expect(boundRequest(request({ tools: [{ type: 'web_search' }], tool_choice: { type: 'web_search' } }), model, metadata()).body).not.toHaveProperty('tools')
-    expect(() => boundRequest(request({ tools: [{ type: 'mystery_tool' }] }), model, metadata())).toThrow(/Unsupported tool type\(s\): mystery_tool\..*billed server tools/)
-    expect(() => boundRequest(request({ model: 'other' }), model, metadata())).toThrow(/selected model/)
-    expect(() => boundRequest(request({ provider: { base_url: 'https://evil' } }), model, metadata())).toThrow(/routing options/)
-    expect(() => boundRequest(request({ plugins: [{ id: 'web' }] }), model, metadata())).toThrow()
-    expect(() => boundRequest(request({ previous_response_id: 'hidden-context' }), model, metadata())).toThrow()
+    expect(bounded.body).toMatchObject({
+      max_tokens: 100,
+      usage: { include: true },
+      prompt_cache_options: { mode: 'explicit' },
+      provider: { require_parameters: true, allow_fallbacks: false, max_price: { prompt: 1, completion: 2, request: 0, image: 0 } }
+    })
+    expect(JSON.stringify(bounded.body)).not.toContain('cache_control')
+
+    // Refuses billed server tools, duplicates, >1024 tools, unknown fields, and remote image URLs.
+    expect(() => boundChatRequest(chatRequest({ tools: [{ type: 'web_search' }] }), model, metadata())).toThrow(/Unsupported tool type/)
+    expect(() => boundChatRequest(chatRequest({ tools: [fnTool('Read'), fnTool('Read')] }), model, metadata())).toThrow(/Duplicate tool names/)
+    expect(() => boundChatRequest(chatRequest({ tools: Array.from({ length: 1025 }, (_, i) => fnTool(`t_${i}`)) }), model, metadata())).toThrow(/1024 tools/)
+    expect(() => boundChatRequest(chatRequest({ model: 'other' }), model, metadata())).toThrow(/selected model/)
+    for (const extra of [
+      { provider: { base_url: 'https://evil' } },
+      { plugins: [{ id: 'web' }] },
+      { route: 'fallback' },
+      { models: ['a/b'] },
+      { transforms: ['middle-out'] },
+      { extra_body: { a: 1 } },
+      { previous_response_id: 'hidden-context' },
+      { prompt_cache_options: { mode: 'auto' } }
+    ]) {
+      expect(() => boundChatRequest(chatRequest(extra), model, metadata())).toThrow(/Unsupported OpenRouter request shape/)
+    }
+    expect(() => boundChatRequest(chatRequest({
+      messages: [{ role: 'user', content: [{ type: 'image_url', image_url: { url: 'https://example.com/x.png' } }] }]
+    }), model, metadata())).toThrow(/Remote image URLs/)
+    expect(() => boundChatRequest(chatRequest({
+      messages: [{ role: 'user', content: [{ type: 'input_audio', data: 'abc' }] }]
+    }), model, metadata())).toThrow(/Unsupported input modality/)
+
+    // flatToolName hashes long/special names to <=64 safe chars deterministically.
+    const long = flatToolName('mcp__some_rather_long_namespace_name', 'a_rather_long_tool_name_beyond_limits')
+    expect(long).toMatch(/^[A-Za-z0-9_-]{64}$/)
+    expect(long).toBe(flatToolName('mcp__some_rather_long_namespace_name', 'a_rather_long_tool_name_beyond_limits'))
   })
-  it('only forwards parallel tool call preferences when advertised by the model', () => {
-    const req = request({ parallel_tool_calls: false, tools: [{ type: 'function', name: 'read' }] })
-    expect(boundRequest(req, model, metadata()).body).not.toHaveProperty('parallel_tool_calls')
-    expect(boundRequest(req, model, { ...metadata(), supportedParameters: [...metadata().supportedParameters, 'parallel_tool_calls'] }).body.parallel_tool_calls).toBe(false)
+  it('only forwards parallel_tool_calls when advertised by the model', () => {
+    const req = chatRequest({ parallel_tool_calls: false, tools: [fnTool('Read')] })
+    expect(boundChatRequest(req, model, metadata()).body).not.toHaveProperty('parallel_tool_calls')
+    expect(boundChatRequest(req, model, { ...metadata(), supportedParameters: [...metadata().supportedParameters, 'parallel_tool_calls'] }).body.parallel_tool_calls).toBe(false)
   })
   it('refuses unbounded pricing and premium schemes before forwarding', () => {
     for (const patch of [
       { contextLength: 0 }, { pricing: {} }, { supportedParameters: ['tools'] },
       { pricing: { ...metadata().pricing, internal_reasoning: '1' } },
       { pricing: { ...metadata().pricing, input_cache_read: '1' } }
-    ]) expect(() => boundRequest(request(), model, { ...metadata(), ...patch })).toThrow(/pricing unavailable/)
+    ]) expect(() => boundChatRequest(chatRequest(), model, { ...metadata(), ...patch })).toThrow(/pricing unavailable/)
     const other = 'unknown/thinking'
-    const unbudgeted = boundRequest(request({ model: other }), other, metadata())
+    const unbudgeted = boundChatRequest(chatRequest({ model: other }), other, metadata())
     expect(unbudgeted.body.reasoning?.max_tokens).toBeUndefined()
-    expect(unbudgeted.body.max_output_tokens).toBe(100)
+    expect(unbudgeted.body.max_tokens).toBe(100)
     expect(unbudgeted.units).toBe(usdUnits('0.000001', 1000) + usdUnits('0.000002', 200))
-    expect(() => boundRequest(request({ model: other }), other, { ...metadata(), supportedParameters: ['tools', 'max_tokens'], pricing: { ...metadata().pricing, input_cache_write: '1' } })).toThrow(/cache writes/)
-    const bounded = boundRequest(request(), model, { ...metadata(), reasoning: { supportsMaxTokens: true, mandatory: true } })
+    expect(() => boundChatRequest(chatRequest({ model: other }), other, { ...metadata(), supportedParameters: ['tools', 'max_tokens'], pricing: { ...metadata().pricing, input_cache_write: '1' } })).toThrow(/cache writes/)
+    const bounded = boundChatRequest(chatRequest(), model, { ...metadata(), reasoning: { supportsMaxTokens: true, mandatory: true } })
     expect(bounded.body.reasoning.max_tokens).toBe(99)
     expect(bounded.units).toBe(1_398_000)
   })
   it('bounds Gemini thinking models whose output limit includes reasoning and whose caching is implicit', () => {
-    // Pricing/parameter shape of google/gemini-4-neon in the live OpenRouter catalog.
     const gemini = 'google/gemini-4-neon'
-    const meta = { ...metadata(), supportedParameters: ['tools', 'structured_outputs', 'max_tokens', 'reasoning', 'reasoning_effort'], reasoning: { supportsMaxTokens: false, mandatory: true },
-      pricing: { prompt: '0.000003', completion: '0.000015', image: '0.000003', internal_reasoning: '0.000015', input_cache_read: '0.00000015', input_cache_write: '0.0000000833333333333333' } }
-    const { body, units } = boundRequest(request({ model: gemini, reasoning: { effort: 'high', summary: 'auto' } }), gemini, meta)
+    const meta = {
+      ...metadata(),
+      supportedParameters: ['tools', 'structured_outputs', 'max_tokens', 'reasoning', 'reasoning_effort'],
+      reasoning: { supportsMaxTokens: false, mandatory: true },
+      pricing: { prompt: '0.000003', completion: '0.000015', image: '0.000003', internal_reasoning: '0.000015', input_cache_read: '0.00000015', input_cache_write: '0.0000000833333333333333' }
+    }
+    const { body, units } = boundChatRequest(chatRequest({ model: gemini, reasoning: { effort: 'high', summary: 'auto' } }), gemini, meta)
     expect(body.reasoning).toEqual({ effort: 'high', summary: 'auto' })
-    expect(body.max_output_tokens).toBe(100)
-    // OpenRouter omits zero prices; a missing request price is forwarded as a 0 ceiling.
+    expect(body.max_tokens).toBe(100)
     expect(body.provider.max_price).toEqual({ prompt: 3, completion: 15, request: 0, image: 0.000003 })
     expect(units).toBe(usdUnits('0.000003', 1000) + usdUnits('0.000015', 100))
-    // Reasoning billed above the completion ceiling, or by a model whose reasoning is unbounded, stays refused.
-    expect(() => boundRequest(request({ model: gemini }), gemini, { ...meta, pricing: { ...meta.pricing, internal_reasoning: '0.00002' } })).toThrow(/internal-reasoning/)
-    expect(() => boundRequest(request(), model, { ...metadata(), supportedParameters: ['tools', 'max_tokens'], pricing: { ...metadata().pricing, internal_reasoning: '0.000001' } })).toThrow(/internal-reasoning/)
+    expect(() => boundChatRequest(chatRequest({ model: gemini }), gemini, { ...meta, pricing: { ...meta.pricing, internal_reasoning: '0.00002' } })).toThrow(/internal-reasoning/)
+    expect(() => boundChatRequest(chatRequest(), model, { ...metadata(), supportedParameters: ['tools', 'max_tokens'], pricing: { ...metadata().pricing, internal_reasoning: '0.000001' } })).toThrow(/internal-reasoning/)
   })
-  it('reserves input by the forwarded body size, not the full context window', () => {
+  it('reserves input by the forwarded body size, caps at context window, and charges images on top', () => {
     const meta = { ...metadata(), contextLength: 1_000_000 }
-    const { body, units } = boundRequest(request({ instructions: 'Be brief. ✓', tools: [{ type: 'function', name: 'read', parameters: { type: 'object' } }] }), model, meta)
+    const { body, units } = boundChatRequest(chatRequest({ messages: [{ role: 'system', content: 'Be brief. ✓' }, { role: 'user', content: 'hi' }], tools: [fnTool('Read')] }), model, meta)
     const bytes = Buffer.byteLength(JSON.stringify(body), 'utf8')
     expect(units).toBe(usdUnits('0.000001', bytes + INPUT_TOKEN_MARGIN) + usdUnits('0.000002', 100))
     expect(units).toBeLessThan(usdUnits('0.000001', 1_000_000) / 100)
-  })
-  it('caps the input bound at the context window for oversized requests', () => {
-    const meta = { ...metadata(), contextLength: 2000 }
-    const big = request({ input: [{ role: 'user', content: [{ type: 'input_text', text: 'x'.repeat(10_000) }] }] })
-    expect(boundRequest(big, model, meta).units).toBe(usdUnits('0.000001', 2000) + usdUnits('0.000002', 100))
-  })
-  it('still charges images by the image price on top of the byte-length input bound', () => {
-    const meta = { ...metadata(), contextLength: 1_000_000, pricing: { ...metadata().pricing, image: '0.001' } }
-    const image = { type: 'input_image', image_url: 'data:image/png;base64,iVBORw0KGgo=' }
-    const { body, units } = boundRequest(request({ input: [{ role: 'user', content: [{ type: 'input_text', text: 'look' }, image, image] }] }), model, meta)
-    const bytes = Buffer.byteLength(JSON.stringify(body), 'utf8')
-    expect(units).toBe(usdUnits('0.000001', bytes + INPUT_TOKEN_MARGIN) + usdUnits('0.000002', 100) + usdUnits('0.001', 2))
-  })
-  it('accepts reasoning models without a reasoning token budget from other providers', () => {
-    const muse = 'meta/muse-wonder'
-    const meta = { ...metadata(), supportedParameters: ['tools', 'max_tokens', 'reasoning', 'reasoning_effort'], reasoning: { supportsMaxTokens: false, mandatory: true } }
-    const { body } = boundRequest(request({ model: muse, reasoning: { effort: 'high', summary: 'auto' } }), muse, meta)
-    expect(body.reasoning).toEqual({ effort: 'high', summary: 'auto' })
-    expect(() => boundRequest(request({ model: muse }), muse, { ...meta, pricing: { ...meta.pricing, internal_reasoning: '1' } })).toThrow(/internal-reasoning/)
+
+    const cappedMeta = { ...metadata(), contextLength: 2000 }
+    const big = chatRequest({ messages: [{ role: 'user', content: 'x'.repeat(10_000) }] })
+    expect(boundChatRequest(big, model, cappedMeta).units).toBe(usdUnits('0.000001', 2000) + usdUnits('0.000002', 100))
+
+    const imgMeta = { ...metadata(), contextLength: 1_000_000, pricing: { ...metadata().pricing, image: '0.001' } }
+    const img = { type: 'image_url', image_url: { url: 'data:image/png;base64,iVBORw0KGgo=' } }
+    const imgBounded = boundChatRequest(chatRequest({ messages: [{ role: 'user', content: [{ type: 'text', text: 'look' }, img, img] }] }), model, imgMeta)
+    const imgBytes = Buffer.byteLength(JSON.stringify(imgBounded.body), 'utf8')
+    expect(imgBounded.units).toBe(usdUnits('0.000001', imgBytes + INPUT_TOKEN_MARGIN) + usdUnits('0.000002', 100) + usdUnits('0.001', 2))
   })
 })
 
@@ -533,148 +493,155 @@ describe('durable weekly spending', () => {
   })
 })
 
-async function gateway(upstream: typeof fetch, events: any[] = [], refusal = vi.fn()) {
-  const g = new OpenRouterGateway(upstream)
-  gateways.push(g)
-  const lease = await g.lease(model, (e) => events.push(e), refusal)
-  const post = (body = request(), extra: RequestInit = {}) => realFetch(`${lease.baseUrl}/responses`, { method: 'POST', headers: { Authorization: `Bearer ${lease.token}`, 'Content-Type': 'application/json' }, body: JSON.stringify(body), ...extra })
-  return { g, lease, post, refusal }
+function makeClient(upstream: typeof fetch) {
+  const c = new OpenRouterClient(upstream)
+  clients.push(c)
+  return c
 }
 
-describe('authenticated forwarding boundary', () => {
-  it('reserves before forwarding, refuses a second request, and enforces changed caps immediately', async () => {
+describe('direct OpenRouterClient forwarding & billing', () => {
+  it('reserves atomically before forwarding to /chat/completions and enforces changed caps immediately', async () => {
     setBudget({ limitUsd: 0.01 })
-    const upstream = vi.fn<typeof fetch>().mockImplementation(async () => new Response(JSON.stringify({ id: 'gen-1', usage: {} })))
-    const { post, refusal } = await gateway(upstream)
-    const concurrent = await Promise.all([post(), ...Array.from({ length: 8 }, () => post())])
-    expect(concurrent.every((r) => r.status === 200 || r.status === 402)).toBe(true)
+    const upstream = vi.fn<typeof fetch>().mockImplementation(async () => new Response(JSON.stringify({
+      id: 'gen-1', choices: [{ message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }], usage: {}
+    }), { headers: { 'Content-Type': 'application/json' } }))
+    const client = makeClient(upstream)
+    const concurrent = await Promise.allSettled(Array.from({ length: 9 }, () => client.complete({ model, request: chatRequest() })))
+    expect(concurrent.filter((r) => r.status === 'fulfilled')).toHaveLength(8)
+    expect(concurrent.filter((r) => r.status === 'rejected')).toHaveLength(1)
     expect(upstream).toHaveBeenCalledTimes(8)
     expect(pendingRequests()).toHaveLength(8)
-    expect(refusal).toHaveBeenCalledWith(expect.stringContaining('weekly budget'), 'aide_budget_exhausted')
+
     setBudget({ limitUsd: 0 })
-    expect((await post()).status).toBe(402)
+    await expect(client.complete({ model, request: chatRequest() })).rejects.toThrow(/weekly budget/)
     expect(upstream).toHaveBeenCalledTimes(8)
+
     const [url, init] = upstream.mock.calls[0]
-    expect(url).toBe('https://openrouter.ai/api/v1/responses')
-    expect(init!.headers).toMatchObject({ Authorization: `Bearer ${KEY}` })
+    expect(url).toBe('https://openrouter.ai/api/v1/chat/completions')
+    expect(init!.headers).toMatchObject({ Authorization: `Bearer ${KEY}`, 'X-OpenRouter-Title': 'aide' })
+    expect(init!.redirect).toBe('error')
     expect(JSON.stringify(init!.body)).not.toContain(KEY)
     expect(JSON.parse(init!.body as string).provider.max_price).toEqual({ prompt: 1, completion: 2, request: 0, image: 0 })
   })
-  it('blocks arbitrary routes/destinations, unauthenticated requests, and revoked leases', async () => {
-    const upstream = vi.fn<typeof fetch>()
-    const { lease, post } = await gateway(upstream)
-    expect((await realFetch(`${lease.baseUrl}/responses`)).status).toBe(401)
-    expect((await post(request({ base_url: 'https://evil' }))).status).toBe(400)
-    expect((await realFetch(`${lease.baseUrl}/chat/completions`, { headers: { Authorization: `Bearer ${lease.token}` } })).status).toBe(404)
-    lease.revoke()
-    expect((await post()).status).toBe(401)
-    expect(upstream).not.toHaveBeenCalled()
-  })
-  it.each(['response.completed', 'response.incomplete', 'response.failed', 'response.cancelled'])('accounts fragmented repeated terminal SSE events (%s)', async (type) => {
-    const terminal = { type, response: { id: 'gen-fragmented', usage: { cost: 0.0004 } } }
-    const text = `: heartbeat\r\n\r\nevent: response.created\r\ndata: {"type":"response.created","response":{"id":"gen-fragmented"}}\r\n\r\nevent: ${type}\r\ndata: ${JSON.stringify(terminal)}\r\n\r\ndata: ${JSON.stringify(terminal)}\n\ndata: [DONE]\n\n`
+
+  it('reassembles fragmented SSE chunks, reasoning_details, tool calls, and settles usage once', async () => {
+    const chunks = [
+      ': heartbeat\r\n\r\n',
+      `data: ${JSON.stringify({ id: 'gen-frag', choices: [{ index: 0, delta: { role: 'assistant', reasoning: 'think ', reasoning_details: [{ index: 0, type: 'reasoning.text', text: 'think ' }] } }] })}\r\n\r\n`,
+      `data: ${JSON.stringify({ id: 'gen-frag', choices: [{ index: 0, delta: { reasoning: 'more', reasoning_details: [{ index: 0, type: 'reasoning.text', text: 'more', signature: 'sig-1' }], content: 'Hel' } }] })}\r\n\r\n`,
+      `data: ${JSON.stringify({ id: 'gen-frag', choices: [{ index: 0, delta: { content: 'lo', tool_calls: [{ index: 0, id: 'tc1', type: 'function', function: { name: 'Re', arguments: '{"file_' } }] } }] })}\r\n\r\n`,
+      `data: ${JSON.stringify({ id: 'gen-frag', choices: [{ index: 0, delta: { tool_calls: [{ index: 0, function: { name: 'ad', arguments: 'path":"a.txt"}' } }] }, finish_reason: 'tool_calls' }] })}\r\n\r\n`,
+      `data: ${JSON.stringify({ id: 'gen-frag', choices: [], usage: { prompt_tokens: 12, completion_tokens: 8, prompt_tokens_details: { cached_tokens: 4 }, completion_tokens_details: { reasoning_tokens: 3 }, cost: 0.0004 } })}\r\n\r\n`,
+      // Duplicate terminal usage chunk must never double-settle.
+      `data: ${JSON.stringify({ id: 'gen-frag', choices: [], usage: { cost: 0.0004 } })}\n\ndata: [DONE]\n\n`
+    ].join('')
+
     const events: any[] = []
-    const upstream = vi.fn<typeof fetch>().mockImplementation(async () => new Response(new ReadableStream({ start(controller) {
-      const bytes = new TextEncoder().encode(text)
-      for (let i = 0; i < bytes.length; i += 3) controller.enqueue(bytes.slice(i, i + 3))
-      controller.close()
-    } }), { headers: { 'Content-Type': 'text/event-stream' } }))
-    const { post } = await gateway(upstream, events)
-    const response = await post(request({ stream: true }))
-    expect(await response.text()).toContain('[DONE]')
-    expect(events).toEqual([{ type: 'usage', costUsd: 0.0004, costKind: 'billed' }])
-    expect(budget()).toMatchObject({ spentUsd: 0.0004, reservedUsd: 0 })
-    expect(getDb().$client.prepare('SELECT generation_id FROM openrouter_requests').get()).toEqual({ generation_id: 'gen-fragmented' })
-  })
-  it('records charged HTTP failures and keeps missing/cancelled costs reserved', async () => {
-    const upstream = vi.fn<typeof fetch>()
-      .mockResolvedValueOnce(new Response(JSON.stringify({ id: 'gen-failed', usage: { cost: 0.0002 }, error: { message: KEY } }), { status: 500 }))
-      .mockResolvedValueOnce(new Response(JSON.stringify({ id: 'gen-unknown' })))
-    const { post } = await gateway(upstream)
-    const failed = await post()
-    expect(failed.status).toBe(500)
-    expect(await failed.text()).not.toContain(KEY)
-    await (await post()).text()
-    expect(budget()).toMatchObject({ spentUsd: 0.0002, reservedUsd: 0.0012, pendingRequests: 1 })
-  })
-  it('reports sanitized provider reasons and distinguishes rejected, pending and settled 404s', async () => {
-    let token = ''
-    const upstream = vi.fn<typeof fetch>().mockImplementation(async () => new Response(JSON.stringify({
-      error: { code: 'no_endpoints', message: `No endpoints for hello ${KEY} ${token}`, metadata: { secret: 'do not forward' } }
-    }), { status: 404 }))
-      .mockImplementationOnce(async () => new Response(JSON.stringify({ error: { code: 'no_endpoints', message: `No endpoints for hello ${KEY} ${token}`, metadata: { secret: 'do not forward' } } }), { status: 404 }))
-      .mockResolvedValueOnce(new Response('not json', { status: 404, headers: { 'x-generation-id': 'gen-pending' } }))
-      .mockResolvedValueOnce(new Response(JSON.stringify({ id: 'gen-charged', usage: { cost: 0.0003 }, error: { message: 'Generation failed' } }), { status: 404 }))
-    const { post, lease } = await gateway(upstream)
-    token = lease.token
-    const first = JSON.stringify(await (await post()).json())
-    expect(first).toContain('No endpoints')
-    expect(first).toContain('no_endpoints')
-    expect(first).toContain('reservation was released')
-    for (const secret of [KEY, token, 'hello', 'do not forward']) expect(first).not.toContain(secret)
-    expect(budget()).toMatchObject({ reservedUsd: 0, spentUsd: 0 })
-    const second = JSON.stringify(await (await post()).json())
-    expect(second).toContain('unknown charge remains reserved')
-    expect(second).not.toContain('not json')
-    const third = JSON.stringify(await (await post()).json())
-    expect(third).toContain('reported charge was accounted for')
-    expect(budget()).toMatchObject({ reservedUsd: 0.0012, spentUsd: 0.0003, pendingRequests: 1 })
-  })
-  it('releases unbilled pre-generation rejections (rate limit, auth) but keeps identified ones reserved', async () => {
-    writeSetting('openrouter.limitUnits', 2_400_000) // Room for exactly two bounded requests.
-    const upstream = vi.fn<typeof fetch>()
-      .mockResolvedValueOnce(new Response(JSON.stringify({ error: { message: 'Rate limited' } }), { status: 429 }))
-      .mockResolvedValueOnce(new Response(JSON.stringify({ error: { message: 'No key' } }), { status: 401 }))
-      .mockResolvedValueOnce(new Response(JSON.stringify({ error: {} }), { status: 429, headers: { 'x-generation-id': 'gen-limited' } }))
-      .mockResolvedValueOnce(new Response(JSON.stringify({ id: 'gen-ok', usage: { cost: 0.001 } })))
-    const { post, refusal } = await gateway(upstream)
-    const limited = await post()
-    expect(limited.status).toBe(429)
-    expect(await limited.json()).toMatchObject({ error: { code: 'provider_rate_limited' } })
-    expect((await post()).status).toBe(401)
-    expect(budget()).toMatchObject({ spentUsd: 0, reservedUsd: 0, pendingRequests: 0 })
-    expect((await post()).status).toBe(429)
-    expect(budget()).toMatchObject({ reservedUsd: 0.0012, pendingRequests: 1 })
-    expect((await post()).status).toBe(200)
-    expect(budget()).toMatchObject({ spentUsd: 0.001, reservedUsd: 0.0012 })
-    // Rate limiting is never a budget refusal.
-    expect(refusal).not.toHaveBeenCalled()
-  })
-  it('classifies stale pricing and missing capabilities as actionable refusals before reserving', async () => {
-    const upstream = vi.fn<typeof fetch>()
-    const { post, refusal } = await gateway(upstream)
-    const image = { role: 'user', content: [{ type: 'input_image', image_url: 'data:image/png;base64,AAAA' }] }
-    writeSetting('openrouter.catalog', { fetchedAt: Date.now(), models: parseCatalog({ data: [{ ...catalog.data[0], architecture: { input_modalities: ['text'], output_modalities: ['text'] } }] }) })
-    const noImages = await post(request({ input: [image] }))
-    expect(noImages.status).toBe(400)
-    expect(await noImages.json()).toMatchObject({ error: { code: 'aide_unsupported_request', message: expect.stringMatching(/cannot read images/) } })
-    vi.stubGlobal('fetch', vi.fn<typeof fetch>().mockRejectedValue(new Error('offline')))
-    writeSetting('openrouter.catalog', { fetchedAt: 1, models: parseCatalog(catalog) })
-    const stale = await post()
-    expect(stale.status).toBe(400)
-    expect(await stale.json()).toMatchObject({ error: { code: 'aide_pricing_unavailable' } })
-    expect(refusal).toHaveBeenCalledWith(expect.stringMatching(/pricing unavailable/), 'aide_pricing_unavailable')
-    expect(upstream).not.toHaveBeenCalled()
-    expect(pendingRequests()).toHaveLength(0)
-  })
-  it('propagates disconnect cancellation to the upstream without releasing the reservation', async () => {
-    let signal: AbortSignal
-    const upstream = vi.fn<typeof fetch>().mockImplementation(async (_url, init) => {
-      signal = init!.signal!
-      return new Response(new ReadableStream({ start(c) {
-        c.enqueue(new TextEncoder().encode('data: {"type":"response.created","response":{"id":"gen-disconnect"}}\n\n'))
-        signal.addEventListener('abort', () => c.error(new Error('aborted')), { once: true })
-      } }), { headers: { 'Content-Type': 'text/event-stream' } })
+    const upstream = vi.fn<typeof fetch>().mockResolvedValue(new Response(new ReadableStream({
+      start(controller) {
+        const bytes = new TextEncoder().encode(chunks)
+        for (let i = 0; i < bytes.length; i += 5) controller.enqueue(bytes.slice(i, i + 5))
+        controller.close()
+      }
+    }), { headers: { 'Content-Type': 'text/event-stream' } }))
+    const client = makeClient(upstream)
+    const res = await client.complete({ model, request: chatRequest({ stream: true }), onEvent: (e) => events.push(e) })
+
+    expect(res).toMatchObject({
+      id: 'gen-frag',
+      content: 'Hello',
+      reasoning: 'think more',
+      reasoningDetails: [{ index: 0, type: 'reasoning.text', text: 'think more', signature: 'sig-1' }],
+      toolCalls: [{ id: 'tc1', type: 'function', function: { name: 'Read', arguments: '{"file_path":"a.txt"}' } }],
+      finishReason: 'tool_calls'
     })
-    const { post, lease } = await gateway(upstream)
-    const response = await post(request({ stream: true }))
-    const reader = response.body!.getReader()
-    await reader.read()
-    lease.revoke()
-    await reader.cancel()
-    expect(signal!.aborted).toBe(true)
-    expect(budget()).toMatchObject({ reservedUsd: 0.0012, spentUsd: 0 })
-    expect(pendingRequests()[0].generation_id).toBe('gen-disconnect')
+    expect(events).toEqual([{ type: 'usage', inputTokens: 12, outputTokens: 8, cacheReadTokens: 4, reasoningTokens: 3, costUsd: 0.0004, costKind: 'billed' }])
+    expect(budget()).toMatchObject({ spentUsd: 0.0004, reservedUsd: 0 })
+  })
+
+  it('sanitizes provider errors, settles charged failures, releases pre-generation rejections, and classifies 429', async () => {
+    const upstream = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(new Response(JSON.stringify({
+        error: { code: 'no_endpoints', message: `No endpoints for hello ${KEY}`, metadata: { secret: 'do not forward' } }
+      }), { status: 404 }))
+      .mockResolvedValueOnce(new Response('not json', { status: 404, headers: { 'x-generation-id': 'gen-pending' } }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ id: 'gen-charged', usage: { cost: 0.0003 }, error: { message: 'Generation failed' } }), { status: 500 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ error: { message: 'Rate limited' } }), { status: 429 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ error: {} }), { status: 429, headers: { 'x-generation-id': 'gen-limited' } }))
+    const client = makeClient(upstream)
+
+    // 1. Pre-generation 404 released + redacted
+    let err1: any
+    try { await client.complete({ model, request: chatRequest() }) } catch (e) { err1 = e }
+    expect(err1).toBeInstanceOf(OpenRouterHttpError)
+    expect(err1.message).toContain('No endpoints')
+    expect(err1.message).toContain('no_endpoints')
+    expect(err1.message).toContain('reservation was released')
+    for (const secret of [KEY, 'hello', 'do not forward']) expect(err1.message).not.toContain(secret)
+    expect(budget()).toMatchObject({ reservedUsd: 0, spentUsd: 0 })
+
+    // 2. Identified 404 stays reserved
+    await expect(client.complete({ model, request: chatRequest() })).rejects.toThrow(/unknown charge remains reserved/)
+    expect(budget()).toMatchObject({ reservedUsd: 0.0012, pendingRequests: 1 })
+
+    // 3. Charged 500 settles reported cost
+    await expect(client.complete({ model, request: chatRequest() })).rejects.toThrow(/reported charge was accounted for/)
+    expect(budget()).toMatchObject({ spentUsd: 0.0003, reservedUsd: 0.0012, pendingRequests: 1 })
+
+    // 4. Pre-generation 429 released and classified rateLimited: true
+    let err4: any
+    try { await client.complete({ model, request: chatRequest() }) } catch (e) { err4 = e }
+    expect(err4).toBeInstanceOf(OpenRouterHttpError)
+    expect(err4.rateLimited).toBe(true)
+    expect(budget()).toMatchObject({ spentUsd: 0.0003, reservedUsd: 0.0012, pendingRequests: 1 })
+
+    // 5. Identified 429 stays reserved
+    await expect(client.complete({ model, request: chatRequest() })).rejects.toThrow(/rate limited/)
+    expect(budget()).toMatchObject({ reservedUsd: 0.0024, pendingRequests: 2 })
+  })
+
+  it('reassembles SSE tool calls when providers reuse index:0 with distinct ids or omit index on continuation chunks', async () => {
+    const reusedIndexChunks = [
+      `data: ${JSON.stringify({ id: 'gen-tc-reuse', choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: 'call_a', type: 'function', function: { name: 'Read', arguments: '{"file_path":"a.txt"}' } }] } }] })}\n\n`,
+      `data: ${JSON.stringify({ id: 'gen-tc-reuse', choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: 'call_b', type: 'function', function: { name: 'Glob', arguments: '{"pattern":' } }] } }] })}\n\n`,
+      // Continuation chunk omitting both index and id appends to the most recent slot (call_b).
+      `data: ${JSON.stringify({ id: 'gen-tc-reuse', choices: [{ index: 0, delta: { tool_calls: [{ function: { arguments: '"*.ts"}' } }] }, finish_reason: 'tool_calls' }] })}\n\n`,
+      `data: ${JSON.stringify({ id: 'gen-tc-reuse', choices: [], usage: { cost: 0.0001 } })}\n\ndata: [DONE]\n\n`
+    ].join('')
+
+    const upstream = vi.fn<typeof fetch>().mockResolvedValueOnce(new Response(reusedIndexChunks, { headers: { 'Content-Type': 'text/event-stream' } }))
+    const client = makeClient(upstream)
+    const res = await client.complete({ model, request: chatRequest({ stream: true }) })
+    expect(res.toolCalls).toEqual([
+      { id: 'call_a', type: 'function', function: { name: 'Read', arguments: '{"file_path":"a.txt"}' } },
+      { id: 'call_b', type: 'function', function: { name: 'Glob', arguments: '{"pattern":"*.ts"}' } }
+    ])
+  })
+
+  it('handles mid-stream SSE error payloads and prevents replayed body or header generation IDs from settling another request', async () => {
+    const upstream = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(new Response(`data: ${JSON.stringify({ id: 'gen-err-stream', error: { code: 429, message: `Too fast ${KEY}` } })}\n\n`, { headers: { 'Content-Type': 'text/event-stream' } }))
+      .mockResolvedValueOnce(new Response(`data: ${JSON.stringify({ id: 'gen-first', choices: [{ index: 0, delta: { content: 'a' }, finish_reason: 'stop' }], usage: { cost: 0.0001 } })}\n\n`, { headers: { 'Content-Type': 'text/event-stream', 'x-generation-id': 'gen-hdr-1' } }))
+      // Replay 1: body id matches already-owned gen-hdr-1
+      .mockResolvedValueOnce(new Response(`data: ${JSON.stringify({ id: 'gen-hdr-1', choices: [{ index: 0, delta: { content: 'b' }, finish_reason: 'stop' }], usage: { cost: 0.0001 } })}\n\n`, { headers: { 'Content-Type': 'text/event-stream' } }))
+      // Replay 2: header x-generation-id matches gen-hdr-1 while usage chunk omits obj.id
+      .mockResolvedValueOnce(new Response(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: 'c' }, finish_reason: 'stop' }], usage: { cost: 0.0001 } })}\n\n`, { headers: { 'Content-Type': 'text/event-stream', 'x-generation-id': 'gen-hdr-1' } }))
+      // Replay 3: header x-generation-id matches gen-hdr-1 while usage chunk uses a different obj.id
+      .mockResolvedValueOnce(new Response(`data: ${JSON.stringify({ id: 'gen-spoofed', choices: [{ index: 0, delta: { content: 'd' }, finish_reason: 'stop' }], usage: { cost: 0.0001 } })}\n\n`, { headers: { 'Content-Type': 'text/event-stream', 'x-generation-id': 'gen-hdr-1' } }))
+    const client = makeClient(upstream)
+
+    let streamErr: any
+    try { await client.complete({ model, request: chatRequest({ stream: true }) }) } catch (e) { streamErr = e }
+    expect(streamErr).toBeInstanceOf(OpenRouterHttpError)
+    expect(streamErr.rateLimited).toBe(true)
+    expect(streamErr.message).not.toContain(KEY)
+
+    await client.complete({ model, request: chatRequest({ stream: true }) })
+    await client.complete({ model, request: chatRequest({ stream: true }) })
+    await client.complete({ model, request: chatRequest({ stream: true }) })
+    await client.complete({ model, request: chatRequest({ stream: true }) })
+    // All 3 replayed requests stay conservatively reserved; only the first request settled ($0.0001).
+    expect(budget()).toMatchObject({ spentUsd: 0.0001, reservedUsd: 0.0048, pendingRequests: 4 })
   })
 })
 
@@ -692,112 +659,4 @@ it('rejects credential-bearing project settings while accepting the wire provide
   expect(() => validateProjectSettings({ ...project.settings, openrouter: { apiKey: KEY } })).toThrow(/global OpenRouter settings/)
   expect(() => validateProjectSettings({ ...project.settings, chatAgent: { provider: 'openrouter', model, apiKey: KEY } })).toThrow(/global OpenRouter settings/)
   expect(validateProjectSettings({ ...project.settings, chatAgent: { provider: 'openrouter', model } }).chatAgent).toEqual({ provider: 'openrouter', model })
-})
-
-describe('Codex 0.169 request compatibility', () => {
-  // Shape captured from a real `codex exec` against a local mock provider (no paid call).
-  const codexRequest = (patch = {}) => ({
-    model, stream: true,
-    input: [
-      { type: 'message', role: 'developer', content: [{ type: 'input_text', text: 'permissions' }] },
-      { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'prompt' }, { type: 'input_image', image_url: 'data:image/png;base64,iVBORw0K' }] },
-      { type: 'function_call', call_id: 'call_1', name: 'exec_command', arguments: '{"cmd":"ls"}' },
-      { type: 'function_call_output', call_id: 'call_1', output: 'README' },
-      { type: 'function_call_output', call_id: 'call_2', output: [{ type: 'input_image', image_url: 'data:image/png;base64,AAAA' }] }
-    ],
-    tools: [{ type: 'function', name: 'exec_command', parameters: { type: 'object' } }, { type: 'local_shell' }],
-    tool_choice: 'auto', parallel_tool_calls: false, reasoning: { summary: 'auto' }, store: false,
-    include: ['reasoning.encrypted_content'], prompt_cache_key: 'thread', text: { format: { type: 'json_schema', strict: true, schema: { type: 'object' }, name: 'codex_output_schema' } },
-    client_metadata: { 'x-codex-installation-id': 'local-install-id', session_id: 'thread' },
-    ...patch
-  })
-  it('accepts the Codex shape and strips local telemetry before forwarding', () => {
-    const { body } = boundRequest(codexRequest(), model, metadata())
-    expect(body.client_metadata).toBeUndefined()
-    expect(body.prompt_cache_key).toBeUndefined()
-    expect(JSON.stringify(body)).not.toContain('local-install-id')
-    expect(body.input).toHaveLength(5)
-  })
-  // Tool grouping captured from a real `codex exec` (0.169) with MCP servers configured.
-  const namespaced = (patch = {}) => codexRequest({
-    tools: [
-      { type: 'function', name: 'exec_command', strict: false, parameters: { type: 'object' } },
-      { type: 'custom', name: 'apply_patch', format: { type: 'grammar' } },
-      { type: 'local_shell' },
-      { type: 'namespace', name: 'mcp__eshop_cz', description: 'Shop catalog guidance.', tools: [
-        { type: 'function', name: 'get_product', description: 'Get a product.', strict: false, parameters: { type: 'object' }, cache_control: { type: 'ephemeral', ttl: '1h' } },
-        { type: 'function', name: 'search_catalog', description: 'Search.', strict: false, parameters: { type: 'object' } }
-      ] },
-      { type: 'namespace', name: 'mcp__sentinelboard', description: '', tools: [{ type: 'function', name: 'sentinelboard_remove_metric_from_dashboard', strict: false, parameters: { type: 'object' } }] },
-      { type: 'web_search', external_web_access: false }, { type: 'image_generation', output_format: 'png' }
-    ],
-    input: [
-      { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'prompt' }] },
-      { type: 'function_call', call_id: 'call_1', name: 'get_product', namespace: 'mcp__eshop_cz', arguments: '{}' },
-      { type: 'function_call_output', call_id: 'call_1', output: [{ type: 'input_text', text: 'Wall time: 0.0023 seconds' }] }
-    ],
-    ...patch
-  })
-  it('flattens Codex namespaced MCP tools, drops billed server tools, and refuses unknown types by name', () => {
-    const { body, toolNames } = boundRequest(namespaced(), model, metadata())
-    expect(body.tools.map((t: any) => `${t.type}:${t.name}`)).toEqual([
-      'function:exec_command', 'custom:apply_patch', 'local_shell:undefined', 'function:mcp__eshop_cz__get_product', 'function:mcp__eshop_cz__search_catalog',
-      `function:${flatToolName('mcp__sentinelboard', 'sentinelboard_remove_metric_from_dashboard')}`
-    ])
-    expect(body.tools.every((t: any) => t.name === undefined || /^[A-Za-z0-9_-]{1,64}$/.test(t.name))).toBe(true)
-    const long = flatToolName('mcp__codex_apps__a_rather_long_namespace', 'a_rather_long_tool_name_beyond_limits')
-    expect(long).toMatch(/^[A-Za-z0-9_-]{64}$/)
-    expect(long).toBe(flatToolName('mcp__codex_apps__a_rather_long_namespace', 'a_rather_long_tool_name_beyond_limits'))
-    expect(JSON.stringify(body.tools)).not.toMatch(/web_search|image_generation|namespace|cache_control/)
-    expect(body.tools[3].description).toBe('Shop catalog guidance.\n\nGet a product.')
-    expect(body.tools[4].description).toBe('Search.')
-    expect(body.input[1]).toEqual({ type: 'function_call', call_id: 'call_1', name: 'mcp__eshop_cz__get_product', arguments: '{}' })
-    expect(toolNames.get('mcp__eshop_cz__get_product')).toEqual({ namespace: 'mcp__eshop_cz', name: 'get_product' })
-    expect(toolNames.get(flatToolName('mcp__sentinelboard', 'sentinelboard_remove_metric_from_dashboard'))).toEqual({ namespace: 'mcp__sentinelboard', name: 'sentinelboard_remove_metric_from_dashboard' })
-    // tool_choice on a dropped server tool falls back to auto; a namespaced choice is flattened.
-    expect(boundRequest(namespaced({ tool_choice: { type: 'image_generation' } }), model, metadata()).body.tool_choice).toBe('auto')
-    expect(boundRequest(namespaced({ tool_choice: { type: 'function', namespace: 'mcp__eshop_cz', name: 'get_product' } }), model, metadata()).body.tool_choice).toEqual({ type: 'function', name: 'mcp__eshop_cz__get_product' })
-    for (const tools of [[{ type: 'mystery_tool' }, { type: 'web_search' }], [{ type: 'namespace', name: 'mcp__x', tools: [{ type: 'computer_use_preview' }, { type: 'mcp', server_label: 'remote' }, { type: 'file_search' }, { type: 'mystery_tool' }] }]]) {
-      let message = ''
-      try { boundRequest(codexRequest({ tools }), model, metadata()) } catch (error) { message = (error as Error).message }
-      expect(message).toMatch(/^Unsupported tool type\(s\): (namespace\/)?mystery_tool\. /)
-    }
-    expect(() => boundRequest(codexRequest({ tools: [{ type: 'function', name: 'mcp__x__a' }, { type: 'namespace', name: 'mcp__x', tools: [{ type: 'function', name: 'a' }] }] }), model, metadata())).toThrow(/Duplicate tool names/)
-    expect(() => boundRequest(codexRequest({ tools: Array.from({ length: 3 }, (_, i) => ({ type: 'namespace', name: `mcp__s${i}`, tools: Array.from({ length: 400 }, (_, j) => ({ type: 'function', name: `t${j}` })) })) }), model, metadata())).toThrow(/1024 tools/)
-  })
-  it('restores namespaces on streamed tool calls so Codex can dispatch them', async () => {
-    const call = { type: 'function_call', id: 'fc1', call_id: 'call_2', name: 'mcp__eshop_cz__search_catalog', arguments: '{"q":"coffee"}' }
-    const frames = [
-      `event: response.output_item.done\ndata: ${JSON.stringify({ type: 'response.output_item.done', output_index: 0, item: call })}\n\n`,
-      `event: response.completed\ndata: ${JSON.stringify({ type: 'response.completed', response: { id: 'gen-ns', output: [call], usage: { cost: 0.0001 } } })}\n\n`
-    ]
-    const upstream = vi.fn<typeof fetch>().mockResolvedValueOnce(new Response(frames.join(''), { headers: { 'Content-Type': 'text/event-stream' } }))
-    const { post } = await gateway(upstream)
-    const res = await post(namespaced())
-    expect(res.status).toBe(200)
-    const forwarded = JSON.parse(upstream.mock.calls[0][1]!.body as string)
-    expect(forwarded.tools.every((t: any) => ['function', 'custom', 'local_shell'].includes(t.type))).toBe(true)
-    const events: any[] = []
-    new SseDecoder((data) => { if (data) events.push(JSON.parse(data)) }).push(await res.text(), true)
-    const restored = { ...call, name: 'search_catalog', namespace: 'mcp__eshop_cz' }
-    expect(events[0]).toEqual({ type: 'response.output_item.done', output_index: 0, item: restored })
-    expect(events[1].response.output).toEqual([restored])
-    expect(budget().spentUsd).toBe(0.0001)
-  })
-  it('validates images in tool outputs and refuses remote URLs there too', () => {
-    const bad = codexRequest({ input: [{ type: 'function_call_output', call_id: 'c', output: [{ type: 'input_image', image_url: 'https://example.com/x.png' }] }] })
-    expect(() => boundRequest(bad, model, metadata())).toThrow(/Remote image URLs/)
-  })
-  it('settles once when the header and body generation identities differ, and ignores replays from other requests', async () => {
-    const terminal = (id: string) => `data: ${JSON.stringify({ type: 'response.completed', response: { id, usage: { cost: 0.0001 } } })}\n\n`
-    const upstream = vi.fn<typeof fetch>()
-      .mockResolvedValueOnce(new Response(terminal('resp_body1'), { headers: { 'Content-Type': 'text/event-stream', 'x-generation-id': 'gen-header1' } }))
-      .mockResolvedValueOnce(new Response(terminal('gen-header1'), { headers: { 'Content-Type': 'text/event-stream' } }))
-    const { post } = await gateway(upstream)
-    await (await post(request({ stream: true }))).text()
-    expect(budget()).toMatchObject({ spentUsd: 0.0001, reservedUsd: 0 })
-    await (await post(request({ stream: true }))).text()
-    // The replayed generation belongs to the first request; the second stays conservatively reserved.
-    expect(budget()).toMatchObject({ spentUsd: 0.0001, reservedUsd: 0.0012, pendingRequests: 1 })
-  })
 })

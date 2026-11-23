@@ -112,11 +112,14 @@ export async function modelMetadata(model: string): Promise<OpenRouterModelMetad
   if (!found || cache.fetchedAt <= Date.now() - TTL) throw Error('OpenRouter pricing unavailable. Refresh the catalog in OpenRouter settings and retry.')
   return found
 }
-export function validateCapabilities(meta: OpenRouterModelMetadata, opts: { jsonSchema?: unknown; images?: unknown[]; imageGeneration?: boolean }): void {
-  if (opts.imageGeneration) throw Error('OpenRouter through Codex does not support native image generation. Requested images will be reported as missing.')
-  if (!meta.supportedParameters.includes('tools') || !meta.inputModalities.includes('text') || !meta.outputModalities.includes('text')) throw Error('This OpenRouter model does not support the text and tool calling required by the coding runtime. Choose a tool-capable model.')
+export function validateCapabilities(meta: OpenRouterModelMetadata, opts: { jsonSchema?: unknown; images?: unknown[]; imageGeneration?: boolean; tools?: boolean }): void {
+  if (opts.imageGeneration) throw Error('OpenRouter API does not support native image generation. Requested images will be reported as missing.')
+  const needTools = opts.tools !== false
+  if ((needTools && !meta.supportedParameters.includes('tools')) || !meta.inputModalities.includes('text') || !meta.outputModalities.includes('text')) {
+    throw Error('This OpenRouter model does not support the text and tool calling required by the coding runtime. Choose a tool-capable model.')
+  }
   if (meta.outputModalities.some((m) => m !== 'text')) throw Error('This OpenRouter route supports text output only. Choose a coding model without native image or audio output.')
-  if (meta.endpoints?.length && !meta.endpoints.some((e) => e.endsWith('/responses'))) throw Error('This OpenRouter model does not support the Responses API required by Codex.')
+  if (meta.endpoints?.length && !meta.endpoints.some((e) => e.endsWith('/chat/completions'))) throw Error('This OpenRouter model does not support the Chat Completions API.')
   if (opts.jsonSchema && !meta.supportedParameters.includes('structured_outputs')) throw Error('This OpenRouter model does not support structured output required for this role. Choose a model with structured_outputs.')
   if (opts.images?.length && !meta.inputModalities.includes('image')) throw Error('This OpenRouter model cannot read images. Choose a model with image input support.')
 }

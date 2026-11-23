@@ -11,7 +11,7 @@ import { openrouterAdapter } from '../src/main/agents/openrouterAdapter'
 import type { AgentRunOptions } from '../src/main/agents/types'
 import { getDb, initDb } from '../src/main/db'
 import { configureMcpStorage } from '../src/main/mcp/registry'
-import { openRouterGateway } from '../src/main/openrouter/gateway'
+import { openRouterClient } from '../src/main/openrouter/client'
 import { saveKey, writeSetting } from '../src/main/openrouter/settings'
 import { resolveLaunchPolicy } from '../src/main/orchestration/runContext'
 import { configureSubscriptions, createAccount, setActiveAccount } from '../src/main/subscriptions/store'
@@ -33,7 +33,8 @@ beforeEach(() => {
 afterEach(async () => {
   if (prevClaudeEffort === undefined) delete process.env.CLAUDE_CODE_EFFORT_LEVEL
   else process.env.CLAUDE_CODE_EFFORT_LEVEL = prevClaudeEffort
-  await openRouterGateway.close()
+  await openRouterClient.close()
+  vi.unstubAllGlobals()
   getDb().$client.close()
   rmSync(dir, { recursive: true, force: true })
 })
@@ -150,7 +151,7 @@ describe('codexAdapter and openrouterAdapter reasoning effort', () => {
     expect(call2[2].env).toMatchObject({ CODEX_HOME: account.configDir })
   })
 
-  it('propagates effort through openrouterAdapter while preserving OpenRouter restrictions', async () => {
+  it('propagates effort through direct OpenRouter API requests without spawning Codex', async () => {
     configureMcpStorage({ isEncryptionAvailable: () => true, encryptString: (s) => Buffer.from(s), decryptString: (b) => b.toString() })
     saveKey({ key: 'sk-or-effort-test' })
     const model = 'openai/model-exact-id'
@@ -165,20 +166,24 @@ describe('codexAdapter and openrouterAdapter reasoning effort', () => {
           maxCompletionTokens: 100,
           inputModalities: ['text'],
           outputModalities: ['text'],
-          supportedParameters: ['tools', 'structured_outputs', 'max_tokens'],
+          supportedParameters: ['tools', 'structured_outputs', 'max_tokens', 'reasoning', 'reasoning_effort'],
           pricing: { prompt: '0.000005', completion: '0.00001', request: '0', image: '0' }
         }
       }]
     })
+    const bodies: any[] = []
+    vi.stubGlobal('fetch', vi.fn(async (_url: string, init: any) => {
+      bodies.push(JSON.parse(init.body))
+      return new Response(
+        JSON.stringify({ id: 'gen-effort-1', choices: [{ message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }], usage: { prompt_tokens: 5, completion_tokens: 2, cost: 0.0001 } }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      )
+    }))
 
-    await openrouterAdapter.run({ ...baseOpts, model, readOnly: true, webSearch: true, codexApps: true, effort: 'high' }, () => {}).result
-    const [cmd, args, spawnOpts] = vi.mocked(spawnLines).mock.calls[0]
-    expect(cmd).toBe('codex')
-    expect(args).toContain('model_reasoning_effort="high"')
-    expect(args[args.indexOf('model_reasoning_effort="high"') - 1]).toBe('-c')
-    expect(args).toContain('web_search="disabled"')
-    expect(args[args.indexOf('apps') - 1]).toBe('--disable')
-    expect(args.at(-1)).toBe('-')
-    expect(spawnOpts.env).not.toHaveProperty('CODEX_HOME')
+    const res = await openrouterAdapter.run({ ...baseOpts, cwd: dir, model, readOnly: true, webSearch: true, codexApps: true, effort: 'high' }, () => {}).result
+    expect(res.isError).toBe(false)
+    expect(vi.mocked(spawnLines)).not.toHaveBeenCalled()
+    expect(bodies).toHaveLength(1)
+    expect(bodies[0].reasoning).toEqual({ effort: 'high' })
   })
 })

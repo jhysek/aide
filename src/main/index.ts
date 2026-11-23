@@ -1,6 +1,6 @@
 import { refreshCatalog } from './openrouter/catalog'
 import { reconcile } from './openrouter/ledger'
-import { openRouterGateway } from './openrouter/gateway'
+import { openRouterClient } from './openrouter/client'
 import { startRemoteAccess, stopRemoteAccess } from './remote/relay'
 import { join } from 'node:path'
 import { configureMcpStorage } from './mcp/registry'
@@ -129,7 +129,7 @@ app.on('before-quit', (event) => {
   stopKeepAwake()
   stopUserKeepAwake()
   killAllTerminals()
-  quitCleanup = Promise.all([cancelAllShells(), openRouterGateway.close()]).then(() => {
+  quitCleanup = Promise.all([cancelAllShells(), openRouterClient.close()]).then(() => {
     quitCleanupComplete = true
     app.quit()
   })

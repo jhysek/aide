@@ -70,7 +70,7 @@ export function ModelPicker({ models, value, onChange, disabled, label = 'Model'
                 </option>
               ))}
           </optgroup>
-          <optgroup label={openrouter.length ? 'OpenRouter (API key · Codex runtime)' : 'OpenRouter (choose models in OpenRouter settings)'}>
+          <optgroup label={openrouter.length ? 'OpenRouter (API key · direct API)' : 'OpenRouter (choose models in OpenRouter settings)'}>
             {openrouter.map((m) => {
               const problems = openRouterIssues(m.openrouter, { structuredOutput: requires?.structuredOutput })
               // Models without tool calling cannot run the coding runtime at all.

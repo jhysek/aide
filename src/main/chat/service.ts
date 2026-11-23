@@ -178,7 +178,7 @@ async function execute(project: Project, turn: ActiveTurn): Promise<void> {
       // Never fall back to an unguarded adapter; name each refused provider, its CLI version and why.
       if (!chain.length) {
         throw new Error(guardUnavailableMessage(candidates.map((agent) => ({
-          provider: agent.provider, cliVersion: agent.provider === 'gemini' ? null : detectCliVersion(agent.provider)
+          provider: agent.provider, cliVersion: agent.provider === 'gemini' || agent.provider === 'cursor' ? null : detectCliVersion(agent.provider)
         }))))
       }
       agentScript = agentToolsScript()

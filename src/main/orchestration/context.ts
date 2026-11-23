@@ -43,7 +43,7 @@ export function projectInstructions(
   }
   const sections: string[] = []
   if (!(workspace ?? ctx).isGitRepo) sections.push(WORKSPACE_RULE)
-  const repoFiles = files(ctx, provider === 'gemini' || provider === 'cursor' || !existsSync(join(cwd, provider === 'claude' ? 'CLAUDE.md' : 'AGENTS.md')))
+  const repoFiles = files(ctx, provider === 'gemini' || provider === 'cursor' || provider === 'openrouter' || !existsSync(join(cwd, provider === 'claude' ? 'CLAUDE.md' : 'AGENTS.md')))
   if (repoFiles.length) sections.push(`Project instructions from the repository root:\n\n${repoFiles.join('\n\n')}`)
   if (workspace) {
     const wsFiles = files(workspace, provider !== 'claude')

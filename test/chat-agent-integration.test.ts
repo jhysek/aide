@@ -132,7 +132,9 @@ beforeEach(() => {
   vi.spyOn(compatibility, 'checkRuntimeGuardCompatibility').mockImplementation((provider, profile) =>
     admitted.has(provider) ? { provider, profile, cliVersion: 'integration', evidence: 'fake adapter fixture' } : null)
   vi.spyOn(compatibility, 'requireGuardCompatibility').mockImplementation(() => {})
-  vi.spyOn(compatibility, 'detectCliVersion').mockImplementation((provider) => provider === 'claude' ? '2.1.331' : provider === 'gemini' ? null : '0.169.0')
+  vi.spyOn(compatibility, 'detectCliVersion').mockImplementation((provider) =>
+    provider === 'claude' ? '2.1.331' : provider === 'gemini' || provider === 'cursor' || provider === 'openrouter' ? null : '0.169.0'
+  )
   applyToMain = vi.spyOn(worktrees, 'applyToMain').mockResolvedValue({ ok: true, commit: 'abc1234' })
 
   chats = []; workers = []; reads = []
@@ -515,7 +517,7 @@ describe('Agent mode release gate across layers', () => {
   it.each([
     { provider: 'gemini' as const, expected: 'gemini (CLI not checked): Gemini has no pre-execution guard' },
     { provider: 'codex' as const, expected: 'codex (CLI 0.169.0): Codex rules/sandbox do not stop commands run through project scripts; execution protection not proven' },
-    { provider: 'openrouter' as const, expected: 'openrouter (CLI 0.169.0): OpenRouter runs through the Codex CLI' },
+    { provider: 'openrouter' as const, expected: 'openrouter (runtime sandbox unavailable): OpenRouter API runtime requires the macOS sandbox (sandbox-exec)' },
     // A newer Claude version also stays unavailable until its release gate is verified.
     { provider: 'claude' as const, expected: 'claude (CLI 2.1.331): Claude Code 2.1.331 is not a verified guarded profile (verified: none)' }
   ])('ends an Agent turn on unsupported $provider with a visible concrete reason and no unguarded fallback', async ({ provider, expected }) => {

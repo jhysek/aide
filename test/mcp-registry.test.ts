@@ -74,7 +74,7 @@ describe('MCP registry', () => {
     const result = await resolveMcpForRun({ projectId: project.id, readOnly: false, provider })
     expect(result.servers).toEqual([])
     expect(result.skipped.join(' ')).toMatch(/login required/)
-    expect(result.skipped.join(' ')).toMatch(/Codex requires Streamable HTTP/)
+    expect(result.skipped.join(' ')).toMatch(provider === 'openrouter' ? /OpenRouter API requires Streamable HTTP/ : /Codex requires Streamable HTTP/)
   })
   it('skips per-run MCP servers and built-in projectTools for gemini', async () => {
     saveServer(config(), 'token')

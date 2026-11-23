@@ -16,6 +16,9 @@ export function initDb(userDataDir: string): DB {
   sqlite.exec(schema.DDL)
   const billingCols = sqlite.prepare('PRAGMA table_info(openrouter_requests)').all() as { name: string }[]
   if (!billingCols.some((c) => c.name === 'finished_at')) sqlite.exec('ALTER TABLE openrouter_requests ADD COLUMN finished_at INTEGER')
+  const orSessionCols = sqlite.prepare('PRAGMA table_info(openrouter_sessions)').all() as { name: string }[]
+  if (!orSessionCols.some((c) => c.name === 'messages')) sqlite.exec('ALTER TABLE openrouter_sessions ADD COLUMN messages TEXT')
+  if (!orSessionCols.some((c) => c.name === 'updated_at')) sqlite.exec('ALTER TABLE openrouter_sessions ADD COLUMN updated_at INTEGER')
   // A prior process may have stopped mid-stream. Keep its reservation and reconcile only
   // after the provider confirms a final generation; never infer zero from interrupted runs.
   sqlite.prepare('UPDATE openrouter_requests SET finished_at = ? WHERE actual_units IS NULL AND finished_at IS NULL').run(Date.now())

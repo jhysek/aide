@@ -44,12 +44,12 @@ export function adapterCapabilities(provider: Provider): AdapterCapabilities {
         provider,
         perRunMcp: true,
         projectTools: true,
-        readOnlyEnforcement: 'sandbox-read-only',
+        readOnlyEnforcement: 'api-tools-only',
         webSearchControl: 'forced-off',
         skipProjectDocs: true,
         codexAppsControl: 'forced-off',
         referenceAccess: 'read-only-fs',
-        noToolsMode: false,
+        noToolsMode: true,
         ephemeralSession: true
       }
     case 'gemini':

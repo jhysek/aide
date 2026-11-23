@@ -38,17 +38,17 @@ export const codexAdapter: AgentAdapter = {
   provider: 'codex',
   run(opts, onEvent) {
     if (opts.resumeSessionId?.startsWith('openrouter:')) throw Error('Cannot resume an OpenRouter session with a subscription adapter.')
-    // CODEX_HOME selects the subscription account. OpenRouter runs call runCodex directly and never get it.
+    // CODEX_HOME selects the subscription account.
     const env = accountEnv('codex', opts.accountId)
     return runCodex(opts, onEvent, { provider: 'codex', ...(Object.keys(env).length ? { env } : {}) })
   }
 }
 
-/** Shared coding runtime; provider routing belongs to the caller and is process-local. */
+/** Codex CLI coding runtime. */
 export function runCodex(
   opts: AgentRunOptions,
   onEvent: (e: AgentEvent) => void,
-  launch: { provider?: 'codex' | 'openrouter'; args?: string[]; env?: Record<string, string> } = {}
+  launch: { provider?: 'codex'; args?: string[]; env?: Record<string, string> } = {}
 ): AgentProcess {
   const provider = launch.provider ?? 'codex'
   const writingAgent = opts.profile === 'agent' && !opts.readOnly

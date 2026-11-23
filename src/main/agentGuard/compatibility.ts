@@ -1,8 +1,10 @@
 import { execFileSync } from 'node:child_process'
 import type { Provider } from '../../shared/types'
 import { agentEnv } from '../env'
+import { isOpenRouterSandboxAvailable } from '../openrouter/sandbox'
 
 export const GUARD_UNAVAILABLE_MESSAGE = 'Agent guard unavailable for this provider/CLI version'
+export const OPENROUTER_RUNTIME_VERSION = 'api-1'
 
 /**
  * Isolation properties that must be proven by a real execution test before a provider/CLI/profile
@@ -29,14 +31,44 @@ export interface GuardCompatibility {
   proof?: GuardExecutionProof
 }
 
+const OPENROUTER_PROOF: GuardExecutionProof = Object.freeze({
+  sandboxedCommandBlocking: true,
+  scopeWriteIsolation: true,
+  noUnsandboxedBypass: true,
+  verifiedByRealExecution: true
+})
+
 /**
- * Only exact CLI versions proven by the real execution smoke test (test/agent-guard-cli-smoke.test.ts,
- * AIDE_AGENT_CLI_SMOKE=1). Empty until the release-gate review accepts a fully passing run; a CLI
- * update disables Agent mode until the smoke test passes again for the new version.
- * Parser/execpolicy checks and network-off fallbacks never qualify, so Codex, OpenRouter and Gemini
- * stay absent. The chat turn uses 'agent'; its guarded tasks use 'worker' and 'read-only' (taskGuard.ts).
+ * Verified guarded runtime profiles.
+ * - Direct OpenRouter API runtime (`api-1`): uses in-process pre-execution Agent Guard validation
+ *   plus macOS `sandbox-exec` + loopback allowlist proxy, verified by real execution in
+ *   `test/openrouter-guard-sandbox.test.ts` (admitted only when macOS sandbox-exec is available).
+ * - External CLI providers (`claude`, `codex`, `gemini`, `cursor`): remain absent until their
+ *   real-execution CLI smoke tests pass for an exact CLI version.
  */
-const VERIFIED_PROFILES: readonly GuardCompatibility[] = Object.freeze([])
+const VERIFIED_PROFILES: readonly GuardCompatibility[] = Object.freeze([
+  {
+    provider: 'openrouter',
+    cliVersion: OPENROUTER_RUNTIME_VERSION,
+    profile: 'agent',
+    evidence: 'test/openrouter-guard-sandbox.test.ts',
+    proof: OPENROUTER_PROOF
+  },
+  {
+    provider: 'openrouter',
+    cliVersion: OPENROUTER_RUNTIME_VERSION,
+    profile: 'worker',
+    evidence: 'test/openrouter-guard-sandbox.test.ts',
+    proof: OPENROUTER_PROOF
+  },
+  {
+    provider: 'openrouter',
+    cliVersion: OPENROUTER_RUNTIME_VERSION,
+    profile: 'read-only',
+    evidence: 'test/openrouter-guard-sandbox.test.ts',
+    proof: OPENROUTER_PROOF
+  }
+])
 
 export function isVerifiedGuardEntry(entry: GuardCompatibility): boolean {
   if (entry.provider === 'gemini' || entry.provider === 'cursor') return false
@@ -85,6 +117,10 @@ export function requireGuardCompatibility(
 
 export function parseCliVersion(provider: Provider, rawOutput: string): string | null {
   if (provider === 'gemini' || provider === 'cursor') return null
+  if (provider === 'openrouter') {
+    const match = rawOutput.trim().match(/^(api-\d+(?:[-+][\w.-]+)?)$/)
+    return match ? match[1] : null
+  }
   const match = rawOutput.match(/\b(\d+\.\d+\.\d+(?:[-+][\w.-]+)?)\b/)
   return match ? match[1] : null
 }
@@ -97,8 +133,14 @@ const defaultProbe: CliVersionProbe = (cmd, args) =>
 /** The default suite replaces this so admission never depends on a locally installed CLI (test/setup.ts). */
 export const cliVersionProbe: { current: CliVersionProbe } = { current: defaultProbe }
 
+/** Overrideable in tests to simulate platforms without macOS `sandbox-exec`. */
+export const openRouterSandboxProbe: { current: () => boolean } = {
+  current: () => isOpenRouterSandboxAvailable()
+}
+
 export function detectCliVersion(provider: Provider, probe: CliVersionProbe = cliVersionProbe.current): string | null {
   if (provider === 'gemini' || provider === 'cursor') return null
+  if (provider === 'openrouter') return openRouterSandboxProbe.current() ? OPENROUTER_RUNTIME_VERSION : null
   const cmd = provider === 'claude' ? 'claude' : 'codex'
   try {
     return parseCliVersion(provider, probe(cmd, ['--version']))
@@ -123,7 +165,13 @@ export function checkRuntimeGuardCompatibility(
   return guardCompatibility(provider, cliVersion, prof, profiles)
 }
 
-const CLI_NAMES: Record<Provider, string> = { claude: 'Claude Code', codex: 'Codex CLI', openrouter: 'Codex CLI (OpenRouter)', gemini: 'Gemini CLI', cursor: 'Cursor CLI' }
+const CLI_NAMES: Record<Provider, string> = {
+  claude: 'Claude Code',
+  codex: 'Codex CLI',
+  openrouter: 'OpenRouter API runtime',
+  gemini: 'Gemini CLI',
+  cursor: 'Cursor CLI'
+}
 
 /** A concrete, user-visible reason why a provider cannot run a guarded Agent turn. */
 export function guardUnavailableReason(
@@ -135,16 +183,19 @@ export function guardUnavailableReason(
   if (provider === 'gemini') return 'Gemini has no pre-execution guard; it is never used for writing Agent runs'
   if (provider === 'cursor') return 'Cursor has no verified pre-execution guard; it is never used for writing Agent runs'
   const name = CLI_NAMES[provider]
-  if (!cliVersion) return `${name} is not installed or its version could not be read`
+  if (!cliVersion) {
+    return provider === 'openrouter'
+      ? `${name} requires the macOS sandbox (sandbox-exec), which is unavailable on this platform`
+      : `${name} is not installed or its version could not be read`
+  }
   const verified = profiles
     .filter((entry) => entry.provider === provider && entry.profile === profile && isVerifiedGuardEntry(entry))
     .map((entry) => entry.cliVersion)
   if (verified.includes(cliVersion)) return `${name} ${cliVersion} is verified, but the guarded run could not be prepared`
-  if (provider === 'claude' || verified.length) {
+  if (provider === 'claude' || provider === 'openrouter' || verified.length) {
     return `${name} ${cliVersion} is not a verified guarded profile (verified: ${verified.join(', ') || 'none'}); repeat the Agent guard smoke test for this version`
   }
-  const via = provider === 'openrouter' ? 'OpenRouter runs through the Codex CLI, whose ' : 'Codex '
-  return `${via}rules/sandbox do not stop commands run through project scripts; execution protection not proven`
+  return 'Codex rules/sandbox do not stop commands run through project scripts; execution protection not proven'
 }
 
 /** Starts with GUARD_UNAVAILABLE_MESSAGE so existing substring checks keep matching. */
@@ -154,8 +205,14 @@ export function guardUnavailableMessage(
   profiles: readonly GuardCompatibility[] = VERIFIED_PROFILES
 ): string {
   const seen = new Set<Provider>()
-  const details = entries.filter((entry) => !seen.has(entry.provider) && seen.add(entry.provider)).map(({ provider, cliVersion }) =>
-    `${provider} (CLI ${provider === 'gemini' || provider === 'cursor' ? 'not checked' : cliVersion ?? 'not installed'}): ${guardUnavailableReason(provider, cliVersion, profile, profiles)}`)
+  const details = entries.filter((entry) => !seen.has(entry.provider) && seen.add(entry.provider)).map(({ provider, cliVersion }) => {
+    const status = provider === 'gemini' || provider === 'cursor'
+      ? 'CLI not checked'
+      : provider === 'openrouter'
+        ? `runtime ${cliVersion ?? 'sandbox unavailable'}`
+        : `CLI ${cliVersion ?? 'not installed'}`
+    return `${provider} (${status}): ${guardUnavailableReason(provider, cliVersion, profile, profiles)}`
+  })
   return details.length ? `${GUARD_UNAVAILABLE_MESSAGE}: ${details.join('; ')}` : GUARD_UNAVAILABLE_MESSAGE
 }
 

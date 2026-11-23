@@ -135,7 +135,8 @@ export async function resolveMcpForRun({ projectId, readOnly, provider, projectT
       continue
     }
     if (provider !== 'claude' && server.transport === 'sse') {
-      skipped.push(`MCP server "${server.name}" skipped: Codex requires Streamable HTTP or stdio; use the server's HTTP endpoint.`)
+      const runtime = provider === 'openrouter' ? 'OpenRouter API' : 'Codex'
+      skipped.push(`MCP server "${server.name}" skipped: ${runtime} requires Streamable HTTP or stdio; use the server's HTTP endpoint.`)
       continue
     }
     try {

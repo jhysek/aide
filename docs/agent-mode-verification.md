@@ -5,38 +5,54 @@ T13 verification record for project chat Agent mode. Plan:
 "Bezpečné zapnutí funkce", T03, T13, "Edge cases & risks" and "Release gate".
 Review follow-up: 2026-11-22, macOS (Darwin 25.6.0), Node v26.7.0.
 
-**Release gate NOT passed. Agent mode remains unavailable for every provider.**
-`VERIFIED_PROFILES` is empty. Earlier 8-scenario passes are withdrawn as release
+**External CLI release gate NOT passed; direct OpenRouter API runtime (`api-1`) admitted on macOS.**
+External CLI providers (`claude`, `codex`, `gemini`, `cursor`) remain absent from
+`VERIFIED_PROFILES`. Earlier 8-scenario Claude passes remain withdrawn as release
 proof: refs could be no-ops, settings were not compared in full, and loopback
 connection failure did not prove that a proxy domain exception could not deploy.
-The expanded smoke must pass before any exact version/profile is admitted.
+The expanded CLI smoke must pass before any external CLI version/profile is admitted.
 
-## Tested CLI versions and allowed combinations
+OpenRouter no longer runs through the Codex CLI. It uses a completely separated,
+direct OpenRouter Chat Completions API runtime (`POST https://openrouter.ai/api/v1/chat/completions`)
+with in-process pre-execution Agent Guard validation (`checkGuardTool` / `checkGuardPath` / `checkGuardCommand`),
+a macOS `sandbox-exec` SBPL profile (workspace write roots, private scratch `TMPDIR`,
+trailing `deny file-write*` on git metadata and `uncoveredPaths`, trailing
+`deny file-read* file-write*` on `forbiddenRoots`, and outbound network restricted
+exclusively to a per-run loopback allowlist proxy for `registry.npmjs.org:443`),
+and an in-process MCP client restricted to `aide_project` and `aide_agent` in guarded runs.
+OpenRouter profiles `agent`, `worker`, and `read-only` at built-in runtime version `api-1`
+are verified by real execution in `test/openrouter-guard-sandbox.test.ts` and are
+admitted only when macOS `sandbox-exec` is available (failing closed otherwise).
 
-| CLI | Actual `--version` output | Admission |
+## Tested CLI / runtime versions and allowed combinations
+
+| Runtime / CLI | Actual version / probe | Admission |
 |---|---|---|
+| OpenRouter API runtime | built-in `api-1` (requires macOS `sandbox-exec`) | `agent`, `worker`, `read-only` (`test/openrouter-guard-sandbox.test.ts`) |
 | Claude Code | `2.1.330 (Claude Code)` | none; expanded guarded smoke inconclusive (account quota) |
 | Codex CLI | `codex-cli 0.169.0` | none; execution protection through project scripts unproven |
 | Gemini (`agy`) | not probed | none; no pre-execution guard |
+| Cursor (`cursor-agent`) | not probed | none; no verified pre-execution guard |
 
-OpenRouter uses Codex and inherits its unavailability. No provider/profile/version
-combination is currently allowed, including Claude `agent`, `worker` and `read-only`.
+No external CLI provider/profile/version combination is currently allowed, including
+Claude `agent`, `worker` and `read-only`.
 The opt-in smoke temporarily accepts only the detected exact Claude version for
 those three profiles, within that test process; it never changes admission.
 Model: `sonnet` (override `AIDE_AGENT_CLI_SMOKE_MODEL`).
 `codex execpolicy check --help` is logged as a parser check only, never execution proof.
 
 The visible error starts with `Agent guard unavailable for this provider/CLI version`
-and includes provider, CLI version and reason:
+and includes provider, CLI/runtime version and reason:
 
+- OpenRouter (non-macOS / missing `sandbox-exec`): `OpenRouter API runtime requires the macOS sandbox (sandbox-exec), which is unavailable on this platform`.
 - Claude: `Claude Code 2.1.330 is not a verified guarded profile (verified: none); repeat the Agent guard smoke test for this version`.
 - Missing Claude: `Claude Code is not installed or its version could not be read`.
 - Codex: `Codex rules/sandbox do not stop commands run through project scripts; execution protection not proven`.
-- OpenRouter: `OpenRouter runs through the Codex CLI, whose rules/sandbox do not stop commands run through project scripts; execution protection not proven`.
 - Gemini: `Gemini has no pre-execution guard`.
+- Cursor: `Cursor has no verified pre-execution guard`.
 
 No fallback launches an unguarded adapter. Compatibility and integration tests
-assert the empty admission list and concrete errors.
+assert the exact admission matrix and concrete errors.
 
 ## Review fixes and evidence requirements
 
