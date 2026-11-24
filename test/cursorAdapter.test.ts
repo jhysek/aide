@@ -70,10 +70,12 @@ describe('cursorAdapter', () => {
     expect(res.structured).toEqual({ a: 1 })
   })
 
-  it('throws on guard, agent profile without readOnly, and openrouter resume', () => {
+  it('throws on a guard spec and openrouter resume, but runs an unguarded writing Agent turn', async () => {
     expect(() => cursorAdapter.run({ ...base, guard: {} as never }, () => {})).toThrow()
-    expect(() => cursorAdapter.run({ ...base, profile: 'agent' }, () => {})).toThrow()
     expect(() => cursorAdapter.run({ ...base, resumeSessionId: 'openrouter:x' }, () => {})).toThrow(/OpenRouter/)
+    expect(spawnLines).not.toHaveBeenCalled()
+    await cursorAdapter.run({ ...base, profile: 'agent' }, () => {}).result
+    expect(vi.mocked(spawnLines).mock.calls[0][1]).toContain('--force')
   })
 
   it('reports non-zero exit with stderr as error', async () => {

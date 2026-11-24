@@ -994,10 +994,10 @@ export function AgentUnavailableNotice({ reason, className = '' }: { reason?: st
     <div role="alert" className={`rounded-lg border border-waiting/25 bg-waiting/10 px-2.5 py-1.5 text-[11.5px] text-waiting ${className}`}>
       <p className="flex items-start gap-1.5">
         <AlertTriangle size={12} className="mt-0.5 shrink-0" />
-        <span>Agent mode is unavailable — no guarded provider for the configured agents. Watch and scheduled Agent runs are paused.</span>
+        <span>Agent mode is unavailable — none of the configured agents is installed or available. Watch and scheduled Agent runs are paused.</span>
       </p>
       <p className="mt-1 pl-[18px] text-[11px] text-waiting/80">
-        Use an OpenRouter model as the chat agent (macOS) or re-verify the CLI with the Agent guard smoke test.
+        Install or sign in to at least one agent CLI (Claude Code, Codex, Gemini or Cursor), or use an OpenRouter model as the chat agent (macOS).
       </p>
       {reason && (
         <details className="mt-1 pl-[18px] text-[11px] text-waiting/80">
@@ -1064,7 +1064,7 @@ export function AgentModeConfirmDialog({
               Command rules and sandboxing are not a complete barrier against intentionally malicious code in the project. Commands such as test runners, build/install scripts, or Python/Node programs can perform actions beyond their command name, and denylists cannot detect every indirect network write or local database mutation.
             </li>
             <li>
-              Only providers and CLI versions with a verified guarded profile can run in Agent mode; unsupported models refuse to start rather than running unguarded.
+              Every installed provider can run in Agent mode. Claude Code, Codex and OpenRouter run with the guard (command checks and sandbox); Gemini and Cursor have no guard, so their Agent runs can commit, push or deploy without approval.
             </li>
             <li>
               Undo restores checkpointed files from a turn and can overwrite later manual edits to those same paths.

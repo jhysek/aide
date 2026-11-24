@@ -398,6 +398,23 @@ describe('Agent mode end to end', () => {
     expect(existsSync(join(root, 'new.txt'))).toBe(false)
     expect(assistant(id).undoable).toBe(false)
   }, 20_000)
+
+  it('runs an Agent turn on Gemini without a guard or aide_agent tools, still checkpointed for Undo', async () => {
+    admitted.add('gemini')
+    const chatAgent: AgentConfig = { provider: 'gemini', model: 'gemini-4-neon-high', tier: 'light' }
+    setSettings({ chatAgent, agents: { ...project.settings.agents, workers: [chatAgent] } })
+    const id = sendChat(project.id, 'Edit app.txt').activeMessageId!
+    const call = await nextChat(1)
+    expect(getAdapter).toHaveBeenCalledWith('gemini')
+    expect(call.opts).toMatchObject({ profile: 'agent', readOnly: false })
+    expect(call.opts.guard).toBeUndefined()
+    expect(call.opts.mcpServers ?? []).toEqual([])
+    writeFileSync(join(root, 'app.txt'), 'gemini edit\n')
+    call.result.resolve(reply('Edited.'))
+    await waitFor(() => expect(assistant(id).status).toBe('completed'))
+    await undoChatTurn(id)
+    expect(readFileSync(join(root, 'app.txt'), 'utf8')).toBe('original\n')
+  }, 20_000)
 })
 
 describe('Agent mode release gate across layers', () => {
@@ -518,13 +535,12 @@ describe('Agent mode release gate across layers', () => {
   }, 30_000)
 
   it.each([
-    { provider: 'gemini' as const, expected: 'gemini (CLI not checked): Gemini has no pre-execution guard' },
-    { provider: 'codex' as const, expected: 'codex (CLI 0.169.0): Codex rules/sandbox do not stop commands run through project scripts; execution protection not proven' },
+    { provider: 'codex' as const, expected: 'codex (CLI not installed): Codex CLI is not installed or its version could not be read' },
     { provider: 'openrouter' as const, expected: 'openrouter (runtime sandbox unavailable): OpenRouter API runtime requires the macOS sandbox (sandbox-exec)' },
-    // A newer Claude version also stays unavailable until its release gate is verified.
-    { provider: 'claude' as const, expected: 'claude (CLI 2.1.331): Claude Code 2.1.331 is not a verified guarded profile (verified: none)' }
-  ])('ends an Agent turn on unsupported $provider with a visible concrete reason and no unguarded fallback', async ({ provider, expected }) => {
+    { provider: 'claude' as const, expected: 'claude (CLI not installed): Claude Code is not installed or its version could not be read' }
+  ])('ends an Agent turn on unavailable $provider with a visible concrete reason', async ({ provider, expected }) => {
     admitted.clear()
+    vi.spyOn(compatibility, 'detectCliVersion').mockReturnValue(null)
     const chatAgent: AgentConfig = { provider, model: provider === 'openrouter' ? 'anthropic/claude-sonnet-5.5' : 'model', tier: 'light' }
     setSettings({ chatAgent, agents: { ...project.settings.agents, workers: [chatAgent] } })
     const createCheckpoints = vi.spyOn(checkpoints, 'createCheckpoints')

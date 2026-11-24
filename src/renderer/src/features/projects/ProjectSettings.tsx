@@ -660,7 +660,7 @@ export function ChatSettingsControls({
             Agent can edit checkpoint-covered files, run allowed project commands, manage guarded tasks, and queue follow-ups. Irreversible steps (commit in main checkout, push, deploy, apply/copy to main, discard/remove, arbitrary commands, agent schedules) require desktop approval.
           </p>
           <p className="mt-1 text-waiting/90">
-            Limits: command checks and sandboxing do not stop intentionally malicious project scripts (such as tests, installers, or Python/Node programs) from indirect writes or local DB mutations. Only verified guarded CLI profiles can run in Agent mode.
+            Limits: command checks and sandboxing do not stop intentionally malicious project scripts (such as tests, installers, or Python/Node programs) from indirect writes or local DB mutations. Gemini and Cursor run Agent mode without any guard.
           </p>
         </div>
       )}

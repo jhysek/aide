@@ -30,6 +30,24 @@ describe('agentModeAvailability', () => {
     expect(result).toEqual({ available: false, reason: guardRefusalMessage(chatAgentChain(p, { structuredOutput: true, imageInput: false })) })
   })
 
+  it('is available with any installed provider CLI, including unguarded Gemini', () => {
+    probe.mockImplementation((cmd: string) => { if (cmd === 'agy') return '1.5.16'; throw Error('not installed') })
+    expect(agentModeAvailability(project())).toEqual({ available: true })
+    resetAgentAvailabilityCache()
+    probe.mockImplementation((cmd: string) => { if (cmd === 'claude') return '2.1.999 (Claude Code)'; throw Error('not installed') })
+    expect(agentModeAvailability(project())).toEqual({ available: true })
+  })
+
+  it('probes each provider CLI once per evaluation although the chain lists several models per provider', () => {
+    const p = project()
+    const chain = chatAgentChain(p, { structuredOutput: true, imageInput: false })
+    expect(chain.filter((a) => a.provider === 'claude').length).toBeGreaterThan(1)
+    probe.mockImplementation((cmd: string) => { if (cmd === 'cursor-agent') return '2026.11.22'; throw Error('not installed') })
+    expect(agentModeAvailability(p)).toEqual({ available: true })
+    const counts = probe.mock.calls.reduce<Record<string, number>>((acc, [cmd]) => ({ ...acc, [cmd]: (acc[cmd] ?? 0) + 1 }), {})
+    expect(counts).toEqual({ claude: 1, codex: 1, agy: 1, 'cursor-agent': 1 })
+  })
+
   it('drops cached results when global OpenRouter or worker settings change', () => {
     const p = project()
     agentModeAvailability(p, 1000)

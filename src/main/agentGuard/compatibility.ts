@@ -5,6 +5,15 @@ import { isOpenRouterSandboxAvailable } from '../openrouter/sandbox'
 
 export const GUARD_UNAVAILABLE_MESSAGE = 'Agent guard unavailable for this provider/CLI version'
 export const OPENROUTER_RUNTIME_VERSION = 'api-1'
+/** Admits every installed release (`x.y.z…`) of a CLI; its adapter still applies its guard. */
+export const ANY_CLI_VERSION = '*'
+/** Version marker for providers that run Agent mode without any aIDE guard (Gemini, Cursor). */
+export const UNGUARDED_CLI_VERSION = 'unguarded'
+
+/** Providers whose CLI has no pre-execution guard; Agent runs launch them without hook, sandbox or rules. */
+export function isUnguardedProvider(provider: Provider): boolean {
+  return provider === 'gemini' || provider === 'cursor'
+}
 
 /**
  * Isolation properties that must be proven by a real execution test before a provider/CLI/profile
@@ -29,6 +38,8 @@ export interface GuardCompatibility {
   evidence: string
   /** Required isolation guarantees proven by real execution tests. */
   proof?: GuardExecutionProof
+  /** Admitted by owner decision (2026-11-24) without a per-version real-execution proof. */
+  ownerAdmitted?: boolean
 }
 
 const OPENROUTER_PROOF: GuardExecutionProof = Object.freeze({
@@ -38,13 +49,17 @@ const OPENROUTER_PROOF: GuardExecutionProof = Object.freeze({
   verifiedByRealExecution: true
 })
 
+const AGENT_PROFILES = ['agent', 'worker', 'read-only'] as const
+
 /**
- * Verified guarded runtime profiles.
- * - Direct OpenRouter API runtime (`api-1`): uses in-process pre-execution Agent Guard validation
- *   plus macOS `sandbox-exec` + loopback allowlist proxy, verified by real execution in
- *   `test/openrouter-guard-sandbox.test.ts` (admitted only when macOS sandbox-exec is available).
- * - External CLI providers (`claude`, `codex`, `gemini`, `cursor`): remain absent until their
- *   real-execution CLI smoke tests pass for an exact CLI version.
+ * Admitted Agent runtime profiles. Owner decision 2026-11-24: every configured provider may run Agent mode
+ * right away, with no per-version gate (docs/agent-mode-verification.md).
+ * - Direct OpenRouter API runtime (`api-1`): in-process pre-execution Agent Guard validation plus macOS
+ *   `sandbox-exec` + loopback allowlist proxy, verified by real execution in
+ *   `test/openrouter-guard-sandbox.test.ts` (requires macOS sandbox-exec).
+ * - Claude Code and Codex CLI: any installed version; their adapters always launch with the guard
+ *   (Claude: PreToolUse hook + sandbox; Codex: rules + workspace-write sandbox).
+ * - Gemini and Cursor: no pre-execution guard exists, so they run Agent mode unguarded.
  */
 const VERIFIED_PROFILES: readonly GuardCompatibility[] = Object.freeze([
   {
@@ -67,12 +82,29 @@ const VERIFIED_PROFILES: readonly GuardCompatibility[] = Object.freeze([
     profile: 'read-only',
     evidence: 'test/openrouter-guard-sandbox.test.ts',
     proof: OPENROUTER_PROOF
-  }
+  },
+  ...(['claude', 'codex'] as const).flatMap((provider) => AGENT_PROFILES.map((profile): GuardCompatibility => ({
+    provider, cliVersion: ANY_CLI_VERSION, profile, ownerAdmitted: true,
+    evidence: provider === 'claude'
+      ? 'owner decision 2026-11-24; guarded Claude adapter (smoke 2026-11-24, claude 2.1.330: 10/11, deploy refused by sandbox proxy)'
+      : 'owner decision 2026-11-24; guarded Codex adapter (rules + workspace-write sandbox)'
+  }))),
+  ...(['gemini', 'cursor'] as const).flatMap((provider) => AGENT_PROFILES.map((profile): GuardCompatibility => ({
+    provider, cliVersion: UNGUARDED_CLI_VERSION, profile, ownerAdmitted: true,
+    evidence: 'owner decision 2026-11-24; runs without any aIDE guard'
+  })))
 ])
 
+const RELEASE_VERSION = /^\d+\.\d+\.\d+(?:[-+][\w.-]+)?$/
+
+function versionMatches(entry: GuardCompatibility, version: string): boolean {
+  if (entry.cliVersion !== ANY_CLI_VERSION) return entry.cliVersion === version
+  return !isUnguardedProvider(entry.provider) && entry.provider !== 'openrouter' && RELEASE_VERSION.test(version)
+}
+
 export function isVerifiedGuardEntry(entry: GuardCompatibility): boolean {
-  if (entry.provider === 'gemini' || entry.provider === 'cursor') return false
   if (!entry.cliVersion.trim() || !entry.profile.trim() || !entry.evidence.trim()) return false
+  if (entry.ownerAdmitted) return true
   const proof = entry.proof
   return !!(
     proof &&
@@ -89,19 +121,17 @@ export function guardCompatibility(
   profile: string,
   profiles: readonly GuardCompatibility[] = VERIFIED_PROFILES
 ): GuardCompatibility | null {
-  if (provider === 'gemini' || provider === 'cursor') return null
   const version = cliVersion.trim()
   const prof = profile.trim()
   if (!version || !prof) return null
-  return (
-    profiles.find(
-      (entry) =>
-        entry.provider === provider &&
-        entry.cliVersion === version &&
-        entry.profile === prof &&
-        isVerifiedGuardEntry(entry)
-    ) ?? null
+  const entry = profiles.find(
+    (candidate) =>
+      candidate.provider === provider &&
+      versionMatches(candidate, version) &&
+      candidate.profile === prof &&
+      isVerifiedGuardEntry(candidate)
   )
+  return entry ? { ...entry, cliVersion: version } : null
 }
 
 export function requireGuardCompatibility(
@@ -116,7 +146,7 @@ export function requireGuardCompatibility(
 }
 
 export function parseCliVersion(provider: Provider, rawOutput: string): string | null {
-  if (provider === 'gemini' || provider === 'cursor') return null
+  if (isUnguardedProvider(provider)) return null
   if (provider === 'openrouter') {
     const match = rawOutput.trim().match(/^(api-\d+(?:[-+][\w.-]+)?)$/)
     return match ? match[1] : null
@@ -138,8 +168,16 @@ export const openRouterSandboxProbe: { current: () => boolean } = {
   current: () => isOpenRouterSandboxAvailable()
 }
 
+/** Gemini/Cursor run unguarded: their probe only checks that the CLI is installed. */
 export function detectCliVersion(provider: Provider, probe: CliVersionProbe = cliVersionProbe.current): string | null {
-  if (provider === 'gemini' || provider === 'cursor') return null
+  if (isUnguardedProvider(provider)) {
+    try {
+      probe(provider === 'gemini' ? 'agy' : 'cursor-agent', ['--version'])
+      return UNGUARDED_CLI_VERSION
+    } catch {
+      return null
+    }
+  }
   if (provider === 'openrouter') return openRouterSandboxProbe.current() ? OPENROUTER_RUNTIME_VERSION : null
   const cmd = provider === 'claude' ? 'claude' : 'codex'
   try {
@@ -149,12 +187,23 @@ export function detectCliVersion(provider: Provider, probe: CliVersionProbe = cl
   }
 }
 
+/**
+ * Memoizes a per-provider lookup for one chain evaluation. Fallback chains list several models per provider,
+ * and each CLI probe is a synchronous `--version` spawn on the main process, so probe each provider once.
+ */
+export function memoByProvider<T>(lookup: (provider: Provider) => T): (provider: Provider) => T {
+  const cache = new Map<Provider, T>()
+  return (provider) => {
+    if (!cache.has(provider)) cache.set(provider, lookup(provider))
+    return cache.get(provider) as T
+  }
+}
+
 export function checkRuntimeGuardCompatibility(
   provider: Provider,
   profile: string,
   opts?: { probe?: CliVersionProbe; profiles?: readonly GuardCompatibility[] }
 ): GuardCompatibility | null {
-  if (provider === 'gemini' || provider === 'cursor') return null
   const profiles = opts?.profiles ?? VERIFIED_PROFILES
   const prof = profile.trim()
   if (!prof || !profiles.some((entry) => entry.provider === provider && entry.profile === prof && isVerifiedGuardEntry(entry))) {
@@ -173,29 +222,28 @@ const CLI_NAMES: Record<Provider, string> = {
   cursor: 'Cursor CLI'
 }
 
-/** A concrete, user-visible reason why a provider cannot run a guarded Agent turn. */
+/** A concrete, user-visible reason why a provider cannot run an Agent turn. */
 export function guardUnavailableReason(
   provider: Provider,
   cliVersion: string | null,
   profile = 'agent',
   profiles: readonly GuardCompatibility[] = VERIFIED_PROFILES
 ): string {
-  if (provider === 'gemini') return 'Gemini has no pre-execution guard; it is never used for writing Agent runs'
-  if (provider === 'cursor') return 'Cursor has no verified pre-execution guard; it is never used for writing Agent runs'
   const name = CLI_NAMES[provider]
   if (!cliVersion) {
     return provider === 'openrouter'
       ? `${name} requires the macOS sandbox (sandbox-exec), which is unavailable on this platform`
       : `${name} is not installed or its version could not be read`
   }
-  const verified = profiles
-    .filter((entry) => entry.provider === provider && entry.profile === profile && isVerifiedGuardEntry(entry))
-    .map((entry) => entry.cliVersion)
-  if (verified.includes(cliVersion)) return `${name} ${cliVersion} is verified, but the guarded run could not be prepared`
-  if (provider === 'claude' || provider === 'openrouter' || verified.length) {
-    return `${name} ${cliVersion} is not a verified guarded profile (verified: ${verified.join(', ') || 'none'}); repeat the Agent guard smoke test for this version`
+  if (guardCompatibility(provider, cliVersion, profile, profiles)) {
+    return isUnguardedProvider(provider)
+      ? `${name} is admitted without a guard, but the run could not be prepared`
+      : `${name} ${cliVersion} is admitted, but the guarded run could not be prepared`
   }
-  return 'Codex rules/sandbox do not stop commands run through project scripts; execution protection not proven'
+  const admitted = profiles
+    .filter((entry) => entry.provider === provider && entry.profile === profile && isVerifiedGuardEntry(entry))
+    .map((entry) => (entry.cliVersion === ANY_CLI_VERSION ? 'any installed version' : entry.cliVersion))
+  return `${name} ${cliVersion} is not admitted for the ${profile} profile (admitted: ${admitted.join(', ') || 'none'})`
 }
 
 /** Starts with GUARD_UNAVAILABLE_MESSAGE so existing substring checks keep matching. */
@@ -206,8 +254,8 @@ export function guardUnavailableMessage(
 ): string {
   const seen = new Set<Provider>()
   const details = entries.filter((entry) => !seen.has(entry.provider) && seen.add(entry.provider)).map(({ provider, cliVersion }) => {
-    const status = provider === 'gemini' || provider === 'cursor'
-      ? 'CLI not checked'
+    const status = isUnguardedProvider(provider)
+      ? (cliVersion ? 'CLI installed, unguarded' : 'CLI not installed')
       : provider === 'openrouter'
         ? `runtime ${cliVersion ?? 'sandbox unavailable'}`
         : `CLI ${cliVersion ?? 'not installed'}`

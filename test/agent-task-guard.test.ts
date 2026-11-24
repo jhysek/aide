@@ -460,6 +460,25 @@ describe('production guarded task executor and pipeline', () => {
     expect(readFileSync(join(project.path, 'README.md'), 'utf8')).toBe('# Base\n')
   })
 
+  it('applies the same scope and worktree checks to unguarded Gemini/Cursor workers, then returns no guard', async () => {
+    vi.mocked(compatibility.checkRuntimeGuardCompatibility).mockImplementation((provider, profile) =>
+      ({ provider, profile, cliVersion: compatibility.UNGUARDED_CLI_VERSION, evidence: 'fixture', ownerAdmitted: true }))
+    const t = task(), path = join(project.path, '.aide', 'worktrees', 'unguarded')
+    git(project.path, 'worktree', 'add', '-q', '-b', 'aide/unguarded', path)
+    repo.updateTask(t.id, { worktreePath: path, branch: 'aide/unguarded' })
+    const bound = { ...repo.getTask(t.id), agentGuard: true }
+    for (const provider of ['gemini', 'cursor'] as const) {
+      await expect(prepareTaskGuard(bound, path, provider, 'worker', false)).resolves.toBeUndefined()
+      // Forged main-checkout binding, a cwd outside the task worktree, a non-task branch and a workspace target are still rejected.
+      await expect(prepareTaskGuard({ ...bound, worktreePath: project.path, branch: 'aide/forged' }, project.path, provider, 'worker', false))
+        .rejects.toThrow('only in its own worktree')
+      await expect(prepareTaskGuard(bound, project.path, provider, 'worker', false)).rejects.toThrow('only in its own worktree')
+      await expect(prepareTaskGuard({ ...bound, branch: 'shared' }, path, provider, 'worker', false)).rejects.toThrow('own task worktree')
+      await expect(prepareTaskGuard({ ...bound, repo: WORKSPACE_TARGET }, path, provider, 'worker', false)).rejects.toThrow('own task worktree')
+      await expect(prepareTaskGuard(bound, dir, provider, 'read-only', true)).rejects.toThrow()
+    }
+  })
+
   it('retains guard artifacts until the cancelled process actually settles', async () => {
     delayCancellation = true
     const t = task()

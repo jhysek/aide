@@ -29,9 +29,8 @@ export const cursorAdapter: AgentAdapter = {
     if (opts.resumeSessionId?.startsWith('openrouter:')) {
       throw Error('Cannot resume an OpenRouter session with a subscription adapter.')
     }
-    if (opts.guard || (opts.profile === 'agent' && !opts.readOnly)) {
-      throw Error(GUARD_UNAVAILABLE_MESSAGE)
-    }
+    // No pre-execution guard exists for this CLI: Agent runs are unguarded, and a guard spec cannot be honoured.
+    if (opts.guard) throw Error(GUARD_UNAVAILABLE_MESSAGE)
 
     const args = [
       '-p',

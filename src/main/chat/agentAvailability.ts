@@ -4,7 +4,7 @@ import { resolveWorkers } from '../agents/workers'
 import { canUseOpenRouterModel, openRouterFallbacks } from '../openrouter/catalog'
 import { onOpenRouterChanged } from '../openrouter/settings'
 import { onWorkersChanged } from '../agents/workers'
-import { checkRuntimeGuardCompatibility, detectCliVersion, guardUnavailableMessage } from '../agentGuard/compatibility'
+import { checkRuntimeGuardCompatibility, detectCliVersion, guardUnavailableMessage, memoByProvider } from '../agentGuard/compatibility'
 
 export interface ChatRequirements { structuredOutput: boolean; imageInput: boolean }
 export type AgentAvailability = { available: true } | { available: false; reason: string }
@@ -19,11 +19,10 @@ export function chatAgentChain(project: Project, orReq: ChatRequirements): Agent
   })
 }
 
-/** Names each refused provider with its CLI version and why. Never implies a fallback to an unguarded adapter. */
+/** Names each refused provider with its CLI version and why. Probes each provider's CLI once. */
 export function guardRefusalMessage(candidates: AgentConfig[]): string {
-  return guardUnavailableMessage(candidates.map((agent) => ({
-    provider: agent.provider, cliVersion: agent.provider === 'gemini' || agent.provider === 'cursor' ? null : detectCliVersion(agent.provider)
-  })))
+  const providers = [...new Set(candidates.map((agent) => agent.provider))]
+  return guardUnavailableMessage(providers.map((provider) => ({ provider, cliVersion: detectCliVersion(provider) })))
 }
 
 export const AGENT_AVAILABILITY_TTL_MS = 5 * 60_000
@@ -33,7 +32,7 @@ export function resetAgentAvailabilityCache(): void { cache.clear() }
 onOpenRouterChanged(resetAgentAvailabilityCache)
 onWorkersChanged(resetAgentAvailabilityCache)
 
-/** Whether any candidate provider of the chat agent is admitted by the Agent guard. Cached; probe errors count as unavailable. */
+/** Whether any candidate provider of the chat agent is admitted for Agent mode. Cached; probe errors count as unavailable. */
 export function agentModeAvailability(project: Project, now = Date.now()): AgentAvailability {
   const orReq = { structuredOutput: true, imageInput: false }
   const key = `${project.id}:${JSON.stringify([project.settings.chatAgent ?? null, project.settings.agents])}`
@@ -42,7 +41,8 @@ export function agentModeAvailability(project: Project, now = Date.now()): Agent
   let value: AgentAvailability
   try {
     const candidates = chatAgentChain(project, orReq)
-    value = candidates.some((agent) => agent.provider !== 'gemini' && agent.provider !== 'cursor' && checkRuntimeGuardCompatibility(agent.provider, 'agent'))
+    const admitted = memoByProvider((provider) => !!checkRuntimeGuardCompatibility(provider, 'agent'))
+    value = candidates.some((agent) => admitted(agent.provider))
       ? { available: true } : { available: false, reason: guardRefusalMessage(candidates) }
   } catch (error) {
     value = { available: false, reason: `Agent mode availability could not be determined: ${error instanceof Error ? error.message : String(error)}` }

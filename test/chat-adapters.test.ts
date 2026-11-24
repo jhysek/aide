@@ -9,6 +9,7 @@ import { spawnLines } from '../src/main/agents/process'
 import * as compatibility from '../src/main/agentGuard/compatibility'
 import { claudeAdapter, shellQuote } from '../src/main/agents/claudeAdapter'
 import { codexAdapter } from '../src/main/agents/codexAdapter'
+import { cursorAdapter } from '../src/main/agents/cursorAdapter'
 import { geminiAdapter } from '../src/main/agents/geminiAdapter'
 import type { AgentGuardSpec } from '../src/main/agents/types'
 import { getDb, initDb } from '../src/main/db'
@@ -501,11 +502,17 @@ describe('guarded agent launch profiles and adapters', () => {
     expect(readFileSync(join(acct.configDir, 'auth.json'), 'utf8')).toContain('acct-token')
   })
 
-  it('always refuses Gemini for writing Agent and guarded runs even when compatibility check is mocked', () => {
-    vi.spyOn(compatibility, 'requireRuntimeGuardCompatibility').mockImplementation(() => {})
+  it('runs Gemini and Cursor Agent turns unguarded but never accepts a guard spec they cannot honour', () => {
     vi.mocked(spawnLines).mockClear()
-    expect(() => geminiAdapter.run({ cwd: '/project', model: 'gemini-4-neon-high', prompt: 'edit', profile: 'agent', readOnly: false }, () => {})).toThrow(compatibility.GUARD_UNAVAILABLE_MESSAGE)
+    geminiAdapter.run({ cwd: '/project', model: 'gemini-4-neon-high', prompt: 'edit', profile: 'agent', readOnly: false }, () => {})
+    expect(vi.mocked(spawnLines).mock.calls[0][0]).toBe('agy')
+    expect(vi.mocked(spawnLines).mock.calls[0][1]).toContain('--dangerously-skip-permissions')
+    cursorAdapter.run({ cwd: '/project', model: 'composer-2.5', prompt: 'edit', profile: 'agent', readOnly: false }, () => {})
+    expect(vi.mocked(spawnLines).mock.calls[1][0]).toBe('cursor-agent')
+    expect(vi.mocked(spawnLines).mock.calls[1][1]).toContain('--force')
+    vi.mocked(spawnLines).mockClear()
     expect(() => geminiAdapter.run({ cwd: '/project', model: 'gemini-4-neon-high', prompt: 'edit', profile: 'worker', readOnly: false, guard: guardSpec() }, () => {})).toThrow(compatibility.GUARD_UNAVAILABLE_MESSAGE)
+    expect(() => cursorAdapter.run({ cwd: '/project', model: 'composer-2.5', prompt: 'edit', profile: 'worker', readOnly: false, guard: guardSpec() }, () => {})).toThrow(compatibility.GUARD_UNAVAILABLE_MESSAGE)
     expect(spawnLines).not.toHaveBeenCalled()
   })
 })

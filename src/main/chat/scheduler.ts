@@ -107,7 +107,7 @@ export class ChatScheduler {
     if ((this.runtime.busy ?? chatBusy)(project.id)) return
     if (repo.getChatAutonomousBudget(project.id, now).turns >= MAX_AUTONOMOUS_TURNS_PER_DAY) { this.budgetLimited(project.id, 'day'); return }
     if (plan.mode === 'agent') {
-      // Skipped, not failed: the plan keeps its schedule and runs once a guarded provider is admitted.
+      // Skipped, not failed: the plan keeps its schedule and runs once a configured provider is available.
       const availability = this.availability(project)
       if (!availability.available) { this.agentUnavailable(project.id, availability.reason); return }
     }

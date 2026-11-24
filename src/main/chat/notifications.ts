@@ -80,7 +80,7 @@ export function notifyChatBudget(projectId: string): void {
 }
 
 export function notifyChatAgentUnavailable(projectId: string, reason: string): void {
-  deliver(projectId, `Agent mode paused: no guarded provider is available. Watch and scheduled Agent runs are skipped until one is. ${reason.slice(0, 300)}`)
+  deliver(projectId, `Agent mode paused: no configured agent is installed or available. Watch and scheduled Agent runs are skipped until one is. ${reason.slice(0, 300)}`)
 }
 
 export function startChatNotifications(activate: () => BrowserWindow | undefined): void {

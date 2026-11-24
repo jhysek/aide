@@ -64,7 +64,7 @@ import { prepareTaskGuard } from './taskGuard'
 import { withTaskLock } from '../services/taskLock'
 import { createCheckpoints } from '../chat/checkpoint'
 import { checkGuardPath } from '../agentGuard/paths'
-import { checkRuntimeGuardCompatibility, GUARD_UNAVAILABLE_MESSAGE } from '../agentGuard/compatibility'
+import { checkRuntimeGuardCompatibility, GUARD_UNAVAILABLE_MESSAGE, isUnguardedProvider, memoByProvider } from '../agentGuard/compatibility'
 import {
   planPrompt,
   conflictPrompt,
@@ -358,12 +358,13 @@ async function runAgent(
     }
   }
   const orReq = { structuredOutput: !!opts.jsonSchema, imageInput: !!opts.images?.length }
+  const admitted = memoByProvider((provider) => !!checkRuntimeGuardCompatibility(provider, opts.launchProfile))
   const workers = resolveWorkers(repo.getProject(task.projectId).settings.agents.workers)
   const chain = fallbackChain(agent, role, (tier) => openRouterFallbacks(tier, orReq), {
     workers,
     canUseOpenRouter: (model) => canUseOpenRouterModel(model, orReq),
     pinned: !!opts.pinnedAgent
-  }).filter((candidate) => !task.agentGuard || !!checkRuntimeGuardCompatibility(candidate.provider, opts.launchProfile))
+  }).filter((candidate) => !task.agentGuard || admitted(candidate.provider))
   const describe = (a: AgentConfig) => a.provider === 'openrouter' ? `${label(a)} (OpenRouter${a.tier ? `, ${a.tier}` : ''})` : label(a)
   const original = agent
   if (!chain.length) throw new Error(GUARD_UNAVAILABLE_MESSAGE)
@@ -379,9 +380,11 @@ async function runAgent(
   else for (const p of proactive) ctl.exhausted.add(p)
   idx = start
   if (chain[idx] !== original) {
-    const guardExcluded = !!task.agentGuard && !checkRuntimeGuardCompatibility(original.provider, opts.launchProfile)
+    const guardExcluded = !!task.agentGuard && !admitted(original.provider)
     const note = guardExcluded
-      ? `Using ${describe(chain[idx])} with a verified task guard`
+      ? isUnguardedProvider(chain[idx].provider)
+        ? `${describe(original)} is unavailable — using ${describe(chain[idx])} without a task guard`
+        : `Using ${describe(chain[idx])} with a task guard`
       : chain[0] !== original && chain[idx].provider !== 'openrouter'
         ? `Subscription available: using ${describe(chain[idx])} instead of ${describe(original)}`
         : `${label(original)} is out of usage — using ${describe(chain[idx])} instead`
@@ -527,7 +530,7 @@ async function runOnce(
   try {
     if (task.agentGuard) {
       taskGuard = await prepareTaskGuard(task, opts.cwd, agent.provider, launchProfile, !!opts.readOnly)
-      agentOpts.guard = taskGuard
+      if (taskGuard) agentOpts.guard = taskGuard
     }
     // Browser MCP/CLI can mutate external services outside the task guard's enforcement.
     const browserScript = !task.agentGuard && launchProfile === 'worker' ? browserToolsScript() : null

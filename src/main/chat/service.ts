@@ -23,7 +23,7 @@ import { withChatProjectLock } from './approvals'
 import { prepareGuard } from '../agentGuard/setup'
 import { agentGuardScript } from '../agentGuard/script'
 import { chatAgentChain, guardRefusalMessage } from './agentAvailability'
-import { checkRuntimeGuardCompatibility } from '../agentGuard/compatibility'
+import { checkRuntimeGuardCompatibility, isUnguardedProvider, memoByProvider } from '../agentGuard/compatibility'
 import { AgentToolsBridge } from '../agentTools/bridge'
 import { createAgentToolActions } from '../agentTools/actions'
 import { agentToolsScript, prepareAgentToolsContext } from '../agentTools/script'
@@ -199,13 +199,15 @@ async function execute(project: Project, turn: ActiveTurn): Promise<void> {
     if (turn.mode === 'agent') {
       authorize()
       const candidates = chain
+      // One CLI probe per provider, not per model of the chain.
+      const admittedFor = memoByProvider((provider) => checkRuntimeGuardCompatibility(provider, 'agent'))
       chain = chain.filter((agent) => {
-        const compatibility = agent.provider !== 'gemini' && agent.provider !== 'cursor' && checkRuntimeGuardCompatibility(agent.provider, 'agent')
+        const compatibility = admittedFor(agent.provider)
         if (!compatibility) return false
         compatibilities.set(agent, compatibility)
         return true
       })
-      // Never fall back to an unguarded adapter; name each refused provider, its CLI version and why.
+      // Name each refused provider, its CLI version and why.
       if (!chain.length) {
         throw new Error(guardRefusalMessage(candidates))
       }
@@ -232,7 +234,8 @@ async function execute(project: Project, turn: ActiveTurn): Promise<void> {
       const agent = chain[idx]
       let guard: ReturnType<typeof prepareGuard> | undefined
       let agentTools: { file: string; script: string } | undefined
-      if (turn.mode === 'agent') {
+      // Gemini/Cursor have no guard and no per-run MCP: they run Agent turns without hook, sandbox or aide_agent tools.
+      if (turn.mode === 'agent' && !isUnguardedProvider(agent.provider)) {
         guard = prepareGuard({
           provider: agent.provider, cliVersion: compatibilities.get(agent)!.cliVersion, profile: 'agent',
           context: { ...turn.checkpoint!.coverage, allowGitCommit: false }
@@ -264,7 +267,7 @@ async function execute(project: Project, turn: ActiveTurn): Promise<void> {
       })
       cleanups.push(prepared.cleanup)
       if (!current()) return
-      if (turn.mode === 'agent' && !prepared.mcpServers.some((s) => s.name === AGENT_TOOLS_SERVER)) {
+      if (turn.mode === 'agent' && agentTools && !prepared.mcpServers.some((s) => s.name === AGENT_TOOLS_SERVER)) {
         throw new Error('Required aide_agent MCP server is unavailable.')
       }
       if (prepared.snapshotFailed && prepared.snapshotError) {

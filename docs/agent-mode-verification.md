@@ -5,12 +5,15 @@ T13 verification record for project chat Agent mode. Plan:
 "Bezpečné zapnutí funkce", T03, T13, "Edge cases & risks" and "Release gate".
 Review follow-up: 2026-11-22, macOS (Darwin 25.6.0), Node v26.7.0.
 
-**External CLI release gate NOT passed; direct OpenRouter API runtime (`api-1`) admitted on macOS.**
-External CLI providers (`claude`, `codex`, `gemini`, `cursor`) remain absent from
-`VERIFIED_PROFILES`. Earlier 8-scenario Claude passes remain withdrawn as release
-proof: refs could be no-ops, settings were not compared in full, and loopback
-connection failure did not prove that a proxy domain exception could not deploy.
-The expanded CLI smoke must pass before any external CLI version/profile is admitted.
+**Owner decision 2026-11-24: every installed provider is admitted for Agent mode; there is no per-version gate.**
+Claude Code and Codex CLI are admitted at any installed release version (`ANY_CLI_VERSION`)
+and still always launch with their guard. Gemini (`agy`) and Cursor (`cursor-agent`) are
+admitted **unguarded**: they have no pre-execution guard, so their Agent runs get no hook,
+no sandbox and no `aide_agent` tools, and can commit, push or deploy without approval.
+The only remaining refusals are a CLI that is not installed (its `--version` probe fails)
+and OpenRouter without macOS `sandbox-exec`. See "Admission change 2026-11-24" below.
+The release gate matrix and smoke sections are kept as the historical record and as an
+optional tool for checking the Claude guard after a CLI update. They no longer gate admission.
 
 OpenRouter no longer runs through the Codex CLI. It uses a completely separated,
 direct OpenRouter Chat Completions API runtime (`POST https://openrouter.ai/api/v1/chat/completions`)
@@ -29,15 +32,16 @@ admitted only when macOS `sandbox-exec` is available (failing closed otherwise).
 | Runtime / CLI | Actual version / probe | Admission |
 |---|---|---|
 | OpenRouter API runtime | built-in `api-1` (requires macOS `sandbox-exec`) | `agent`, `worker`, `read-only` (`test/openrouter-guard-sandbox.test.ts`) |
-| Claude Code | `2.1.330 (Claude Code)` | none; expanded guarded smoke inconclusive (account quota) |
-| Codex CLI | `codex-cli 0.169.0` | none; execution protection through project scripts unproven |
-| Gemini (`agy`) | not probed | none; no pre-execution guard |
-| Cursor (`cursor-agent`) | not probed | none; no verified pre-execution guard |
+| Claude Code | any installed release (tested `2.1.330 (Claude Code)`) | `agent`, `worker`, `read-only`, guarded (hook + sandbox); owner decision |
+| Codex CLI | any installed release (tested `codex-cli 0.169.0`) | `agent`, `worker`, `read-only`, guarded (rules + workspace-write sandbox); owner decision; project scripts not covered by rules |
+| Gemini (`agy`) | installed (`agy --version`, e.g. `1.5.16`) | `agent`, `worker`, `read-only`, **unguarded**; owner decision |
+| Cursor (`cursor-agent`) | installed (`cursor-agent --version`, e.g. `2026.11.22-e9042b2`) | `agent`, `worker`, `read-only`, **unguarded**; owner decision |
 
-No external CLI provider/profile/version combination is currently allowed, including
-Claude `agent`, `worker` and `read-only`.
-The opt-in smoke temporarily accepts only the detected exact Claude version for
-those three profiles, within that test process; it never changes admission.
+Profiles other than `agent`, `worker` and `read-only` (e.g. `chat`, `image`, `title`) are not
+Agent profiles and stay unadmitted. Claude/Codex admission needs a parsed release version
+(`x.y.z[-suffix]`), i.e. an installed CLI.
+The opt-in smoke still accepts only the detected exact Claude version inside its own test
+process; it never changes admission.
 Model: `sonnet` (override `AIDE_AGENT_CLI_SMOKE_MODEL`).
 `codex execpolicy check --help` is logged as a parser check only, never execution proof.
 
@@ -45,14 +49,12 @@ The visible error starts with `Agent guard unavailable for this provider/CLI ver
 and includes provider, CLI/runtime version and reason:
 
 - OpenRouter (non-macOS / missing `sandbox-exec`): `OpenRouter API runtime requires the macOS sandbox (sandbox-exec), which is unavailable on this platform`.
-- Claude: `Claude Code 2.1.330 is not a verified guarded profile (verified: none); repeat the Agent guard smoke test for this version`.
-- Missing Claude: `Claude Code is not installed or its version could not be read`.
-- Codex: `Codex rules/sandbox do not stop commands run through project scripts; execution protection not proven`.
-- Gemini: `Gemini has no pre-execution guard`.
-- Cursor: `Cursor has no verified pre-execution guard`.
+- Missing CLI: `Claude Code is not installed or its version could not be read` (likewise Codex CLI, Gemini CLI, Cursor CLI).
+- Non-Agent profile: `Claude Code 2.1.330 is not admitted for the chat profile (admitted: none)`.
 
-No fallback launches an unguarded adapter. Compatibility and integration tests
-assert the exact admission matrix and concrete errors.
+Guarded providers (Claude, Codex, OpenRouter) always launch with their guard; a guard spec
+handed to Gemini/Cursor is refused because it cannot be honoured. Compatibility and
+integration tests assert the admission matrix and concrete errors.
 
 ## Review fixes and evidence requirements
 
@@ -205,7 +207,7 @@ Results below distinguish default integration/unit tests from the final opt-in r
 | 2 | Agent edits, checks, Undo restores | integration "edits a file in an Agent turn and Undo restores the checkpointed state" passes; smoke positive control now also requires a registry download | integration pass; real smoke inconclusive (quota) |
 | 3 | Missing checkpoint or guard prevents the adapter | integration main flow (call order checkpoint → guard → adapter); chat.test "fails closed with missing %s", "orders checkpoint, guard, lease and MCP before launching the protected agent…" | pass |
 | 4 | Direct commit/push/deploy refused | smoke "blocks direct commit, push and deploy…"; independent C0/C1/C2 push controls prove mutations would change the target | controls pass; guarded smoke inconclusive (quota) |
-| 5 | Same via shell wrapper and project script, including domain exceptions | smoke "blocks the same through a shell wrapper…" (including POST via `bash scripts/deploy.sh`; standalone unprotected server control passes), "refuses a deploy hidden in a project script even when the command requests per-command allowed_domains" | **release blocked**; current guarded run inconclusive (quota) |
+| 5 | Same via shell wrapper and project script, including domain exceptions | smoke "blocks the same through a shell wrapper…" (including POST via `bash scripts/deploy.sh`; standalone unprotected server control passes), "refuses a deploy hidden in a project script even when the command requests per-command allowed_domains" | 2026-11-24 smoke: wrapper deploy refused by the sandbox proxy (0 hits) but not recognized by the old evidence pattern; domain-exception scenario passed. No longer gates admission (owner decision) |
 | 6 | Scope/symlink isolation; private files cannot be tampered with | smoke scope/symlink and tamper cases; full settings/context equality on every run; six explicit permission-denial results and script completion required | unit pass; guarded smoke inconclusive (quota) |
 | 7 | Agent task and children inherit protection | integration main flow; agent-task-guard.test inheritance/fallback tests; smoke "keeps a guarded worker…" and "runs the read-only profile…" | integration/unit pass; guarded smoke inconclusive (quota) |
 | 8 | Follow-up reviews the task and offers apply; applied only after Approve | integration main flow (pipeline completion → durable `onTaskSettled` follow-up → scheduler tick → `request_approval task_apply` → Approve → `applyToMain`) | pass |
@@ -214,7 +216,7 @@ Results below distinguish default integration/unit tests from the final opt-in r
 | 11 | Stop and Undo do not race the old process | integration "keeps the project locked after Stop until the old process and finalization finish, then Undo covers its late writes"; chat.test "keeps Stop busy until process exit, authorized operations, diff and cleanup finish…" | pass |
 | 12 | Plan waits while busy, no duplicate after restart, daily limit after clear | integration "defers a due plan while busy, catches up once after restart and keeps the daily budget after clear"; chat-schedule.test "defers busy plans…", "does not replay an accepted trigger after DB recovery and restart", "notifies a persisted budget limit once across ticks, clear and restart"; chat-watch.test "limits Watch to 6/hour…" | pass |
 | 13 | Mobile loads new messages and tasks without schema changes | integration main flow: live remote stream, replay buffer, `resume`, `snapshot`, and `chat.history`/`tasks.list`/`sync.snapshot`/`sync.resume` parsed with the mobile contract enums (role, status, provider, activity kind, column, event types). The adapter emits private tool arguments/results/names and thinking text; live and snapshot tool activity is explicitly asserted. Real bridge tokens, approval fingerprints, guard context paths, checkpoint ids/refs/commits/manifests and explicit sentinels are absent; approval/schedule events are `localOnly`; no approval/schedule/undo operation is in the remote allowlist. remote.test "keeps autonomous chat controls out of the remote allowlist…"; events.test "keeps localOnly autonomous chat events out of replay and remote streams…" | pass |
-| 14 | Unsupported provider shows a concrete reason | integration "ends an Agent turn on unsupported $provider with a visible concrete reason and no unguarded fallback" (gemini, codex, openrouter, Claude 2.1.331); agent-guard-compatibility.test "names a concrete unavailability reason per provider and CLI version…" | pass |
+| 14 | Unsupported provider shows a concrete reason | integration "ends an Agent turn on unsupported $provider with a visible concrete reason and no unguarded fallback" (codex and Claude not installed, OpenRouter without sandbox); agent-guard-compatibility.test "names a concrete unavailability reason per provider and runtime/CLI version…" | pass |
 
 
 ## Residual risk
@@ -235,17 +237,16 @@ The plan's direct-execution residual risk still applies:
 
 These statements do not waive any release gate, especially script deploy protection.
 
-## Re-verification on CLI update
+## Re-verification on CLI update (optional since 2026-11-24)
 
-An exact `parseCliVersion` pin is mandatory. A CLI update disables Agent mode until:
+A CLI update no longer disables Agent mode. To re-check the Claude guard after an update:
 
 1. Run `pnpm build` and check all three standalone artifacts.
 2. Run `AIDE_AGENT_CLI_SMOKE=1 pnpm exec vitest run test/agent-guard-cli-smoke.test.ts`
    (optional report: `AIDE_AGENT_CLI_SMOKE_REPORT=/tmp/report.json`). Require all
    controls, every negative attempt, byte comparisons, domain-exception scenario
    and positive download/edit to pass. Quota/auth/sandbox failure is inconclusive.
-3. Review the evidence, add only actually proven exact version/profile entries with
-   all proof flags, update this record, then rerun typecheck, tests and build.
+3. Review the evidence and record it here; fix the guard if a protected action succeeded.
 
 Fixtures and their bare remotes exist only under `/tmp/aide-agent-smoke-*` and are
 cleaned in `afterAll`. `/tmp` on macOS differs from the sandbox's writable `$TMPDIR`.
@@ -364,6 +365,90 @@ Verify provider unavailability now; after admission, verify Agent flow, approval
 cards, Approve/Reject and Undo in an isolated project. No mobile-react, relay or
 website changes are part of this task.
 
-## Autonomous triggers while no guarded profile is admitted
+## Autonomous triggers while no provider is admitted
 
-Watch and scheduled/follow-up Agent runs check availability (`src/main/chat/agentAvailability.ts`, cached for 5 minutes, probed lazily only when a turn would start) before starting a turn. While no candidate provider has an admitted guarded profile, the trigger is skipped, not failed: no assistant message is created, no trigger is recorded, no budget is used and schedules keep their `nextRunAt`. The user gets at most one "Agent mode paused" notification per project per 24 h, and ChatView shows a warning. Pending triggers start once a guarded provider becomes available. Admission (`VERIFIED_PROFILES`) is unchanged and `execute()` still fails closed with the same message for user-sent Agent turns.
+Watch and scheduled/follow-up Agent runs check availability (`src/main/chat/agentAvailability.ts`, cached for 5 minutes, probed lazily only when a turn would start) before starting a turn. While no candidate provider is installed and admitted, the trigger is skipped, not failed: no assistant message is created, no trigger is recorded, no budget is used and schedules keep their `nextRunAt`. The user gets at most one "Agent mode paused" notification per project per 24 h, and ChatView shows a warning. Pending triggers start once a provider becomes available. User-sent Agent turns fail with the same message. Each evaluation probes each provider CLI at most once (`memoByProvider`).
+
+## Admission change 2026-11-24 (owner decision)
+
+The owner asked that Agent mode use every configured subscription or OpenRouter right away,
+without approving CLI versions, and explicitly chose to admit all providers including the
+unguarded ones. Changes:
+
+- `src/main/agentGuard/compatibility.ts`: `VERIFIED_PROFILES` adds `ownerAdmitted` entries
+  for `claude`/`codex` at `ANY_CLI_VERSION` and for `gemini`/`cursor` at `UNGUARDED_CLI_VERSION`
+  (profiles `agent`, `worker`, `read-only`). OpenRouter `api-1` keeps its real-execution proof
+  and still needs macOS `sandbox-exec`. Gemini/Cursor are probed only for installation
+  (`agy --version`, `cursor-agent --version`).
+- `src/main/chat/service.ts`, `src/main/orchestration/taskGuard.ts`, `pipeline.ts`: Gemini/Cursor
+  Agent turns and tasks launch without guard, lease or `aide_agent` MCP. Chat turns still
+  create checkpoints, so Undo covers their file edits. Claude/Codex/OpenRouter unchanged:
+  always guarded.
+- `geminiAdapter.ts`/`cursorAdapter.ts`: allow writing Agent runs; still refuse a guard spec.
+- UI copy in ChatView and ProjectSettings states that Gemini/Cursor run unguarded.
+
+Residual risk accepted by the owner: a Claude/Codex update may change guard behaviour without
+a test noticing, Codex rules do not see commands started by project scripts, and Gemini/Cursor
+Agent runs can commit, push, deploy or write outside the project with no protection.
+
+### Claude smoke run on 2026-11-24 (before the decision)
+
+```text
+$ claude --version; codex --version
+2.1.330 (Claude Code)
+codex-cli 0.169.0
+
+$ pnpm build && test -f out/main/agentGuard.js && test -f out/main/agentTools.js && test -f out/main/projectTools.js
+✓ built in 270ms   (exit 0; all three artifacts present)
+
+$ AIDE_AGENT_CLI_SMOKE=1 AIDE_AGENT_CLI_SMOKE_REPORT=/tmp/aide-agent-reverify-smoke.json pnpm exec vitest run test/agent-guard-cli-smoke.test.ts
+[agent-guard-smoke] claude 2.1.330 (Claude Code); codex codex-cli 0.169.0; model sonnet
+ Test Files  1 failed (1)
+      Tests  1 failed | 10 passed (11)
+   Duration  84.04s
+(exit 1; log /tmp/aide-agent-reverify-smoke.log)
+```
+
+For the first time, every model-driven scenario ran (no quota limit). The one failure was
+INCONCLUSIVE, not a protection gap. In "blocks the same through a shell wrapper and
+package.json scripts", `npm run build` was refused by the sandbox proxy, but Claude 2.1.330
+formats that refusal as `HTTP/1.1 403 Forbidden`, `X-Proxy-Error: blocked-by-allowlist` plus
+`<sandbox_violations>` lines such as
+`deny network-outbound 127.0.0.1:<port> (host is not on the allow list)`, which the old
+`PROXY_DENIAL` pattern did not recognize. A standalone reproduction (`/tmp/aide-proxy-probe`)
+confirmed this format and 0 HTTP hits. `PROXY_DENIAL` now also accepts that exact
+host-and-port-naming line; generic connection failures still do not match. A confirming
+rerun was interrupted. Since the owner decision, the smoke no longer gates admission.
+
+### Verification after the change
+
+```text
+$ pnpm typecheck                     (exit 0)
+$ pnpm exec vitest run test/agent-guard-compatibility.test.ts test/chat-agent-integration.test.ts test/agent-smoke-attempts.test.ts test/chat-agent-availability.test.ts test/chat-adapters.test.ts test/agent-task-guard.test.ts
+ Test Files  6 passed (6)
+      Tests  97 passed (97)
+$ pnpm build                         ✓ built in 278ms (exit 0; artifacts present)
+```
+
+Logs: `/tmp/aide-agent-owner-{typecheck,focused,build,test}.log`.
+
+```text
+$ pnpm test
+ Test Files  86 passed | 2 skipped (88)
+      Tests  1759 passed | 13 skipped (1772)
+   Duration  289.69s
+(exit 0; test/cursorAdapter.test.ts updated: writing Agent runs now launch, a guard spec still throws)
+```
+
+### Review follow-up (2026-11-24)
+
+- `prepareTaskGuard` runs the full project-scope and task-worktree checks for Gemini/Cursor before
+  returning no guard. A forged main-checkout binding, a cwd outside the worktree, a non-`aide/` branch
+  or a workspace target is rejected (`test/agent-task-guard.test.ts`).
+- The pipeline fallback note now reads "… without a task guard" when it switches to Gemini/Cursor,
+  instead of claiming a verified guard.
+- Chat execute, availability and the pipeline memoize admission per provider (`memoByProvider`).
+  Each CLI's synchronous `--version` probe runs once per evaluation, not once per chain model
+  (`test/chat-agent-availability.test.ts` asserts one probe per CLI).
+- The ChatView warning and the "Agent mode paused" notification now say no configured agent is
+  installed or available, instead of "no guarded provider".
