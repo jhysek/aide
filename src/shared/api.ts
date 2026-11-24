@@ -87,6 +87,7 @@ export interface AideApi {
     cancel(projectId: string, messageId: string): Promise<void>
     clear(projectId: string): Promise<ChatSnapshot>
     schedules(projectId: string): Promise<ChatSchedule[]>
+    agentAvailability(projectId: string): Promise<{ available: boolean; reason?: string }>
     createSchedule(input: { projectId: string; title: string; prompt: string; spec: PublicChatScheduleSpec; mode: ChatMode }): Promise<ChatSchedule>
     updateSchedule(id: string, patch: { title?: string; prompt?: string; spec?: PublicChatScheduleSpec; mode?: ChatMode; status?: 'active' | 'paused' }): Promise<ChatSchedule>
     removeSchedule(id: string): Promise<void>
@@ -218,6 +219,7 @@ export const IPC = {
   chatCancel: 'chat:cancel',
   chatClear: 'chat:clear',
   chatSchedules: 'chat:schedules',
+  chatAgentAvailability: 'chat:agentAvailability',
   chatScheduleCreate: 'chat:scheduleCreate',
   chatScheduleUpdate: 'chat:scheduleUpdate',
   chatScheduleRemove: 'chat:scheduleRemove',

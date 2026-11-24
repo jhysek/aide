@@ -83,6 +83,7 @@ export function ChatView({ project, chatStore }: { project: Project; chatStore?:
   const agent = project.settings.chatAgent ?? project.settings.agents.orchestrator
   const chatMode: ChatMode = project.settings.chatMode ?? 'consult'
   const watchEnabled = chatMode === 'agent' && project.settings.agentWatch !== false
+  const agentAvailability = useAgentAvailability(project, chatMode === 'agent')
   const running = state.messages.find((m) => m.status === 'running')
   const turnBusy = isChatTurnBusy(state)
   const hasRunningApproval = state.approvals.some((a) => a.status === 'running')
@@ -413,6 +414,9 @@ export function ChatView({ project, chatStore }: { project: Project; chatStore?:
                     </button>
                   )}
                 </div>
+              )}
+              {chatMode === 'agent' && agentAvailability && !agentAvailability.available && (
+                <AgentUnavailableNotice reason={agentAvailability.reason} className="mb-2" />
               )}
               <div onDragOver={drop.onDragOver} onDrop={drop.onDrop}>
               <ThumbStrip items={pending.items} onRemove={pending.remove} className="mb-2" />
@@ -961,6 +965,50 @@ export function ChatMessageCard({
   )
 }
 
+type AgentAvailabilityState = { available: boolean; reason?: string }
+
+/** Re-checks when the dialog/mode is active or the configured agents change. The main process caches the probe. */
+export function useAgentAvailability(project: Project, active: boolean): AgentAvailabilityState | null {
+  const [value, setValue] = useState<AgentAvailabilityState | null>(null)
+  const agentsKey = JSON.stringify([project.settings.chatAgent ?? null, project.settings.agents])
+  useEffect(() => {
+    if (!active) return
+    let cancelled = false
+    let request = 0
+    const refresh = () => {
+      const mine = ++request
+      window.aide.chat.agentAvailability(project.id)
+        .then((result) => { if (!cancelled && mine === request) setValue(result) })
+        .catch(() => { if (!cancelled && mine === request) setValue(null) })
+    }
+    refresh()
+    // Global OpenRouter and worker settings change the candidate chain while this view stays mounted.
+    const offs = [window.aide.openrouter.onChanged(refresh), window.aide.workers.onChanged(refresh)]
+    return () => { cancelled = true; offs.forEach((off) => off()) }
+  }, [active, project.id, agentsKey])
+  return active ? value : null
+}
+
+export function AgentUnavailableNotice({ reason, className = '' }: { reason?: string; className?: string }) {
+  return (
+    <div role="alert" className={`rounded-lg border border-waiting/25 bg-waiting/10 px-2.5 py-1.5 text-[11.5px] text-waiting ${className}`}>
+      <p className="flex items-start gap-1.5">
+        <AlertTriangle size={12} className="mt-0.5 shrink-0" />
+        <span>Agent mode is unavailable — no guarded provider for the configured agents. Watch and scheduled Agent runs are paused.</span>
+      </p>
+      <p className="mt-1 pl-[18px] text-[11px] text-waiting/80">
+        Use an OpenRouter model as the chat agent (macOS) or re-verify the CLI with the Agent guard smoke test.
+      </p>
+      {reason && (
+        <details className="mt-1 pl-[18px] text-[11px] text-waiting/80">
+          <summary className="cursor-pointer">Reason</summary>
+          <p className="mt-1 break-words whitespace-pre-wrap">{reason}</p>
+        </details>
+      )}
+    </div>
+  )
+}
+
 export function AgentModeConfirmDialog({
   open,
   project,
@@ -975,6 +1023,7 @@ export function AgentModeConfirmDialog({
   onConfirm: () => void
 }) {
   const repos = project.settings.repos ?? []
+  const availability = useAgentAvailability(project, open)
   return (
     <Dialog
       open={open}
@@ -984,6 +1033,7 @@ export function AgentModeConfirmDialog({
       className="w-[580px]"
     >
       <div className="space-y-3 text-[12.5px] leading-relaxed text-muted">
+        {availability && !availability.available && <AgentUnavailableNotice reason={availability.reason} />}
         <div className="rounded-xl border border-line bg-black/25 p-3">
           <p className="text-[11px] font-semibold tracking-wide text-fg uppercase">Authorized scope</p>
           <p className="mt-1 font-mono text-[11.5px] break-all text-fg">{project.path}</p>

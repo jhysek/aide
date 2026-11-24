@@ -44,7 +44,7 @@ vi.mock('../src/main/chat/scheduler', () => ({
   recoverScheduledTurns: lifecycle.recoverPlans, settleScheduledTurn: vi.fn()
 }))
 vi.mock('../src/main/chat/notifications', () => ({
-  notifyChatBudget: vi.fn(), notifyChatResult: vi.fn(), notifyChatUser: vi.fn(), startChatNotifications: vi.fn(), stopChatNotifications: vi.fn()
+  notifyChatBudget: vi.fn(), notifyChatAgentUnavailable: vi.fn(), notifyChatResult: vi.fn(), notifyChatUser: vi.fn(), startChatNotifications: vi.fn(), stopChatNotifications: vi.fn()
 }))
 vi.mock('../src/main/chat/shell', () => ({ cancelAllShells: lifecycle.cancelShells.mockImplementation(() => lifecycle.shells) }))
 vi.mock('../src/main/services/operationContext', () => ({ stopNewOperations: lifecycle.stopOperations, operationsStopping: () => false }))

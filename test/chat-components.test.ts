@@ -504,6 +504,7 @@ describe('ChatView sections, dialogs, and ProjectSettings controls', () => {
         send: vi.fn(async () => ({ messages: [], activeMessageId: null })),
         attachmentData: vi.fn(async () => ''),
         cancel: vi.fn(async () => {}),
+agentAvailability: vi.fn(async () => ({ available: true })),
         clear: vi.fn(async () => ({ messages: [], activeMessageId: null })),
         schedules: vi.fn(async () => []),
         createSchedule: vi.fn(async () => makeSchedule()),

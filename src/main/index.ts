@@ -16,7 +16,7 @@ import { cancelAllChats, configureChatRuntime } from './chat/service'
 import { recoverApprovals } from './chat/approvals'
 import { pruneCheckpoints } from './chat/checkpoint'
 import { ChatScheduler, recoverScheduledTurns, settleScheduledTurn } from './chat/scheduler'
-import { notifyChatBudget, notifyChatResult, notifyChatUser, startChatNotifications, stopChatNotifications } from './chat/notifications'
+import { notifyChatAgentUnavailable, notifyChatBudget, notifyChatResult, notifyChatUser, startChatNotifications, stopChatNotifications } from './chat/notifications'
 import { stopNewOperations, operationsStopping } from './services/operationContext'
 import { cancelAll } from './orchestration/pipeline'
 import { stopKeepAwake } from './sleepGuard'
@@ -26,7 +26,7 @@ import { cancelAllShells } from './chat/shell'
 
 // main is bundled to out/main/index.js, so resources/ is two levels up
 const iconPath = join(__dirname, '../../resources/icon.png')
-const chatScheduler = new ChatScheduler({ notifyBudget: notifyChatBudget })
+const chatScheduler = new ChatScheduler({ notifyBudget: notifyChatBudget, notifyAgentUnavailable: notifyChatAgentUnavailable })
 
 function createWindow(): void {
   const win = new BrowserWindow({

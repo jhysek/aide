@@ -110,6 +110,7 @@ export function registerIpc(): void {
   handle(IPC.chatCancel, chat.cancel)
   handle(IPC.chatClear, chat.clear)
   handle(IPC.chatSchedules, chat.schedules)
+  handle(IPC.chatAgentAvailability, chat.agentAvailability)
   handle(IPC.chatScheduleCreate, chat.createSchedule)
   handle(IPC.chatScheduleUpdate, chat.updateSchedule)
   handle(IPC.chatScheduleRemove, chat.removeSchedule)

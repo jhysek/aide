@@ -131,6 +131,7 @@ function setup() {
       send: vi.fn(() => sent.promise),
       attachmentData: vi.fn(async () => ''),
       cancel: vi.fn(async () => {}),
+agentAvailability: vi.fn(async () => ({ available: true })),
       clear: vi.fn(() => { const d = deferred<ChatSnapshot>(); clears.push(d); return d.promise }),
       schedules: vi.fn(() => { const d = deferred<ChatSchedule[]>(); scheduleSnapshots.push(d); return d.promise }),
       createSchedule: vi.fn(async (input) => schedule('created', input.projectId, 0, { title: input.title, prompt: input.prompt, spec: input.spec, mode: input.mode })),

@@ -86,7 +86,7 @@ beforeEach(() => {
     busy = true
     return { messages, activeMessageId: messages[1].id }
   })
-  scheduler = new ChatScheduler({ start: accept, busy: () => busy, notifyBudget: budgetLimited })
+  scheduler = new ChatScheduler({ start: accept, busy: () => busy, notifyBudget: budgetLimited, agentAvailability: () => ({ available: true }) })
   desktop.supported = true
   desktop.fail = false
   desktop.focused = null
@@ -162,6 +162,47 @@ describe('task transitions and registration races', () => {
     repo.removeTask(item.id)
     expect(repo.getChatSchedule(plan.id)).toMatchObject({ status: 'finished', nextRunAt: null })
     expect(getTaskTransition(item.id)).toBeUndefined()
+  })
+})
+
+describe('Watch with Agent mode unavailable', () => {
+  const unavailable = { available: false as const, reason: 'no guarded profile' }
+  const settledTask = () => { startTaskTransitions(); const item = task(); settle(item.id); advance(60_000); return item }
+
+  it('skips without consuming the trigger, notifies once per 24h and starts exactly once after recovery', () => {
+    const notify = vi.fn()
+    let availability: { available: boolean; reason?: string } = unavailable
+    const probe = vi.fn(() => availability as never)
+    scheduler = new ChatScheduler({ start: accept, busy: () => busy, notifyBudget: budgetLimited, notifyAgentUnavailable: notify, agentAvailability: probe })
+    const item = settledTask()
+    scheduler.start()
+    expect(accept).not.toHaveBeenCalled()
+    expect(repo.listChatMessages(project.id)).toHaveLength(0)
+    expect(repo.getChatAutonomousBudget(project.id, Date.now()).turns).toBe(0)
+    expect(notify).toHaveBeenCalledOnce()
+    expect(notify).toHaveBeenCalledWith(project.id, 'no guarded profile')
+    advance(31_000)
+    scheduler.tick()
+    expect(notify).toHaveBeenCalledOnce()
+    expect(accept).not.toHaveBeenCalled()
+    availability = { available: true }
+    advance(31_000)
+    scheduler.tick()
+    expect(accept).toHaveBeenCalledOnce()
+    expect(accept.mock.calls[0][2]).toMatchObject({ source: 'watch', triggerTaskIds: [item.id] })
+    busy = false
+    scheduler.tick()
+    expect(accept).toHaveBeenCalledOnce()
+  })
+
+  it('does not probe availability when nothing would start', () => {
+    const probe = vi.fn(() => ({ available: true }) as never)
+    runWatch(project.id, Date.now(), { start: accept, busy: () => busy, budgetLimited, agentAvailability: probe })
+    repo.updateProject(project.id, { settings: { ...project.settings, chatMode: 'consult' } })
+    settledTask()
+    runWatch(project.id, Date.now(), { start: accept, busy: () => busy, budgetLimited, agentAvailability: probe })
+    expect(probe).not.toHaveBeenCalled()
+    expect(accept).not.toHaveBeenCalled()
   })
 })
 

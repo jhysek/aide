@@ -363,3 +363,7 @@ this development attempt and all three standalone artifacts were checked again.
 Verify provider unavailability now; after admission, verify Agent flow, approval
 cards, Approve/Reject and Undo in an isolated project. No mobile-react, relay or
 website changes are part of this task.
+
+## Autonomous triggers while no guarded profile is admitted
+
+Watch and scheduled/follow-up Agent runs check availability (`src/main/chat/agentAvailability.ts`, cached for 5 minutes, probed lazily only when a turn would start) before starting a turn. While no candidate provider has an admitted guarded profile, the trigger is skipped, not failed: no assistant message is created, no trigger is recorded, no budget is used and schedules keep their `nextRunAt`. The user gets at most one "Agent mode paused" notification per project per 24 h, and ChatView shows a warning. Pending triggers start once a guarded provider becomes available. Admission (`VERIFIED_PROFILES`) is unchanged and `execute()` still fails closed with the same message for user-sent Agent turns.

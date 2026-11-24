@@ -7,9 +7,7 @@ import { AGENT_TOOL_NAMES, AGENT_TOOLS_SERVER, AGENT_TURN_TIMEOUT_MS, MAX_FOLLOW
 import type { AgentProcess, AgentResult } from '../agents/types'
 import type { AgentConfig } from '@shared/types'
 import { getAdapter } from '../agents/registry'
-import { classifyFallbackFailure, exhaustionKey, fallbackChain, isExhausted, modelExhaustionKey } from '../agents/fallback'
-import { resolveWorkers } from '../agents/workers'
-import { canUseOpenRouterModel, openRouterFallbacks } from '../openrouter/catalog'
+import { classifyFallbackFailure, exhaustionKey, isExhausted, modelExhaustionKey } from '../agents/fallback'
 import { existsSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 import { loadProjectContext, projectInstructions } from '../orchestration/context'
@@ -24,7 +22,8 @@ import { createCheckpoints, diffSinceCheckpoint, restoreCheckpoint, type Checkpo
 import { withChatProjectLock } from './approvals'
 import { prepareGuard } from '../agentGuard/setup'
 import { agentGuardScript } from '../agentGuard/script'
-import { checkRuntimeGuardCompatibility, detectCliVersion, guardUnavailableMessage } from '../agentGuard/compatibility'
+import { chatAgentChain, guardRefusalMessage } from './agentAvailability'
+import { checkRuntimeGuardCompatibility } from '../agentGuard/compatibility'
 import { AgentToolsBridge } from '../agentTools/bridge'
 import { createAgentToolActions } from '../agentTools/actions'
 import { agentToolsScript, prepareAgentToolsContext } from '../agentTools/script'
@@ -181,7 +180,6 @@ async function execute(project: Project, turn: ActiveTurn): Promise<void> {
   try {
     if (!current()) return
     checkWorkspaceGit = watchWorkspaceGit(project.path)
-    const primary = project.settings.chatAgent ?? project.settings.agents.orchestrator
     // Only the triggering user message's images are sent natively; every attachment of the
     // conversation stays readable by path. Missing files are skipped silently.
     const existing = (items: TaskAttachment[]) => items.filter((a) => existsSync(a.path))
@@ -195,10 +193,7 @@ async function execute(project: Project, turn: ActiveTurn): Promise<void> {
     const currentImages = currentAtts.filter((a) => isImageAttachment(a)).map((a) => a.path)
     const readable = [...new Set(existing(allMessages.flatMap((m) => m.role === 'user' ? m.attachments : [])).map((a) => a.path))]
     const orReq = { structuredOutput: true, imageInput: currentImages.length > 0 }
-    let chain = fallbackChain(primary, 'orchestrator', (tier) => openRouterFallbacks(tier, orReq), {
-      workers: resolveWorkers(project.settings.agents.workers),
-      canUseOpenRouter: (model) => canUseOpenRouterModel(model, orReq)
-    })
+    let chain = chatAgentChain(project, orReq)
     const compatibilities = new Map<AgentConfig, NonNullable<ReturnType<typeof checkRuntimeGuardCompatibility>>>()
     let agentScript: string | null = null
     if (turn.mode === 'agent') {
@@ -212,9 +207,7 @@ async function execute(project: Project, turn: ActiveTurn): Promise<void> {
       })
       // Never fall back to an unguarded adapter; name each refused provider, its CLI version and why.
       if (!chain.length) {
-        throw new Error(guardUnavailableMessage(candidates.map((agent) => ({
-          provider: agent.provider, cliVersion: agent.provider === 'gemini' || agent.provider === 'cursor' ? null : detectCliVersion(agent.provider)
-        }))))
+        throw new Error(guardRefusalMessage(candidates))
       }
       agentScript = agentToolsScript()
       if (!agentScript || !isFile(agentScript) || !agentGuardScript()) throw new Error('Agent guard or aide_agent artifact is missing; build the application first.')

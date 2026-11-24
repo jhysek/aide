@@ -1,6 +1,8 @@
 import type { ChatMessage, ChatSchedule } from '@shared/types'
 import { computeNextRun } from '@shared/chatSchedule'
 import { MAX_AUTONOMOUS_TURNS_PER_DAY } from '@shared/agentTools'
+import type { Project } from '@shared/types'
+import { agentModeAvailability, type AgentAvailability } from './agentAvailability'
 import * as repo from '../repo'
 import { expireApprovals } from './approvals'
 import { chatBusy, startChatTurn } from './service'
@@ -23,6 +25,8 @@ export class ChatScheduler {
     start?: TurnStarter
     busy?: (projectId: string) => boolean
     notifyBudget?: (projectId: string, kind: BudgetKind) => void
+    notifyAgentUnavailable?: (projectId: string, reason: string) => void
+    agentAvailability?: (project: Project) => AgentAvailability
   } = {}) {}
 
   start(): void {
@@ -50,6 +54,19 @@ export class ChatScheduler {
     this.runtime.notifyBudget(projectId, kind)
   }
 
+  private agentUnavailable = (projectId: string, reason: string): void => {
+    if (!this.runtime.notifyAgentUnavailable) return
+    const key = `agentUnavailableNotice:${projectId}`
+    const last = readChatState<number>(key)
+    if (last !== undefined && Date.now() - last < DAY) return
+    writeChatState(key, Date.now())
+    this.runtime.notifyAgentUnavailable(projectId, reason)
+  }
+
+  private availability(project: Project): AgentAvailability {
+    return (this.runtime.agentAvailability ?? agentModeAvailability)(project)
+  }
+
   tick(): void {
     if (this.stopped || this.ticking || operationsStopping()) return
     this.ticking = true
@@ -69,7 +86,8 @@ export class ChatScheduler {
       for (const project of repo.listProjects()) {
         if (this.stopped || operationsStopping()) return
         try {
-          runWatch(project.id, now, { busy: this.runtime.busy ?? chatBusy, start: this.runtime.start ?? startChatTurn, budgetLimited: this.budgetLimited })
+          runWatch(project.id, now, { busy: this.runtime.busy ?? chatBusy, start: this.runtime.start ?? startChatTurn, budgetLimited: this.budgetLimited,
+            agentAvailability: (p) => this.availability(p), agentUnavailable: this.agentUnavailable })
         } catch (error) { this.report(error) }
       }
     } finally { this.ticking = false }
@@ -88,6 +106,11 @@ export class ChatScheduler {
     if (plan.mode === 'agent' && project.settings.chatMode !== 'agent') return
     if ((this.runtime.busy ?? chatBusy)(project.id)) return
     if (repo.getChatAutonomousBudget(project.id, now).turns >= MAX_AUTONOMOUS_TURNS_PER_DAY) { this.budgetLimited(project.id, 'day'); return }
+    if (plan.mode === 'agent') {
+      // Skipped, not failed: the plan keeps its schedule and runs once a guarded provider is admitted.
+      const availability = this.availability(project)
+      if (!availability.available) { this.agentUnavailable(project.id, availability.reason); return }
+    }
     const nextRunAt = computeNextRun(plan.spec, now)
     const start = this.runtime.start ?? startChatTurn
     start(project.id, plan.prompt, {

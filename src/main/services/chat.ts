@@ -5,6 +5,7 @@ import type { Service } from './types'
 import { ServiceError } from './errors'
 import * as repo from '../repo'
 import { cancelChat, chatAttachmentData, chatHistory, clearChat, sendChat, undoChatTurn } from '../chat/service'
+import { agentModeAvailability } from '../chat/agentAvailability'
 import { createSchedule, listSchedules, pauseSchedule, removeSchedule, resumeSchedule, updateSchedule } from '../chat/schedules'
 import { runScheduleNow } from '../chat/scheduler'
 import { approve, invalidateScheduleApproval, listApprovals, reject } from '../chat/approvals'
@@ -103,6 +104,10 @@ export const chat: Service<Omit<AideApi['chat'], 'setViewState'>> = {
   attachmentData: (messageId: string, attachmentId: string) => chatAttachmentData(messageId, attachmentId),
   cancel: (projectId: string, messageId: string) => cancelChat(projectId, messageId),
   clear: (projectId: string) => clearChat(projectId),
+  agentAvailability: (projectId: string) => {
+    const result = agentModeAvailability(repo.getProject(requireId(projectId, 'projectId')))
+    return result.available ? { available: true } : { available: false, reason: result.reason }
+  },
   schedules: (projectId: string) => listSchedules(requireId(projectId, 'projectId')),
   createSchedule: (input) => {
     const raw = requirePlainObject(input, 'schedule input')

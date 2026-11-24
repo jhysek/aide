@@ -79,6 +79,10 @@ export function notifyChatBudget(projectId: string): void {
   deliver(projectId, 'Autonomous chat budget reached. Automatic runs will resume when the budget becomes available.')
 }
 
+export function notifyChatAgentUnavailable(projectId: string, reason: string): void {
+  deliver(projectId, `Agent mode paused: no guarded provider is available. Watch and scheduled Agent runs are skipped until one is. ${reason.slice(0, 300)}`)
+}
+
 export function startChatNotifications(activate: () => BrowserWindow | undefined): void {
   if (unsubscribe || operationsStopping()) return
   activateWindow = activate

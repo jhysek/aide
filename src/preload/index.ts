@@ -111,6 +111,7 @@ const api: AideApi = {
     cancel: invoke(IPC.chatCancel) as AideApi['chat']['cancel'],
     clear: invoke(IPC.chatClear) as AideApi['chat']['clear'],
     schedules: invoke(IPC.chatSchedules) as AideApi['chat']['schedules'],
+    agentAvailability: invoke(IPC.chatAgentAvailability) as AideApi['chat']['agentAvailability'],
     createSchedule: invoke(IPC.chatScheduleCreate) as AideApi['chat']['createSchedule'],
     updateSchedule: invoke(IPC.chatScheduleUpdate) as AideApi['chat']['updateSchedule'],
     removeSchedule: invoke(IPC.chatScheduleRemove) as AideApi['chat']['removeSchedule'],

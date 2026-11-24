@@ -105,6 +105,8 @@ describe('scheduler', () => {
   let busy: boolean
   let accept: ReturnType<typeof vi.fn<typeof startChatTurn>>
   let notifyBudget: ReturnType<typeof vi.fn>
+  let notifyUnavailable: ReturnType<typeof vi.fn>
+  let availability: { available: true } | { available: false; reason: string }
   const due = (spec: ChatScheduleSpec = { kind: 'once', at: Date.now() }) => repo.createChatSchedule({
     projectId: project.id, title: 'Due', prompt: 'Inspect', spec, mode: 'agent', nextRunAt: Date.now()
   })
@@ -117,6 +119,8 @@ describe('scheduler', () => {
     project = repo.updateProject(project.id, { settings: { ...project.settings, chatMode: 'agent' } })
     busy = false
     notifyBudget = vi.fn()
+    notifyUnavailable = vi.fn()
+    availability = { available: true }
     accept = vi.fn((id, content, meta, reservation) => {
       const messages = meta.source === 'user'
         ? repo.recordChatTurn(id, content, project.settings.agents.orchestrator, meta)
@@ -126,8 +130,29 @@ describe('scheduler', () => {
       return { messages, activeMessageId: messages[1].id }
     })
     vi.mocked(startChatTurn).mockImplementation(accept)
-    scheduler = new ChatScheduler({ start: accept, busy: () => busy, notifyBudget })
+    scheduler = new ChatScheduler({ start: accept, busy: () => busy, notifyBudget, notifyAgentUnavailable: notifyUnavailable, agentAvailability: () => availability })
   })
+  it('skips agent-mode plans while Agent mode is unavailable without consuming them, and still runs consult plans', () => {
+    availability = { available: false, reason: 'no guard' }
+    const agentPlan = due()
+    const consultPlan = repo.createChatSchedule({
+      projectId: project.id, title: 'Consult', prompt: 'Think', spec: { kind: 'once', at: Date.now() }, mode: 'consult', nextRunAt: Date.now()
+    })
+    const before = agentPlan.nextRunAt
+    scheduler.start()
+    expect(accept).toHaveBeenCalledOnce()
+    expect(accept.mock.calls[0][2]).toMatchObject({ scheduleId: consultPlan.id })
+    expect(repo.getChatSchedule(agentPlan.id)).toMatchObject({ nextRunAt: before, status: 'active', lastRunAt: null })
+    expect(notifyUnavailable).toHaveBeenCalledOnce()
+    expect(notifyUnavailable).toHaveBeenCalledWith(project.id, 'no guard')
+    busy = false
+    scheduler.tick()
+    expect(notifyUnavailable).toHaveBeenCalledOnce()
+    availability = { available: true }
+    scheduler.tick()
+    expect(accept.mock.calls.at(-1)![2]).toMatchObject({ scheduleId: agentPlan.id })
+  })
+
   afterEach(() => {
     scheduler.stop()
     vi.useRealTimers()
