@@ -81,7 +81,8 @@ export interface AideApi {
   }
   chat: {
     history(projectId: string): Promise<ChatSnapshot>
-    send(projectId: string, content: string): Promise<ChatSnapshot>
+    send(projectId: string, content: string, images?: AttachmentUpload[]): Promise<ChatSnapshot>
+    attachmentData(messageId: string, attachmentId: string): Promise<string>
     cancel(projectId: string, messageId: string): Promise<void>
     clear(projectId: string): Promise<ChatSnapshot>
     schedules(projectId: string): Promise<ChatSchedule[]>
@@ -211,6 +212,7 @@ export const IPC = {
   keepAwakeSet: 'keepAwake:set',
   chatHistory: 'chat:history',
   chatSend: 'chat:send',
+  chatAttachmentData: 'chat:attachmentData',
   chatCancel: 'chat:cancel',
   chatClear: 'chat:clear',
   chatSchedules: 'chat:schedules',

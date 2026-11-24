@@ -1,7 +1,8 @@
 import { resolveMcpForRun, mcpRunMessage } from '../mcp/inject'
 import { ServiceError } from '../services/errors'
 import { authorizeOperation, checkpointOperation, operationsStopping } from '../services/operationContext'
-import type { AgentEvent, ChatActivity, ChatMessage, ChatMode, ChatSnapshot, Project } from '@shared/types'
+import { isImageAttachment, MAX_ATTACHMENTS_PER_TASK, type AgentEvent, type AttachmentUpload, type ChatActivity, type ChatMessage, type ChatMode, type ChatSnapshot, type Project, type TaskAttachment } from '@shared/types'
+import { readAsDataUrl, copyAttachments, removeAttachmentFile, removeTaskAttachments, saveAttachments, validateAttachments } from '../attachments'
 import { AGENT_TOOL_NAMES, AGENT_TOOLS_SERVER, AGENT_TURN_TIMEOUT_MS, MAX_FOLLOW_UP_DEPTH } from '@shared/agentTools'
 import type { AgentProcess, AgentResult } from '../agents/types'
 import type { AgentConfig } from '@shared/types'
@@ -74,20 +75,38 @@ export function clearChat(projectId: string): ChatSnapshot {
   repo.getProject(projectId)
   if (chatBusy(projectId)) throw new ServiceError('busy', 'Stop the running reply before clearing chat history.')
   repo.clearChatMessages(projectId)
+  removeChatAttachments(projectId)
   emit.chatCleared(projectId)
   return { messages: [], activeMessageId: null }
 }
 
+export const chatAttachmentFolder = (projectId: string): string => `chat-${projectId}`
+
+/** Removes all files saved for a project's chat (clear and project removal). */
+export function removeChatAttachments(projectId: string): void {
+  removeTaskAttachments(chatAttachmentFolder(projectId))
+}
+
+export function chatAttachmentData(messageId: string, attachmentId: string): string {
+  const att = repo.getChatMessage(messageId)?.attachments.find((a) => a.id === attachmentId)
+  if (!att) throw new ServiceError('not_found', 'Attachment not found.')
+  return readAsDataUrl(att)
+}
+
 /** Reserve synchronously; return acceptance before context loading or CLI execution. */
-export function sendChat(projectId: string, content: string): ChatSnapshot {
-  return startChatTurn(projectId, content, { source: 'user', depth: 0 })
+export function sendChat(projectId: string, content: string, images: AttachmentUpload[] = []): ChatSnapshot {
+  return startChatTurn(projectId, content, { source: 'user', depth: 0 }, undefined, images)
 }
 
 export function startChatTurn(projectId: string, content: string, meta: StartChatTurnMeta,
-  schedule?: Parameters<typeof repo.reserveAutonomousChatTurn>[4]): ChatSnapshot {
+  schedule?: Parameters<typeof repo.reserveAutonomousChatTurn>[4], uploads: AttachmentUpload[] = []): ChatSnapshot {
   authorizeOperation()
-  if (typeof content !== 'string' || !content.trim()) throw new ServiceError('invalid_request', 'Enter a message to send.')
+  if (!Array.isArray(uploads) || (uploads.length && meta.source !== 'user')) throw new ServiceError('invalid_request', 'Invalid attachments.')
+  if (typeof content !== 'string' || (!content.trim() && !uploads.length)) throw new ServiceError('invalid_request', 'Enter a message to send.')
   if (content.length > 32_000) throw new ServiceError('invalid_request', 'Messages must be at most 32,000 characters.')
+  try { validateAttachments(uploads) } catch (error) {
+    throw new ServiceError('invalid_request', error instanceof Error ? error.message : 'Invalid attachments.')
+  }
   const project = repo.getProject(projectId)
   if (chatBusy(projectId)) throw new ServiceError('busy', 'This project already has a running chat. Stop it or wait for the reply.')
   const mode = meta.mode ?? (meta.source === 'watch' || meta.source === 'follow_up' ? 'agent' : project.settings.chatMode ?? 'consult')
@@ -100,10 +119,12 @@ export function startChatTurn(projectId: string, content: string, meta: StartCha
   }
   const turn: ActiveTurn = { messageId: '', content: content.trim(), mode, meta: { ...meta, mode, triggerTaskIds: meta.triggerTaskIds?.slice() }, finalizing: false, counters: {} }
   active.set(projectId, turn)
+  let saved: TaskAttachment[] = []
   try {
     const agent = project.settings.chatAgent ?? project.settings.agents.orchestrator
+    if (uploads.length) saved = saveAttachments(chatAttachmentFolder(projectId), uploads, 'chat')
     const messages = meta.source === 'user'
-      ? repo.recordChatTurn(projectId, content.trim(), agent, turn.meta)
+      ? repo.recordChatTurn(projectId, content.trim(), agent, turn.meta, saved)
       : repo.reserveAutonomousChatTurn(projectId, content.trim(), agent, { ...turn.meta, source: meta.source }, schedule)
     if (!messages) throw new ServiceError('conflict', 'Autonomous trigger was already reserved or its budget is exhausted.')
     turn.messageId = messages[1].id
@@ -118,6 +139,7 @@ export function startChatTurn(projectId: string, content: string, meta: StartCha
     return { messages, activeMessageId: turn.messageId }
   } catch (error) {
     active.delete(projectId)
+    for (const att of saved) { try { removeAttachmentFile(att.path) } catch { /* best effort */ } }
     throw error
   }
 }
@@ -148,6 +170,7 @@ async function execute(project: Project, turn: ActiveTurn): Promise<void> {
   let checkWorkspaceGit = () => null as string | null
   const cleanups: (() => void)[] = []
   let response: ChatResponse | undefined
+  let inherited: TaskAttachment[] = []
   let failure: unknown = new Error('The chat agent did not finish.')
   const warning = (text: string) => {
     try { publish(repo.addChatActivity(turn.messageId, { kind: 'error', text: text.slice(0, 4000), ts: Date.now() }, true)) }
@@ -159,10 +182,22 @@ async function execute(project: Project, turn: ActiveTurn): Promise<void> {
     if (!current()) return
     checkWorkspaceGit = watchWorkspaceGit(project.path)
     const primary = project.settings.chatAgent ?? project.settings.agents.orchestrator
-    const orReq = { structuredOutput: true, imageInput: false }
+    // Only the triggering user message's images are sent natively; every attachment of the
+    // conversation stays readable by path. Missing files are skipped silently.
+    const existing = (items: TaskAttachment[]) => items.filter((a) => existsSync(a.path))
+    // Deleted files must not leak into the prompt's conversation history either.
+    const allMessages = repo.listChatMessages(project.id).map((m) => m.attachments.length ? { ...m, attachments: existing(m.attachments) } : m)
+    const assistantMessage = allMessages.find((m) => m.id === turn.messageId)
+    const triggering = turn.meta.source === 'user' && assistantMessage
+      ? allMessages.find((m) => m.role === 'user' && m.sequence === assistantMessage.sequence - 1) : undefined
+    const currentAtts = existing(triggering?.attachments ?? [])
+    inherited = currentAtts.slice(0, MAX_ATTACHMENTS_PER_TASK)
+    const currentImages = currentAtts.filter((a) => isImageAttachment(a)).map((a) => a.path)
+    const readable = [...new Set(existing(allMessages.flatMap((m) => m.role === 'user' ? m.attachments : [])).map((a) => a.path))]
+    const orReq = { structuredOutput: true, imageInput: currentImages.length > 0 }
     let chain = fallbackChain(primary, 'orchestrator', (tier) => openRouterFallbacks(tier, orReq), {
       workers: resolveWorkers(project.settings.agents.workers),
-      canUseOpenRouter: (model) => canUseOpenRouterModel(model, { structuredOutput: true })
+      canUseOpenRouter: (model) => canUseOpenRouterModel(model, orReq)
     })
     const compatibilities = new Map<AgentConfig, NonNullable<ReturnType<typeof checkRuntimeGuardCompatibility>>>()
     let agentScript: string | null = null
@@ -187,7 +222,10 @@ async function execute(project: Project, turn: ActiveTurn): Promise<void> {
       if (!turn.checkpoint.checkpoints.length) throw new Error('No writable checkpoint coverage is available for this Agent turn.')
       publish(repo.setChatTurnChanges(turn.messageId, [], turn.checkpoint.checkpoints))
       if (!current()) return
-      turn.bridge = new AgentToolsBridge(createAgentToolActions({ notify: (id, text) => callbacks.notify?.(id, text) ?? false }))
+      turn.bridge = new AgentToolsBridge(createAgentToolActions({
+        notify: (id, text) => callbacks.notify?.(id, text) ?? false,
+        inheritedAttachments: () => inherited, warn: warning
+      }))
     }
     const context = await loadProjectContext(project.path)
     if (!current()) return
@@ -257,12 +295,13 @@ async function execute(project: Project, turn: ActiveTurn): Promise<void> {
       const recentDecisions = decisions.slice(-20)
       const triggeringDecision = decisions.find((a) => a.id === turn.meta.approvalId)
       if (triggeringDecision && !recentDecisions.includes(triggeringDecision)) recentDecisions.unshift(triggeringDecision)
-      const prompt = buildChatPrompt(project, repo.listTasks(project.id), repo.listChatMessages(project.id), guidance, {
+      const prompt = buildChatPrompt(project, repo.listTasks(project.id), allMessages, guidance, {
         tools: prepared.useTools, mode: turn.mode, source: turn.meta.source, agentTools: !!agentTools,
         ...(turn.meta.source !== 'user' ? { trigger: turn.content } : {}),
         pendingApprovals: approvals.filter((a) => ['pending', 'approved', 'running'].includes(a.status)),
         recentDecisions,
-        actions: repo.getChatMessage(turn.messageId)?.actions ?? []
+        actions: repo.getChatMessage(turn.messageId)?.actions ?? [],
+        currentAttachments: currentAtts.map((a) => a.path)
       })
       if (turn.mode === 'agent') authorize()
       turn.process = getAdapter(agent.provider).run({
@@ -270,6 +309,7 @@ async function execute(project: Project, turn: ActiveTurn): Promise<void> {
         cwd: project.path, model: agent.model, prompt, profile: policy.profile, codexApps: policy.codexApps,
         ...(policy.effort ? { effort: policy.effort } : {}), ...(guard ? { guard } : {}),
         ...(systemAppend ? { systemAppend } : {}), ...(policy.skipProjectDocs ? { skipProjectDocs: true } : {}),
+        ...(currentImages.length ? { images: currentImages } : {}), ...(readable.length ? { readablePaths: readable } : {}),
         readOnly: policy.readOnly, webSearch: policy.webSearch, jsonSchema: CHAT_RESPONSE_SCHEMA
       }, (event) => {
         if (!current()) return
@@ -331,7 +371,8 @@ async function execute(project: Project, turn: ActiveTurn): Promise<void> {
     try {
       if (turn.stopping) publish(repo.endChatTurn(turn.messageId, turn.stopping === 'timeout' ? 'failed' : 'cancelled',
         turn.stopping === 'timeout' ? 'Agent turn timed out after 30 minutes.' : 'Stopped by you.'))
-      else if (response) publish(repo.completeChatTurn(turn.messageId, response.reply, response.tasks))
+      else if (response) publish(repo.completeChatTurn(turn.messageId, response.reply, response.tasks,
+        inherited.length ? (task) => copyAttachments(task.id, inherited) : undefined))
       else publish(repo.endChatTurn(turn.messageId, 'failed', String(failure instanceof Error ? failure.message : failure).slice(0, 4000)))
     } catch (error) {
       publish(repo.endChatTurn(turn.messageId, 'failed', String(error instanceof Error ? error.message : error).slice(0, 4000)))

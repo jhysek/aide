@@ -7,6 +7,7 @@ vi.mock('@/lib/cn', async () => await import('../src/renderer/src/lib/cn'))
 vi.mock('@/lib/features', async () => await import('../src/renderer/src/lib/features'))
 vi.mock('@/features/chat/state', async () => await import('../src/renderer/src/features/chat/state'))
 vi.mock('@/components/ui', async () => await import('../src/renderer/src/components/ui/index'))
+vi.mock('@/components/ImageAttachments', async () => await import('../src/renderer/src/components/ImageAttachments'))
 vi.mock('@/components/Markdown', async () => await import('../src/renderer/src/components/Markdown'))
 vi.mock('@/components/FileMentionTextarea', async () => await import('../src/renderer/src/components/FileMentionTextarea'))
 vi.mock('@/components/ModelPicker', () => ({
@@ -83,6 +84,7 @@ function makeApproval(overrides: Partial<ChatApproval> = {}): ChatApproval {
 
 function makeMessage(overrides: Partial<ChatMessage> = {}): ChatMessage {
   return {
+    attachments: [],
     id: 'msg-1',
     projectId: 'proj-1',
     sequence: 1,
@@ -500,6 +502,7 @@ describe('ChatView sections, dialogs, and ProjectSettings controls', () => {
       chat: {
         history: vi.fn(async () => ({ messages: [], activeMessageId: null })),
         send: vi.fn(async () => ({ messages: [], activeMessageId: null })),
+        attachmentData: vi.fn(async () => ''),
         cancel: vi.fn(async () => {}),
         clear: vi.fn(async () => ({ messages: [], activeMessageId: null })),
         schedules: vi.fn(async () => []),

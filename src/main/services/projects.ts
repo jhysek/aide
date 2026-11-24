@@ -10,7 +10,7 @@ import { cancelTask } from '../orchestration/pipeline'
 import { listProjectFilesCached } from '../files/projectFiles'
 import { rankFiles } from '@shared/fileSearch'
 import { killTerminal } from '../terminal/ptyManager'
-import { cancelChat } from '../chat/service'
+import { cancelChat, removeChatAttachments } from '../chat/service'
 import { pauseAgentFollowUps } from '../chat/schedules'
 
 export const projects: Service<Omit<AideApi['projects'], 'create'>> = {
@@ -28,6 +28,7 @@ export const projects: Service<Omit<AideApi['projects'], 'create'>> = {
     for (const t of repo.listTasks(id)) cancelTask(t.id)
     killTerminal(`project:${id}`)
     repo.removeProject(id)
+    removeChatAttachments(id)
   },
   context: (id: string) => {
     const project = repo.getProject(id)

@@ -36,6 +36,7 @@ vi.mock('../src/main/projectTools/snapshot', async (orig) => {
 
 import { saveServer } from '../src/main/mcp/registry'
 import { setGlobalRoleDefaults } from '../src/main/agents/workers'
+import { initAttachments } from '../src/main/attachments'
 import { initDb, getDb } from '../src/main/db'
 import * as repo from '../src/main/repo'
 import { emit } from '../src/main/events'
@@ -76,6 +77,7 @@ beforeEach(() => {
   vi.clearAllMocks()
   dir = mkdtempSync(join(tmpdir(), 'aide-chat-test-'))
   initDb(dir)
+  initAttachments(join(dir, 'attachments'))
   project = repo.createProject('Alpha', join(dir, 'non-git-project'))
   calls = []
   configureChatRuntime({})

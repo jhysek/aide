@@ -65,7 +65,7 @@ export function validateAttachments(uploads: AttachmentUpload[]): void {
 
 export const validateImages = validateAttachments
 
-export function saveAttachments(taskId: string, uploads: AttachmentUpload[], kind: 'task' | 'followup'): TaskAttachment[] {
+export function saveAttachments(taskId: string, uploads: AttachmentUpload[], kind: 'task' | 'followup' | 'chat'): TaskAttachment[] {
   validateAttachments(uploads)
   if (!/^[A-Za-z0-9_-]+$/.test(taskId)) throw new Error('Invalid task id.')
   const dir = join(getRoot(), taskId)

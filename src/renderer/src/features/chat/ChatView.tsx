@@ -18,7 +18,8 @@ import {
   XCircle
 } from 'lucide-react'
 import { toast } from 'sonner'
-import type { AgentConfig, ChatApproval, ChatChange, ChatMessage, ChatMode, ChatSource, Project, Task } from '@shared/types'
+import { isImageAttachment, type AgentConfig, type TaskAttachment, ChatApproval, ChatChange, ChatMessage, ChatMode, ChatSource, Project, Task } from '@shared/types'
+import { AttachButton, downloadDataUrl, ThumbStrip, useAttachmentDropHandlers, usePendingAttachments } from '@/components/ImageAttachments'
 import { Button, Dialog } from '@/components/ui'
 import { FileMentionTextarea } from '@/components/FileMentionTextarea'
 import { Markdown } from '@/components/Markdown'
@@ -228,8 +229,18 @@ export function ChatView({ project, chatStore }: { project: Project; chatStore?:
     }
   }
 
-  function send() {
-    if (!savingModelRef.current && !savingModeRef.current && !turnBusy) void chat.send(project.id)
+  const pending = usePendingAttachments()
+  const drop = useAttachmentDropHandlers(pending.add)
+  const canSend = !!state.draft.trim() || pending.items.length > 0
+
+  async function send() {
+    if (savingModelRef.current || savingModeRef.current || turnBusy || state.sending || !canSend) return
+    let uploads
+    try { uploads = await pending.toUploads() } catch (error) {
+      toast.error('Could not read the attached files', { description: error instanceof Error ? error.message : String(error) })
+      return
+    }
+    if (await chat.send(project.id, uploads)) pending.clear()
   }
 
   const modeDisabled = turnBusy || savingMode || savingModel
@@ -403,8 +414,11 @@ export function ChatView({ project, chatStore }: { project: Project; chatStore?:
                   )}
                 </div>
               )}
+              <div onDragOver={drop.onDragOver} onDrop={drop.onDrop}>
+              <ThumbStrip items={pending.items} onRemove={pending.remove} className="mb-2" />
               <FileMentionTextarea
                 projectId={project.id}
+                onPaste={drop.onPaste}
                 aria-label="Message"
                 placeholder={chatMode === 'agent' ? `Give an Agent instruction for ${project.name}…` : `Ask about ${project.name}…`}
                 rows={3}
@@ -416,16 +430,20 @@ export function ChatView({ project, chatStore }: { project: Project; chatStore?:
                 onKeyDown={(e) => {
                   if (e.key === 'Enter' && !e.shiftKey && !composing.current && !e.nativeEvent.isComposing && e.keyCode !== 229) {
                     e.preventDefault()
-                    send()
+                    void send()
                   }
                 }}
               />
+              </div>
               <div className="mt-2 flex items-center justify-between gap-2">
-                <ComposerStatus
-                  running={running}
-                  stopping={!!running && state.stoppingMessageId === running.id}
-                  undoing={state.undoingMessageId !== null}
-                />
+                <div className="flex items-center gap-2">
+                  <AttachButton disabled={turnBusy || state.sending} onFiles={pending.add} title="Attach images or documents (or paste images / drop files)" />
+                  <ComposerStatus
+                    running={running}
+                    stopping={!!running && state.stoppingMessageId === running.id}
+                    undoing={state.undoingMessageId !== null}
+                  />
+                </div>
                 {running ? (
                   <Button
                     variant="danger"
@@ -439,8 +457,8 @@ export function ChatView({ project, chatStore }: { project: Project; chatStore?:
                   <Button
                     variant="primary"
                     size="sm"
-                    onClick={send}
-                    disabled={!state.loaded || state.loading || turnBusy || savingModel || savingMode || !state.draft.trim()}
+                    onClick={() => void send()}
+                    disabled={!state.loaded || state.loading || turnBusy || savingModel || savingMode || state.sending || !canSend}
                   >
                     <ArrowUp size={13} /> {state.sending ? 'Sending…' : 'Send'}
                   </Button>
@@ -763,6 +781,8 @@ export function ChatMessageCard({
       ) : (
         <Markdown className="markdown-compact selectable break-words">{message.content}</Markdown>
       ))}
+
+      {user && message.attachments?.length > 0 && <MessageAttachments message={message} />}
 
       {!user && message.status === 'running' && (
         <div role="status" className="mt-2 flex items-center gap-2 text-[12px] text-muted">
@@ -1123,5 +1143,43 @@ export function UndoConfirmDialog({
         </div>
       </div>
     </Dialog>
+  )
+}
+
+/** Attachments of a user message: image thumbnails load lazily; documents download on click. */
+function MessageAttachments({ message }: { message: ChatMessage }) {
+  const [thumbs, setThumbs] = useState<Record<string, string>>({})
+  const [downloadingId, setDownloadingId] = useState<string | null>(null)
+  useEffect(() => {
+    let live = true
+    for (const a of message.attachments) {
+      if (!isImageAttachment(a) || thumbs[a.id] !== undefined) continue
+      window.aide.chat.attachmentData(message.id, a.id).then(
+        (url) => live && setThumbs((t) => ({ ...t, [a.id]: url })),
+        () => live && setThumbs((t) => ({ ...t, [a.id]: '' }))
+      )
+    }
+    return () => { live = false }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [message.id, message.attachments])
+  const download = async (att: TaskAttachment) => {
+    setDownloadingId(att.id)
+    try {
+      downloadDataUrl(await window.aide.chat.attachmentData(message.id, att.id), att.name, att.mimeType)
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : String(error))
+    } finally {
+      setDownloadingId((cur) => (cur === att.id ? null : cur))
+    }
+  }
+  const find = (id: string) => message.attachments.find((a) => a.id === id)
+  return (
+    <ThumbStrip
+      className="mt-2"
+      items={message.attachments.map((a) => ({ id: a.id, name: a.name, mimeType: a.mimeType, url: thumbs[a.id] ?? '' }))}
+      onDownload={(id) => { const a = find(id); if (a) void download(a) }}
+      onOpen={(id) => { const a = find(id); if (a) void download(a) }}
+      downloadingId={downloadingId}
+    />
   )
 }

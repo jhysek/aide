@@ -23,6 +23,7 @@ vi.mock('../src/main/usage', () => ({ getSubscriptionUsage: vi.fn() }))
 vi.mock('electron', () => ({ powerSaveBlocker: { start: vi.fn(() => 1), stop: vi.fn() } }))
 
 import { getDb, initDb } from '../src/main/db'
+import { initAttachments } from '../src/main/attachments'
 import * as repo from '../src/main/repo'
 import { getAdapter } from '../src/main/agents/registry'
 import { cancelAllChats, cancelChat, chatBusy, clearChat, configureChatRuntime, sendChat, undoChatTurn } from '../src/main/chat/service'
@@ -118,6 +119,7 @@ beforeEach(() => {
   git(root, 'remote', 'add', 'origin', remote)
   git(root, 'push', '-q', '-u', 'origin', 'main')
   initDb(join(dir, 'db'))
+  initAttachments(join(dir, 'attachments'))
   checkpoints.configureCheckpoints(join(dir, 'checkpoints'))
   agent = { provider: 'claude', model: 'test', tier: 'light' }
   project = repo.createProject('Agent integration', root)

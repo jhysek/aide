@@ -1,7 +1,7 @@
 import { createStore } from 'zustand/vanilla'
 import type { AideApi } from '@shared/api'
 import type { PublicChatScheduleSpec } from '@shared/chatSchedule'
-import type { ChatApproval, ChatMessage, ChatMode, ChatSchedule } from '@shared/types'
+import type { AttachmentUpload, ChatApproval, ChatMessage, ChatMode, ChatSchedule } from '@shared/types'
 
 export interface ApprovalActionState {
   kind: 'approve' | 'reject'
@@ -421,17 +421,20 @@ export function createChatStore(api: ChatStoreApi) {
         unsubCleared()
       }
     },
-    async send(id: string) {
+    /** Resolves true when the message was accepted; the caller then clears its pending files. */
+    async send(id: string, uploads: AttachmentUpload[] = []): Promise<boolean> {
       const before = get(id)
-      if (!before.loaded || before.loading || isChatTurnBusy(before) || !before.draft.trim()) return
+      if (!before.loaded || before.loading || isChatTurnBusy(before) || (!before.draft.trim() && !uploads.length)) return false
       const content = before.draft
       update(id, { sending: true, error: null })
       try {
-        const snapshot = await api.chat.send(id, content)
+        const snapshot = await (uploads.length ? api.chat.send(id, content, uploads) : api.chat.send(id, content))
         mergeMessages(id, snapshot.messages, snapshot.activeMessageId)
         update(id, { draft: get(id).draft === content ? '' : get(id).draft })
+        return true
       } catch (error) {
         update(id, { error: formatChatError(error) })
+        return false
       } finally {
         update(id, { sending: false })
       }

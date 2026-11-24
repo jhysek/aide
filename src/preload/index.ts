@@ -106,6 +106,7 @@ const api: AideApi = {
   chat: {
     history: invoke(IPC.chatHistory) as AideApi['chat']['history'],
     send: invoke(IPC.chatSend) as AideApi['chat']['send'],
+    attachmentData: invoke(IPC.chatAttachmentData) as AideApi['chat']['attachmentData'],
     cancel: invoke(IPC.chatCancel) as AideApi['chat']['cancel'],
     clear: invoke(IPC.chatClear) as AideApi['chat']['clear'],
     schedules: invoke(IPC.chatSchedules) as AideApi['chat']['schedules'],

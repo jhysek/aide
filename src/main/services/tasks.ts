@@ -9,7 +9,7 @@ import { isBlankTitle } from '../orchestration/titleText'
 import { isImageAttachment, MAX_ATTACHMENTS_PER_TASK, WORKSPACE_TARGET, type AttachmentUpload, type Column, type Task, type TaskAttachment } from '@shared/types'
 import * as repo from '../repo'
 import { finishTaskFollowUps } from '../chat/schedules'
-import { readAsDataUrl, removeAttachmentFile, removeTaskAttachments, saveAttachments, validateAttachments } from '../attachments'
+import { copyAttachments, readAsDataUrl, removeAttachmentFile, removeTaskAttachments, saveAttachments, validateAttachments } from '../attachments'
 import { cancelTask, isGuardedTaskRunning, isRunning, startTask, steerTask } from '../orchestration/pipeline'
 import { appliedDiff, applyToMain, assertWorktree, checkConflicts, copyToMain, diffSummary, fullDiff, mergeMainIntoWorktree, parseNumstat, removeWorktree } from '../git/worktrees'
 import { projectPath } from '../git/paths'
@@ -405,12 +405,22 @@ export function executeGuardedTask(input: GuardedTaskInput, validate: () => void
 }
 
 /** Reserve the id before publishing so creation and optional start share the task lock. */
-export function createGuardedTask(input: Pick<repo.NewTask, 'projectId' | 'title' | 'description' | 'mode'>, start: boolean, validate: () => void, onCreated?: (task: Task) => void) {
+export function createGuardedTask(input: Pick<repo.NewTask, 'projectId' | 'title' | 'description' | 'mode'>, start: boolean, validate: () => void, onCreated?: (task: Task) => void,
+  inherit?: { attachments: TaskAttachment[]; warn?: (text: string) => void }) {
   const taskId = randomUUID()
   return withTaskLock(taskId, () => {
     authorizeGuardedTask(input.projectId, validate)
     const created = repo.createTask({ ...input, agentGuard: true }, taskId)
     onCreated?.(created)
+    if (inherit?.attachments.length) {
+      // Copy before the worker can start; a failure is a warning, not a failed task creation.
+      try {
+        const copied = copyAttachments(taskId, inherit.attachments.slice(0, MAX_ATTACHMENTS_PER_TASK))
+        if (copied.length) repo.updateTask(taskId, { attachments: copied })
+      } catch (error) {
+        inherit.warn?.(`Could not copy attachments to task "${created.title.slice(0, 80)}": ${error instanceof Error ? error.message : error}`)
+      }
+    }
     const scope = { projectId: input.projectId, taskId }
     const current = checkGuardedTask(scope, validate)
     if (!current.agentGuard) throw new ServiceError('conflict', 'Task protection changed before execution')

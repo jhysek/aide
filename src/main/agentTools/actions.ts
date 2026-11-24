@@ -1,6 +1,6 @@
 import { isAbsolute } from 'node:path'
 import { AGENT_TOOL_LIMITS, MAX_FOLLOW_UP_DEPTH, type AgentToolName } from '@shared/agentTools'
-import type { ChatAction } from '@shared/types'
+import type { ChatAction, TaskAttachment } from '@shared/types'
 import * as repo from '../repo'
 import { tasks, assertTaskInProject, createGuardedTask, executeGuardedTask, updateGuardedTask } from '../services/tasks'
 import { isGuardedTaskRunning, isRunning } from '../orchestration/pipeline'
@@ -20,6 +20,10 @@ const lastNotification = new Map<string, number>()
 
 export interface AgentActionDependencies {
   notify(projectId: string, message: string): boolean | Promise<boolean>
+  /** Attachments of the triggering user message, copied onto tasks this turn creates. */
+  inheritedAttachments?(): TaskAttachment[]
+  /** Non-fatal problems (e.g. attachment copy failures) shown as chat warnings. */
+  warn?(text: string): void
 }
 
 function reserve(session: BridgeSession, name: AgentToolName): void {
@@ -140,7 +144,8 @@ export function createAgentToolActions(deps: AgentActionDependencies): AgentTool
           authorize()
           const { task, started } = await createGuardedTask(
             { projectId: session.projectId, title: a.title, description: a.description, mode: a.mode },
-            a.start, authorize, (task) => { ids.taskId = task.id }
+            a.start, authorize, (task) => { ids.taskId = task.id },
+            { attachments: deps.inheritedAttachments?.() ?? [], warn: deps.warn }
           )
           const result = started ? followUp(task.id, a, started) : { taskId: task.id, runState: task.runState }
           return { ...result, column: assertTaskInProject(task.id, session.projectId).column }

@@ -23,6 +23,7 @@ function message(
   overrides: Partial<ChatMessage> = {}
 ): ChatMessage {
   return {
+    attachments: [],
     source: 'user',
     mode: 'consult',
     scheduleId: null,
@@ -128,6 +129,7 @@ function setup() {
     chat: {
       history: vi.fn(() => { const d = deferred<ChatSnapshot>(); snapshots.push(d); return d.promise }),
       send: vi.fn(() => sent.promise),
+      attachmentData: vi.fn(async () => ''),
       cancel: vi.fn(async () => {}),
       clear: vi.fn(() => { const d = deferred<ChatSnapshot>(); clears.push(d); return d.promise }),
       schedules: vi.fn(() => { const d = deferred<ChatSchedule[]>(); scheduleSnapshots.push(d); return d.promise }),

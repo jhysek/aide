@@ -17,6 +17,7 @@ import {
   type ChatApprovalStatus,
   type ChatActivity,
   type ChatMessage,
+  type TaskAttachment,
   type ChatStatus,
   type Column,
   type DispatchPlan,
@@ -414,7 +415,7 @@ export function inheritChatFailureContext(messageId: string, scheduleId: string,
 function chatMessage(row: ChatRow): ChatMessage {
   return {
     id: row.id, projectId: row.projectId, sequence: row.sequence, role: row.role,
-    content: row.content, status: row.status, provider: row.provider, model: row.model,
+    content: row.content, attachments: Array.isArray(row.attachments) ? row.attachments : [], status: row.status, provider: row.provider, model: row.model,
     createdAt: row.createdAt, updatedAt: row.updatedAt, activity: row.activity,
     createdTaskIds: row.createdTaskIds, error: row.error, revision: row.revision,
     source: row.source, scheduleId: row.scheduleId, approvalId: row.approvalId, mode: row.mode,
@@ -449,7 +450,7 @@ export function clearChatMessages(projectId: string): void {
   getDb().delete(chatMessages).where(eq(chatMessages.projectId, projectId)).run()
 }
 
-export function recordChatTurn(projectId: string, content: string, agent: AgentConfig, meta?: StartChatTurnMeta): ChatMessage[] {
+export function recordChatTurn(projectId: string, content: string, agent: AgentConfig, meta?: StartChatTurnMeta, attachments: TaskAttachment[] = []): ChatMessage[] {
   return getDb().transaction((tx) => {
     const last = tx.select().from(chatMessages).where(eq(chatMessages.projectId, projectId))
       .orderBy(desc(chatMessages.sequence)).limit(1).get()
@@ -459,6 +460,7 @@ export function recordChatTurn(projectId: string, content: string, agent: AgentC
       role, content: role === 'user' ? content : '', status: role === 'user' ? 'completed' : 'running',
       provider: agent.provider, model: agent.model, createdAt: now, updatedAt: now,
       activity: [], createdTaskIds: [], error: null, revision: 0,
+      attachments: role === 'user' ? attachments : [],
       source: meta?.source ?? 'user', mode: meta?.mode ?? 'consult',
       scheduleId: meta?.scheduleId ?? null, approvalId: meta?.approvalId ?? null,
       actions: [], changes: [], changesTruncated: false, checkpoints: [], undoneAt: null
@@ -503,7 +505,8 @@ export function addChatActivity(id: string, activity: ChatActivity, allowFinishe
 }
 
 /** Task inserts and the completed reply commit together. Repeated/late completions are no-ops. */
-export function completeChatTurn(id: string, reply: string, requests: { title: string; description: string }[]): ChatMessage | undefined {
+export function completeChatTurn(id: string, reply: string, requests: { title: string; description: string }[],
+  inherit?: (task: Task) => TaskAttachment[]): ChatMessage | undefined {
   const created: Task[] = []
   const message = getDb().transaction((tx) => {
     const before = tx.select().from(chatMessages).where(eq(chatMessages.id, id)).get()
@@ -515,8 +518,21 @@ export function completeChatTurn(id: string, reply: string, requests: { title: s
     }).where(eq(chatMessages.id, id)).returning().get()
   })
   // Emit only committed tasks, using the board's normal subscription.
-  for (const task of created) emit.taskChanged(task)
-  return mappedMessage(message)
+  for (let i = 0; i < created.length; i++) {
+    if (inherit) {
+      // File copying is outside the DB transaction; failure must not undo the completed reply.
+      try {
+        const attachments = inherit(created[i])
+        // updateTask emits the final task itself.
+        if (attachments.length) { created[i] = updateTask(created[i].id, { attachments }); continue }
+      } catch (error) {
+        console.error('Could not copy chat attachments to task', error)
+        try { addChatActivity(id, { kind: 'error', text: `Could not copy attachments to task "${created[i].title.slice(0, 80)}": ${error instanceof Error ? error.message : error}`.slice(0, 4000), ts: Date.now() }, true) } catch { /* best effort */ }
+      }
+    }
+    emit.taskChanged(created[i])
+  }
+  return mappedMessage(message && getDb().select().from(chatMessages).where(eq(chatMessages.id, id)).get())
 }
 
 export function endChatTurn(id: string, status: Exclude<ChatStatus, 'running' | 'completed'>, error: string): ChatMessage | undefined {

@@ -1,10 +1,10 @@
 import type { AideApi } from '@shared/api'
 import { validateScheduleSpec, type PublicChatScheduleSpec } from '@shared/chatSchedule'
-import type { ChatMode, ChatSchedule, ChatScheduleSpec } from '@shared/types'
+import type { AttachmentUpload, ChatMode, ChatSchedule, ChatScheduleSpec } from '@shared/types'
 import type { Service } from './types'
 import { ServiceError } from './errors'
 import * as repo from '../repo'
-import { cancelChat, chatHistory, clearChat, sendChat, undoChatTurn } from '../chat/service'
+import { cancelChat, chatAttachmentData, chatHistory, clearChat, sendChat, undoChatTurn } from '../chat/service'
 import { createSchedule, listSchedules, pauseSchedule, removeSchedule, resumeSchedule, updateSchedule } from '../chat/schedules'
 import { runScheduleNow } from '../chat/scheduler'
 import { approve, invalidateScheduleApproval, listApprovals, reject } from '../chat/approvals'
@@ -99,7 +99,8 @@ function requireSchedule(id: string): ChatSchedule {
 
 export const chat: Service<Omit<AideApi['chat'], 'setViewState'>> = {
   history: (projectId: string) => chatHistory(projectId),
-  send: (projectId: string, content: string) => sendChat(projectId, content),
+  send: (projectId: string, content: string, images?: AttachmentUpload[]) => sendChat(projectId, content, images),
+  attachmentData: (messageId: string, attachmentId: string) => chatAttachmentData(messageId, attachmentId),
   cancel: (projectId: string, messageId: string) => cancelChat(projectId, messageId),
   clear: (projectId: string) => clearChat(projectId),
   schedules: (projectId: string) => listSchedules(requireId(projectId, 'projectId')),

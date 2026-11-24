@@ -72,6 +72,7 @@ export const chatMessages = sqliteTable('chat_messages', {
   scheduleId: text('schedule_id'),
   approvalId: text('approval_id'),
   mode: text('mode').$type<ChatMode>().notNull().default('consult'),
+  attachments: text('attachments', { mode: 'json' }).$type<TaskAttachment[]>().notNull().default([]),
   actions: text('actions', { mode: 'json' }).$type<ChatAction[]>().notNull().default([]),
   changes: text('changes', { mode: 'json' }).$type<ChatChange[]>().notNull().default([]),
   changesTruncated: integer('changes_truncated', { mode: 'boolean' }).notNull().default(false),
@@ -375,7 +376,8 @@ CREATE TABLE IF NOT EXISTS chat_messages (
   source TEXT NOT NULL DEFAULT 'user', schedule_id TEXT, approval_id TEXT,
   mode TEXT NOT NULL DEFAULT 'consult', actions TEXT NOT NULL DEFAULT '[]',
   changes TEXT NOT NULL DEFAULT '[]', changes_truncated INTEGER NOT NULL DEFAULT 0,
-  checkpoints TEXT NOT NULL DEFAULT '[]', undone_at INTEGER
+  checkpoints TEXT NOT NULL DEFAULT '[]', undone_at INTEGER,
+  attachments TEXT NOT NULL DEFAULT '[]'
 );
 CREATE UNIQUE INDEX IF NOT EXISTS chat_project_sequence ON chat_messages(project_id, sequence);
 CREATE INDEX IF NOT EXISTS chat_status ON chat_messages(status);

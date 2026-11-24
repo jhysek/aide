@@ -245,7 +245,7 @@ export const operations: Readonly<Record<string, Operation>> = Object.freeze({
   'tasks.steer': operation('mutation', v.object({ ...task, comment: v.string(100_000), images: v.optional(v.images) }), (p) => tasks.steer(p.taskId, p.comment, p.images)),
   'tasks.apply': operation('mutation', v.object({ ...task, opts: stash }), (p) => tasks.apply(p.taskId, p.opts)),
   'tasks.resolveConflicts': operation('mutation', v.object({ ...task, mode: v.enumeration(['agent', 'manual'] as const) }), (p) => tasks.resolveConflicts(p.taskId, p.mode)),
-  'chat.send': operation('mutation', v.object({ ...project, content: v.string(32_000, true) }), (p) => chat.send(p.projectId, p.content)),
+  'chat.send': operation('mutation', v.object({ ...project, content: v.string(32_000), images: v.optional(v.images) }), (p) => chat.send(p.projectId, p.content, p.images)),
   'chat.cancel': operation('mutation', v.object({ ...project, messageId: v.id }), (p) => chat.cancel(p.projectId, p.messageId), (p) => {
     if (!repo.listChatMessages(p.projectId).some((m) => m.id === p.messageId)) throw new ServiceError('not_found', 'Message not found in this project.')
   }),

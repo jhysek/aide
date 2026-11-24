@@ -105,6 +105,7 @@ export function registerIpc(): void {
   handle(IPC.keepAwakeSet, (enabled: boolean) => setKeepAwakeService(enabled))
   handle(IPC.chatHistory, chat.history)
   handle(IPC.chatSend, chat.send)
+  handle(IPC.chatAttachmentData, chat.attachmentData)
   handle(IPC.chatCancel, chat.cancel)
   handle(IPC.chatClear, chat.clear)
   handle(IPC.chatSchedules, chat.schedules)

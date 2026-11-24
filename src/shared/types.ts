@@ -470,6 +470,8 @@ export interface ChatActivity {
 /** One saved conversation per project; assistant messages also identify a turn. */
 export interface ChatMessage extends ChatAgentMessageFields {
   id: string
+  /** Files attached to a user message; always empty for assistant messages. */
+  attachments: TaskAttachment[]
   projectId: string
   sequence: number
   role: 'user' | 'assistant'

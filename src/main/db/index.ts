@@ -39,7 +39,7 @@ export function initDb(userDataDir: string): DB {
     source: "TEXT NOT NULL DEFAULT 'user'", schedule_id: 'TEXT', approval_id: 'TEXT',
     mode: "TEXT NOT NULL DEFAULT 'consult'", actions: "TEXT NOT NULL DEFAULT '[]'",
     changes: "TEXT NOT NULL DEFAULT '[]'", changes_truncated: 'INTEGER NOT NULL DEFAULT 0',
-    checkpoints: "TEXT NOT NULL DEFAULT '[]'", undone_at: 'INTEGER'
+    checkpoints: "TEXT NOT NULL DEFAULT '[]'", undone_at: 'INTEGER', attachments: "TEXT NOT NULL DEFAULT '[]'"
   })) {
     if (!chatCols.some((c) => c.name === name)) sqlite.exec(`ALTER TABLE chat_messages ADD COLUMN ${name} ${type}`)
   }
