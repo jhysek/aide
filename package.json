@@ -20,6 +20,7 @@
     "libsodium-wrappers-sumo": "0.7.15",
     "node-pty": "^1.1.0",
     "qrcode": "1.5.4",
+    "tar": "^7.5.23",
     "ws": "8.18.3",
     "zod": "4.3.6"
   },

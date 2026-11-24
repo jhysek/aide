@@ -45,6 +45,13 @@ const api: AideApi = {
     rename: invoke(IPC.subscriptionsRename) as AideApi['subscriptions']['rename'],
     onChanged: subscribe(IPC.evSubscriptionsChanged)
   },
+  backup: {
+    create: invoke(IPC.backupCreate) as AideApi['backup']['create'],
+    pickRestore: invoke(IPC.backupPickRestore) as AideApi['backup']['pickRestore'],
+    applyRestore: invoke(IPC.backupApplyRestore) as AideApi['backup']['applyRestore'],
+    cancelRestore: invoke(IPC.backupCancelRestore) as AideApi['backup']['cancelRestore'],
+    dataPath: invoke(IPC.backupDataPath) as AideApi['backup']['dataPath']
+  },
   workers: {
     get: invoke(IPC.workersGet) as AideApi['workers']['get'],
     set: invoke(IPC.workersSet) as AideApi['workers']['set'],

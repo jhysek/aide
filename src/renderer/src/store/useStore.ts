@@ -36,7 +36,7 @@ export interface PendingMove {
   reason: 'running' | 'unapplied'
 }
 
-export type GlobalSettingsTab = 'subscriptions' | 'workers' | 'openrouter' | 'remote' | 'mcp'
+export type GlobalSettingsTab = 'subscriptions' | 'workers' | 'openrouter' | 'remote' | 'mcp' | 'backup'
 export type ProjectTab = 'tasks' | 'repos' | 'chat' | 'documents'
 
 interface State {

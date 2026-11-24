@@ -5,7 +5,10 @@ import { listModels } from '../agents/registry'
 import { listServerViews, saveServer, deleteServer, setSecret } from '../mcp/registry'
 import { getMcpOAuth } from '../mcp/oauth'
 import { testConnection } from '../mcp/test'
-import { BrowserWindow, dialog, ipcMain } from 'electron'
+import { existsSync } from 'node:fs'
+import { basename, join } from 'node:path'
+import { app, BrowserWindow, dialog, ipcMain } from 'electron'
+import { backupPath, cancelRestore, createBackup, defaultBackupName, inspectAndStage, requestRestore } from '../backup'
 import { IPC } from '@shared/api'
 import { projects, createFromPath } from '../services/projects'
 import { repos } from '../services/repos'
@@ -52,6 +55,49 @@ export function registerIpc(): void {
       if (!win.isDestroyed()) win.webContents.send(IPC.evSubscriptionsChanged)
     }
   })
+  handle(IPC.backupCreate, async () => {
+    const win = BrowserWindow.getFocusedWindow()
+    const options: Electron.SaveDialogOptions = {
+      title: 'Save aIDE backup',
+      defaultPath: join(app.getPath('documents'), defaultBackupName()),
+      filters: [{ name: 'aIDE backup', extensions: ['gz', 'tgz'] }],
+      properties: ['createDirectory', 'showOverwriteConfirmation']
+    }
+    const res = win ? await dialog.showSaveDialog(win, options) : await dialog.showSaveDialog(options)
+    if (res.canceled || !res.filePath) return null
+    const dest = backupPath(res.filePath)
+    // The dialog only confirmed overwriting the name it returned; ask again for the normalized one.
+    if (dest !== res.filePath && existsSync(dest)) {
+      const confirm: Electron.MessageBoxOptions = {
+        type: 'warning',
+        buttons: ['Replace', 'Cancel'],
+        defaultId: 1,
+        cancelId: 1,
+        message: `"${basename(dest)}" already exists. Replace it?`,
+        detail: 'The existing backup file will be overwritten.'
+      }
+      const answer = win ? await dialog.showMessageBox(win, confirm) : await dialog.showMessageBox(confirm)
+      if (answer.response !== 0) return null
+    }
+    return createBackup(dest)
+  })
+  handle(IPC.backupPickRestore, async () => {
+    const win = BrowserWindow.getFocusedWindow()
+    const options: Electron.OpenDialogOptions = {
+      title: 'Restore aIDE backup',
+      properties: ['openFile'],
+      filters: [{ name: 'aIDE backup', extensions: ['gz', 'tgz'] }]
+    }
+    const res = win ? await dialog.showOpenDialog(win, options) : await dialog.showOpenDialog(options)
+    return res.canceled || !res.filePaths[0] ? null : inspectAndStage(res.filePaths[0])
+  })
+  handle(IPC.backupApplyRestore, (stagingId: string) => {
+    requestRestore(stagingId)
+    // Reply first; the before-quit handler stops agents, terminals and chats, then the swap runs at startup.
+    setImmediate(() => { app.relaunch(); app.quit() })
+  })
+  handle(IPC.backupCancelRestore, (stagingId: string) => cancelRestore(stagingId))
+  handle(IPC.backupDataPath, () => app.getPath('userData'))
   handle(IPC.workersGet, getGlobalWorkers)
   handle(IPC.workersSet, setGlobalWorkers)
   onWorkersChanged((workers) => {

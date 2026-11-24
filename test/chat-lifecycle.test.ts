@@ -7,13 +7,14 @@ const lifecycle = vi.hoisted(() => {
     shells: new Promise<void>((resolve) => { shellsDone = resolve }), finishShells: () => shellsDone(),
     gateway: new Promise<void>((resolve) => { gatewayDone = resolve }), finishGateway: () => gatewayDone(),
     on: vi.fn(), quit: vi.fn(), stopOperations: vi.fn(), stopScheduler: vi.fn(), startScheduler: vi.fn(),
-    recoverMessages: vi.fn(), recoverPlans: vi.fn(), cancelShells: vi.fn(), cancelChats: vi.fn(), cancelTasks: vi.fn()
+    recoverMessages: vi.fn(), recoverPlans: vi.fn(), cancelShells: vi.fn(), cancelChats: vi.fn(), cancelTasks: vi.fn(),
+    applyRestore: vi.fn(), initDb: vi.fn()
   }
 })
 
 vi.mock('electron', () => ({
   app: { setName: vi.fn(), setPath: vi.fn(), getPath: () => '/tmp/aide-lifecycle-test', commandLine: { appendSwitch: vi.fn() },
-    whenReady: () => Promise.resolve(), on: lifecycle.on, quit: lifecycle.quit },
+    getVersion: () => '0.0.0', whenReady: () => Promise.resolve(), on: lifecycle.on, quit: lifecycle.quit },
   BrowserWindow: class {
     static getAllWindows() { return [] }
     webContents = { setWindowOpenHandler: vi.fn() }
@@ -32,7 +33,8 @@ vi.mock('../src/main/mcp/registry', () => ({ configureMcpStorage: vi.fn() }))
 vi.mock('../src/main/mcp/oauth', () => ({ configureMcpOAuth: vi.fn(), getMcpOAuth: () => ({ cancelAll: vi.fn() }) }))
 vi.mock('../src/main/attachments', () => ({ initAttachments: vi.fn() }))
 vi.mock('../src/main/subscriptions/store', () => ({ configureSubscriptions: vi.fn() }))
-vi.mock('../src/main/db', () => ({ initDb: vi.fn() }))
+vi.mock('../src/main/db', () => ({ initDb: lifecycle.initDb, getDb: vi.fn() }))
+vi.mock('../src/main/backup', () => ({ applyPendingRestore: lifecycle.applyRestore, sweepBackupLeftovers: vi.fn(), configureBackup: vi.fn() }))
 vi.mock('../src/main/env', () => ({ loadShellPath: vi.fn() }))
 vi.mock('../src/main/ipc', () => ({ registerIpc: vi.fn() }))
 vi.mock('../src/main/repo', () => ({ recoverStaleChatTurns: lifecycle.recoverMessages, recoverStaleRuns: vi.fn() }))
@@ -59,6 +61,8 @@ it('recovers plan statuses before scheduling and defers quit until shell cleanup
   vi.useFakeTimers()
   await import('../src/main/index')
   await vi.waitFor(() => expect(lifecycle.startScheduler).toHaveBeenCalledOnce())
+  // A pending backup restore is swapped in before the database is opened.
+  expect(lifecycle.applyRestore.mock.invocationCallOrder[0]).toBeLessThan(lifecycle.initDb.mock.invocationCallOrder[0])
   expect(lifecycle.recoverMessages.mock.invocationCallOrder[0]).toBeLessThan(lifecycle.recoverPlans.mock.invocationCallOrder[0])
   expect(lifecycle.recoverPlans.mock.invocationCallOrder[0]).toBeLessThan(lifecycle.startScheduler.mock.invocationCallOrder[0])
   const quit = lifecycle.on.mock.calls.find(([name]) => name === 'before-quit')![1]

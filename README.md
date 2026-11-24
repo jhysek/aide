@@ -71,6 +71,22 @@ revocable loopback credential; real OpenRouter keys stay in the main process.
 Tests mock all OpenRouter HTTP traffic. `AIDE_CODEX_SMOKE=1 pnpm test` additionally drives the
 installed Codex CLI through the adapter and gateway against a mocked upstream (no paid calls).
 
+## Backup and restore
+
+**Settings → Backup & restore** saves the app data to one `aide-backup-YYYYMMDD-HHmm.tar.gz` file
+(mode 0600, because it contains credentials). The file holds `manifest.json`, a consistent snapshot
+of `aide.db` made with SQLite's online backup API, `attachments/`, `subscriptions/` and
+`remote-identity.enc`. Chat undo checkpoints, codex overlays and Chromium caches are left out.
+
+To restore, aIDE extracts the archive into `<userData>/.restore-staging-*` and validates it. It
+rejects path traversal, absolute paths, links and special files, unknown items, a bad manifest and a
+database that fails `integrity_check`. You then see a summary to confirm. Confirming restarts aIDE.
+At startup, before the database opens, the current data moves to `<userData>/pre-restore-<time>/`
+(aIDE keeps only the newest one) and the staged data takes its place. If that swap fails, aIDE moves
+the original data back. On another computer the relay identity can't be decrypted, so it's dropped
+and paired devices are removed. Absolute attachment and subscription paths are rewritten to the new
+data folder.
+
 ## App icon
 
 `resources/icon.svg` is the source of truth. `pnpm icons` regenerates everything else from it:

@@ -32,6 +32,7 @@ export interface AideApi {
   remoteAccess: import('./remoteAccess').RemoteAccessApi
   mcp: import('./mcp').McpApi
   subscriptions: import('./subscriptions').SubscriptionsApi
+  backup: import('./backup').BackupApi
   workers: {
     get(): Promise<AgentConfig[]>
     set(workers: AgentConfig[]): Promise<AgentConfig[]>
@@ -178,6 +179,11 @@ export const IPC = {
   subscriptionsSetActive: 'subscriptions:setActive',
   subscriptionsRename: 'subscriptions:rename',
   evSubscriptionsChanged: 'subscriptions:changed',
+  backupCreate: 'backup:create',
+  backupPickRestore: 'backup:pickRestore',
+  backupApplyRestore: 'backup:applyRestore',
+  backupCancelRestore: 'backup:cancelRestore',
+  backupDataPath: 'backup:dataPath',
   workersGet: 'workers:get',
   workersSet: 'workers:set',
   evWorkersChanged: 'workers:changed',

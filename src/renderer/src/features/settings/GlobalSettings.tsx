@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { Bot, KeyRound, Plug, Settings, Settings2, Smartphone, X, type LucideIcon } from 'lucide-react'
+import { Bot, DatabaseBackup, KeyRound, Plug, Settings, Settings2, Smartphone, X, type LucideIcon } from 'lucide-react'
 import { Button } from '@/components/ui'
 import { cn } from '@/lib/cn'
 import { useStore, type GlobalSettingsTab } from '@/store/useStore'
@@ -8,6 +8,7 @@ import { RemoteAccessSettingsPanel } from '@/features/projects/RemoteAccessSetti
 import { McpSettingsPanel } from '@/features/projects/McpSettings'
 import { SubscriptionsSettingsPanel } from './SubscriptionsSettings'
 import { WorkersSettingsPanel } from './WorkersSettings'
+import { BackupSettingsPanel } from './BackupSettings'
 import { SHOW_MCP_SETTINGS } from '@/lib/features'
 
 const allTabs: { id: GlobalSettingsTab; label: string; icon: LucideIcon; Panel: () => React.JSX.Element }[] = [
@@ -15,7 +16,8 @@ const allTabs: { id: GlobalSettingsTab; label: string; icon: LucideIcon; Panel: 
   { id: 'workers', label: 'Models & tiers', icon: Bot, Panel: WorkersSettingsPanel },
   { id: 'openrouter', label: 'OpenRouter & spending', icon: Settings2, Panel: OpenRouterSettingsPanel },
   { id: 'remote', label: 'Remote access', icon: Smartphone, Panel: RemoteAccessSettingsPanel },
-  { id: 'mcp', label: 'MCP servers', icon: Plug, Panel: McpSettingsPanel }
+  { id: 'mcp', label: 'MCP servers', icon: Plug, Panel: McpSettingsPanel },
+  { id: 'backup', label: 'Backup & restore', icon: DatabaseBackup, Panel: BackupSettingsPanel }
 ]
 const tabs = allTabs.filter((t) => t.id !== 'mcp' || SHOW_MCP_SETTINGS)
 

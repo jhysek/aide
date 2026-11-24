@@ -8,7 +8,8 @@ import { configureMcpOAuth, getMcpOAuth } from './mcp/oauth'
 import { app, BrowserWindow, safeStorage, shell } from 'electron'
 import { initAttachments } from './attachments'
 import { configureSubscriptions } from './subscriptions/store'
-import { initDb } from './db'
+import { getDb, initDb } from './db'
+import { applyPendingRestore, configureBackup, sweepBackupLeftovers } from './backup'
 import { loadShellPath } from './env'
 import { registerIpc } from './ipc'
 import { recoverStaleChatTurns, recoverStaleRuns } from './repo'
@@ -71,7 +72,23 @@ if (process.env.AIDE_DEBUG_PORT) app.commandLine.appendSwitch('remote-debugging-
 app.whenReady().then(async () => {
   if (process.platform === 'darwin') app.dock?.setIcon(iconPath)
   loadShellPath()
+  // A confirmed restore swaps the staged backup in before the database is opened.
+  applyPendingRestore(app.getPath('userData'))
+  sweepBackupLeftovers(app.getPath('userData'))
   initDb(app.getPath('userData'))
+  configureBackup({
+    userDataDir: app.getPath('userData'),
+    appVersion: app.getVersion(),
+    client: () => getDb().$client,
+    // Same guard as the relay IdentityStore: no keychain, or Linux's plaintext backend, means the
+    // restored identity can't be trusted on this machine.
+    decrypt: (data) => {
+      if (!safeStorage.isEncryptionAvailable() || (process.platform === 'linux' && safeStorage.getSelectedStorageBackend() === 'basic_text')) {
+        throw Error('secure_storage_unavailable')
+      }
+      return safeStorage.decryptString(data)
+    }
+  })
   configureMcpStorage({
     isEncryptionAvailable: () => safeStorage.isEncryptionAvailable(),
     ...(process.platform === 'linux' ? { getSelectedStorageBackend: () => safeStorage.getSelectedStorageBackend() } : {}),
