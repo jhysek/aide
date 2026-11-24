@@ -8,16 +8,20 @@ import { nextEventSeq, touchDevice } from './store'
 import type { AppMessage } from './vendor/protocol'
 import type { DesktopRelayClient } from './vendor/client'
 import { discardRemoteTerminalOutput } from '../terminal'
+import { remoteError } from '../errors'
+import { UploadInbox } from './uploads'
 
 export type BridgeClient = Pick<DesktopRelayClient, 'on' | 'sendApp' | 'sendTransfer' | 'hasSession'>
 export class RemoteBridge {
   private subscriptions = new Map<string, () => void>()
   private disposers: (() => void)[]
   private stopped = false
+  private uploads = new UploadInbox()
   constructor(private client: BridgeClient, private relayUrl: string, private changed: () => void, private execute = dispatch) {
     this.disposers = [
       client.on('session', (id) => { try { this.session(id) } catch { this.drop(id) } }),
       client.on('message', ({ from, message }) => { void this.message(from, message).catch(() => {}) }),
+      client.on('transfer', ({ from, mime, data }) => { if (this.allowed(from)) this.uploads.accept(from, mime, data) }),
       client.on('disconnected', () => this.disconnect())
     ]
   }
@@ -50,7 +54,13 @@ export class RemoteBridge {
       if (message.kind === 'resume') {
         await this.event(from, 'desktop.status', desktopStatus(requireDevice(from, 'read')))
       } else if (message.kind === 'command') {
-        const result = await this.execute({ deviceId: from, requestId: message.requestId, commandId: message.requestId, op: message.method, params: message.params })
+        let params: unknown
+        try { params = await this.uploads.resolveParams(from, message.params) } catch (error) {
+          if (this.allowed(from)) await this.response(from, message.requestId, { ok: false, error: remoteError(error) })
+          return
+        }
+        if (!this.allowed(from)) return
+        const result = await this.execute({ deviceId: from, requestId: message.requestId, commandId: message.requestId, op: message.method, params })
         if (this.allowed(from)) await this.response(from, message.requestId, result)
       }
     } catch { /* A phone retries its durable requestId after a failed send. */ }
@@ -66,9 +76,10 @@ export class RemoteBridge {
     } else result = JSON.parse(bytes.toString())
     if (this.allowed(to)) await this.client.sendApp(to, { kind: 'response', requestId, result } as AppMessage)
   }
-  drop(id: string): void { this.subscriptions.get(id)?.(); this.subscriptions.delete(id); discardRemoteTerminalOutput(id) }
+  drop(id: string): void { this.subscriptions.get(id)?.(); this.subscriptions.delete(id); discardRemoteTerminalOutput(id); this.uploads.clear(id) }
   disconnect(): void {
     discardRemoteTerminalOutput()
+    this.uploads.clear()
     for (const id of this.subscriptions.keys()) this.drop(id)
     try { this.changed() } catch { /* Isolated UI callback. */ }
   }

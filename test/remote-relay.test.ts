@@ -2,7 +2,7 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vite
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
-import { createCipheriv, createDecipheriv } from 'node:crypto'
+import { createCipheriv, createDecipheriv, createHash } from 'node:crypto'
 import { eq } from 'drizzle-orm'
 import type { RemoteResponse } from '../src/shared/remote'
 
@@ -22,6 +22,7 @@ import { IdentityStore, type SecureStorage } from '../src/main/remote/relay/iden
 import { PairingClient } from '../src/main/remote/relay/pairing'
 import { RemoteAccess } from '../src/main/remote/relay/connection'
 import { RemoteBridge } from '../src/main/remote/relay/bridge'
+import { UploadInbox } from '../src/main/remote/relay/uploads'
 import { PushQueue, RemotePush } from '../src/main/remote/relay/push'
 import { cleanStalePins, completePin, localRevoke, persistPin, nextEventSeq } from '../src/main/remote/relay/store'
 import { createCrypto, parsePairingQr, PairingInitiator, type CryptoSuite, type Identity } from '../src/main/remote/relay/vendor/crypto'
@@ -59,6 +60,7 @@ class FakeClient extends PairingClient {
   override stop() { super.stop(); this.online = false; this.sessions.clear(); this.emit('disconnected', 1000) }
   override hasSession(id: string) { return this.sessions.has(id) }
   override async sendApp(to: string, message: AppMessage) { this.messages.push({ to, message }) }
+  transfer(from: string, mime: string, data: Uint8Array) { this.emit('transfer', { from, transferId: crypto.randomId(), mime, data }) }
   override async sendTransfer(to: string, data: Uint8Array) { this.transfers.push({ to, data }) }
   override async request(input: Record<string, unknown>): Promise<ServerMessage> {
     this.requests.push(input)
@@ -455,4 +457,189 @@ it('pairs two phones over actual E2E sessions, reconnects after restart, execute
   expect(await second.c.command(desktop.deviceId, 'tasks.list', { projectId: project.id })).toMatchObject({ ok: true, result: [{ id: task.id }] })
   expect(repo.listTasks(project.id)).toHaveLength(1)
   expect(logs.flatMap((s) => s.mock.calls)).toEqual([])
+})
+
+describe('phone image uploads', () => {
+  const sha = (b: Uint8Array) => createHash('sha256').update(b).digest('base64url')
+  const png = new Uint8Array([137, 80, 78, 71, 1, 2, 3])
+  const cmd = (images: unknown, method = 'tasks.create') => ({ kind: 'command' as const, requestId: crypto.randomId(), method, params: { prompt: 'x', images } })
+  const ref = (b: Uint8Array, size = b.length) => [{ name: 'a.png', mimeType: 'image/png', upload: { sha256: sha(b), size } }]
+  const setup = () => {
+    paired(phone); const c = client(); const execute = vi.fn(async () => ({ ok: true as const, result: 1 }))
+    const b = bridge(c, execute); c.session(phone.deviceId)
+    const reply = (id: string) => c.messages.find((m) => m.message.kind === 'response' && (m.message as { requestId: string }).requestId === id)?.message as { result: RemoteResponse } | undefined
+    return { c, b, execute, reply }
+  }
+  it('replaces upload refs with bytes, without mutating input', async () => {
+    const { c, execute } = setup(); const m = cmd(ref(png)); const before = JSON.stringify(m.params)
+    c.transfer(phone.deviceId, 'image/png', png); c.message(phone.deviceId, m); await tick()
+    const params = (execute.mock.calls[0] as unknown as [{ params: { images: Record<string, unknown>[] } }])[0].params
+    expect(params.images[0]).toEqual({ name: 'a.png', mimeType: 'image/png', data: png })
+    expect(params.images[0].data).toBeInstanceOf(Uint8Array); expect('upload' in params.images[0]).toBe(false)
+    expect(JSON.stringify(m.params)).toBe(before)
+  })
+  it('waits for a late transfer', async () => {
+    const { c, execute } = setup()
+    c.message(phone.deviceId, cmd(ref(png))); await tick(); expect(execute).not.toHaveBeenCalled()
+    c.transfer(phone.deviceId, 'image/png', png); await tick(); expect(execute).toHaveBeenCalledOnce()
+  })
+  it('answers upload_missing after 30s', async () => {
+    const { c, execute, reply } = setup(); vi.useFakeTimers(); const m = cmd(ref(png))
+    c.message(phone.deviceId, m); await vi.advanceTimersByTimeAsync(30_001); vi.useRealTimers(); await tick()
+    expect(execute).not.toHaveBeenCalled()
+    expect(reply(m.requestId)?.result).toMatchObject({ ok: false, error: { code: 'upload_missing', message: 'Attachment upload did not arrive. Try again.' } })
+  })
+  it('rejects size mismatch and bad refs as invalid_request', async () => {
+    const { c, execute, reply } = setup(); c.transfer(phone.deviceId, 'image/png', png)
+    const a = cmd(ref(png, png.length + 1)), b = cmd([{ name: 'a', mimeType: 'image/png', upload: { sha256: 'short', size: 1 } }])
+    c.message(phone.deviceId, a); c.message(phone.deviceId, b); await tick()
+    expect(reply(a.requestId)?.result).toMatchObject({ error: { code: 'invalid_request' } })
+    expect(reply(b.requestId)?.result).toMatchObject({ error: { code: 'invalid_request' } }); expect(execute).not.toHaveBeenCalled()
+  })
+  it('ignores non-image and oversize transfers', async () => {
+    const { c, execute, reply } = setup(); vi.useFakeTimers()
+    const big = new Uint8Array(10 * 1024 * 1024 + 1), pdf = new Uint8Array([1, 2])
+    c.transfer(phone.deviceId, 'image/png', big); c.transfer(phone.deviceId, 'application/pdf', pdf)
+    const a = cmd(ref(pdf)), b = cmd([{ name: 'a', mimeType: 'image/png', upload: { sha256: sha(big), size: 1 } }])
+    c.message(phone.deviceId, a); c.message(phone.deviceId, b); await vi.advanceTimersByTimeAsync(30_001); vi.useRealTimers(); await tick()
+    expect(reply(a.requestId)?.result).toMatchObject({ error: { code: 'upload_missing' } })
+    expect(reply(b.requestId)?.result).toMatchObject({ error: { code: 'upload_missing' } }); expect(execute).not.toHaveBeenCalled()
+  })
+  it('ignores transfers from unpaired and revoked devices', async () => {
+    const { c, execute, reply } = setup()
+    // Unpaired device sends transfer, then gets paired without c.session() (no drop()).
+    c.transfer(phone2.deviceId, 'image/png', png)
+    paired(phone2)
+    vi.useFakeTimers()
+    const a = cmd(ref(png)); c.message(phone2.deviceId, a)
+    await vi.advanceTimersByTimeAsync(30_001); vi.useRealTimers(); await tick()
+    expect(reply(a.requestId)?.result).toMatchObject({ ok: false, error: { code: 'upload_missing' } })
+    // Revoked device sends transfer, then gets re-allowed without c.session().
+    const png2 = new Uint8Array([137, 80, 78, 71, 4, 5, 6])
+    localRevoke(phone2.deviceId)
+    c.transfer(phone2.deviceId, 'image/png', png2)
+    getDb().update(schema.remoteDevices).set({ revokedAt: null }).where(eq(schema.remoteDevices.id, phone2.deviceId)).run()
+    vi.useFakeTimers()
+    const b = cmd(ref(png2)); c.message(phone2.deviceId, b)
+    await vi.advanceTimersByTimeAsync(30_001); vi.useRealTimers(); await tick()
+    expect(reply(b.requestId)?.result).toMatchObject({ ok: false, error: { code: 'upload_missing' } })
+    expect(execute).not.toHaveBeenCalled()
+  })
+  it('reuses an upload on retry and clears stored uploads on disconnect', async () => {
+    const { c, execute, reply } = setup(); paired(phone2)
+    c.transfer(phone.deviceId, 'image/png', png); c.transfer(phone2.deviceId, 'image/png', png)
+    const m = cmd(ref(png)); c.message(phone.deviceId, m); await tick(); c.message(phone.deviceId, m); await tick()
+    expect(execute).toHaveBeenCalledTimes(2)
+    // Disconnect clears uploads without calling c.session() (including phone2 which has no subscription).
+    c.disconnected(1006); vi.useFakeTimers()
+    const after1 = cmd(ref(png)), after2 = cmd(ref(png))
+    c.message(phone.deviceId, after1); c.message(phone2.deviceId, after2)
+    await vi.advanceTimersByTimeAsync(30_001); vi.useRealTimers(); await tick()
+    expect(reply(after1.requestId)?.result).toMatchObject({ ok: false, error: { code: 'upload_missing' } })
+    expect(reply(after2.requestId)?.result).toMatchObject({ ok: false, error: { code: 'upload_missing' } })
+    expect(execute).toHaveBeenCalledTimes(2)
+  })
+  it('rejects pending waiters on disconnect', async () => {
+    const { c, reply } = setup(); const m = cmd(ref(png)); c.message(phone.deviceId, m); await tick()
+    expect(reply(m.requestId)).toBeUndefined(); c.disconnected(1006); await tick(); expect(reply(m.requestId)?.result).toMatchObject({ error: { code: 'upload_missing' } })
+  })
+  it('clears pending waiters on stop and skips execution when stopped or revoked mid-resolution', async () => {
+    const { c, b, execute, reply } = setup(); vi.useFakeTimers()
+    const m = cmd(ref(png)); c.message(phone.deviceId, m)
+    expect(vi.getTimerCount()).toBe(1)
+    b.stop()
+    expect(vi.getTimerCount()).toBe(0)
+    c.transfer(phone.deviceId, 'image/png', png); await vi.advanceTimersByTimeAsync(30_001); vi.useRealTimers(); await tick()
+    expect(execute).not.toHaveBeenCalled(); expect(reply(m.requestId)).toBeUndefined()
+    // Stale-dispatch guard when stop() or revocation races with a resolving transfer microtask.
+    const c2 = client(), exec2 = vi.fn(async () => ({ ok: true as const, result: 1 })), b2 = bridge(c2, exec2); c2.session(phone.deviceId)
+    c2.message(phone.deviceId, cmd(ref(png))); await tick()
+    c2.transfer(phone.deviceId, 'image/png', png); b2.stop(); await tick()
+    expect(exec2).not.toHaveBeenCalled(); expect(c2.messages.filter((r) => r.message.kind === 'response')).toEqual([])
+  })
+  it('returns invalid_request for sibling size mismatch and does not leak waiters past MAX_WAITERS', async () => {
+    const { c, execute, reply } = setup()
+    const stored = new Uint8Array([9, 8, 7]), missingA = new Uint8Array([4, 5, 6]), lateBad = new Uint8Array([1, 1, 1]), lateGood = new Uint8Array([2, 2, 2])
+    c.transfer(phone.deviceId, 'image/png', stored)
+    for (let i = 0; i < 11; i++) {
+      const badSize = cmd([...ref(missingA), ...ref(stored, stored.length + 1)])
+      c.message(phone.deviceId, badSize); await tick()
+      expect(reply(badSize.requestId)?.result).toMatchObject({ ok: false, error: { code: 'invalid_request' } })
+      const badSha = cmd([...ref(missingA), { name: 'b', mimeType: 'image/png', upload: { sha256: 'bad', size: 1 } }])
+      c.message(phone.deviceId, badSha); await tick()
+      expect(reply(badSha.requestId)?.result).toMatchObject({ ok: false, error: { code: 'invalid_request' } })
+    }
+    // Async sibling cancellation: earlier image waiting, later sibling arrives late with wrong size.
+    const asyncBad = cmd([...ref(missingA), ...ref(lateBad, lateBad.length + 1)])
+    c.message(phone.deviceId, asyncBad); await tick()
+    c.transfer(phone.deviceId, 'image/png', lateBad); await tick()
+    expect(reply(asyncBad.requestId)?.result).toMatchObject({ ok: false, error: { code: 'invalid_request' } })
+    // Subsequent late-arrival command still succeeds with no exhausted waiter slots.
+    const late = cmd([...ref(png), ...ref(lateGood)])
+    c.message(phone.deviceId, late); await tick(); expect(execute).not.toHaveBeenCalled()
+    c.transfer(phone.deviceId, 'image/png', png); c.transfer(phone.deviceId, 'image/png', lateGood); await tick()
+    expect(execute).toHaveBeenCalledOnce()
+    expect(reply(late.requestId)?.result).toEqual({ ok: true, result: 1 })
+  })
+  it('scopes uploads per device and clears them on drop', async () => {
+    paired(phone); paired(phone2); const c = client(); const execute = vi.fn(async () => ({ ok: true as const, result: 1 }))
+    const b = bridge(c, execute); c.session(phone.deviceId); c.session(phone2.deviceId)
+    c.transfer(phone.deviceId, 'image/png', png); vi.useFakeTimers()
+    const other = cmd(ref(png)); c.message(phone2.deviceId, other); await vi.advanceTimersByTimeAsync(30_001); vi.useRealTimers(); await tick()
+    expect(execute).not.toHaveBeenCalled()
+    b.drop(phone.deviceId); vi.useFakeTimers(); c.message(phone.deviceId, cmd(ref(png))); await vi.advanceTimersByTimeAsync(30_001); vi.useRealTimers(); await tick()
+    expect(execute).not.toHaveBeenCalled()
+  })
+  it('passes commands without uploads unchanged', async () => {
+    const { c, execute } = setup(); const m = { kind: 'command' as const, requestId: crypto.randomId(), method: 'tasks.create', params: { prompt: 'x', images: [{ name: 'a', mimeType: 'image/png', data: png }] } }
+    c.message(phone.deviceId, m); await tick()
+    expect((execute.mock.calls[0] as unknown as [{ params: unknown }])[0].params).toBe(m.params)
+  })
+})
+
+describe('UploadInbox limits', () => {
+  const sha = (b: Uint8Array) => createHash('sha256').update(b).digest('base64url')
+  const img = (n: number, size = 4) => { const b = new Uint8Array(size); new DataView(b.buffer).setUint32(0, n); return b }
+  it('expires entries after 5 minutes', async () => {
+    let t = 0; const inbox = new UploadInbox(() => t), b = img(1)
+    inbox.accept('d', 'image/png', b); t = 4 * 60_000; await expect(inbox.take('d', sha(b), 4, 10)).resolves.toEqual(b)
+    t = 5 * 60_000 + 1; await expect(inbox.take('d', sha(b), 4, 10)).rejects.toMatchObject({ code: 'upload_missing' })
+  })
+  it('evicts oldest beyond 20 entries per device', async () => {
+    const inbox = new UploadInbox(); for (let i = 0; i < 21; i++) inbox.accept('d', 'image/png', img(i))
+    await expect(inbox.take('d', sha(img(0)), 4, 10)).rejects.toMatchObject({ code: 'upload_missing' })
+    await expect(inbox.take('d', sha(img(1)), 4, 10)).resolves.toBeDefined()
+    await expect(inbox.take('d', sha(img(20)), 4, 10)).resolves.toBeDefined()
+  })
+  it('evicts oldest beyond 60 MB per device', async () => {
+    const inbox = new UploadInbox(), mb = 10 * 1024 * 1024
+    for (let i = 0; i < 7; i++) inbox.accept('d', 'image/png', img(i, mb))
+    await expect(inbox.take('d', sha(img(0, mb)), mb, 10)).rejects.toMatchObject({ code: 'upload_missing' })
+    await expect(inbox.take('d', sha(img(6, mb)), mb, 10)).resolves.toBeDefined()
+  })
+  it('caps pending waiters at 10 per device and clear rejects them across devices', async () => {
+    const inbox = new UploadInbox(), pending = Array.from({ length: 10 }, (_, i) => inbox.take('d', sha(img(i)), 4, 60_000).catch((e) => e))
+    await expect(inbox.take('d', sha(img(99)), 4, 60_000)).rejects.toMatchObject({ code: 'upload_missing' })
+    inbox.clear('d'); expect((await Promise.all(pending)).every((e) => e.code === 'upload_missing')).toBe(true)
+    inbox.accept('a', 'image/png', img(1)); inbox.accept('b', 'image/png', img(2))
+    const waitB = inbox.take('b', sha(img(3)), 4, 60_000).catch((e) => e)
+    inbox.clear()
+    expect((await waitB).code).toBe('upload_missing')
+    await expect(inbox.take('a', sha(img(1)), 4, 10)).rejects.toMatchObject({ code: 'upload_missing' })
+    await expect(inbox.take('b', sha(img(2)), 4, 10)).rejects.toMatchObject({ code: 'upload_missing' })
+  })
+  it('cancels sibling waiter timers without masking size-mismatch invalid_request', async () => {
+    vi.useFakeTimers()
+    const inbox = new UploadInbox(), missing = img(1), lateBad = img(2)
+    const p = inbox.resolveParams('d', {
+      images: [
+        { name: 'a.png', mimeType: 'image/png', upload: { sha256: sha(missing), size: 4 } },
+        { name: 'b.png', mimeType: 'image/png', upload: { sha256: sha(lateBad), size: 9 } }
+      ]
+    })
+    expect(vi.getTimerCount()).toBe(2)
+    inbox.accept('d', 'image/png', lateBad)
+    await expect(p).rejects.toMatchObject({ code: 'invalid_request' })
+    expect(vi.getTimerCount()).toBe(0)
+  })
 })
