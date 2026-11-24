@@ -18,6 +18,7 @@ import type { AgentGuardSpec, LaunchProfile } from '../agents/types'
 import { checkGuardPath, checkGuardTool, GUARD_INPUT_LIMIT, validateGuardContext } from '../agentGuard/paths'
 import { agentEnv } from '../env'
 import { canonicalPath } from '../git/paths'
+import { withProjectRuby } from '../toolchain/ruby'
 import type { OpenRouterFunctionTool } from './mcpClient'
 import { isOpenRouterSandboxAvailable, runSandboxedBash, spawnShellBounded } from './sandbox'
 import { SandboxProxy } from './sandboxProxy'
@@ -620,7 +621,7 @@ export class BuiltinToolSuite {
       executable: '/bin/sh',
       args: ['-c', args.command],
       cwd: this.canonicalCwd,
-      env: agentEnv(),
+      env: withProjectRuby(this.canonicalCwd, agentEnv()).env,
       timeoutSec,
       signal,
       outputLimit: MAX_TOOL_OUTPUT_BYTES

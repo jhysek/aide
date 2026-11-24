@@ -5,6 +5,7 @@ import { isAbsolute, join, relative, resolve } from 'node:path'
 import { terminalEnv } from '../env'
 import { git } from '../git/worktrees'
 import { projectShellCommand } from '../chat/shell'
+import { withProjectRuby, type ResolvedRuby } from '../toolchain/ruby'
 
 export interface VerifyCommandResult {
   command: string
@@ -243,6 +244,7 @@ export async function runVerifyCommands(opts: {
   commands: VerifyCommand[]
   signal?: AbortSignal
   onProgress?: (command: string) => void
+  onToolchain?: (info: { ruby?: ResolvedRuby; note?: string }) => void
   /** Override only for runner tests. */
   timeoutMs?: number
   /** Guarded tasks may write only their worktree and cannot delegate over network/IPC. */
@@ -251,6 +253,8 @@ export async function runVerifyCommands(opts: {
   const cleanup = await hygieneSnapshot(opts.cwd)
   const results: VerifyCommandResult[] = []
   const excerptLimit = Math.min(3000, Math.floor(8000 / Math.max(1, opts.commands.length)))
+  const toolchain = withProjectRuby(opts.cwd, { ...terminalEnv(), CI: '1' })
+  if (toolchain.ruby || toolchain.note) opts.onToolchain?.({ ruby: toolchain.ruby, note: toolchain.note })
   try {
     for (const spec of opts.commands) {
       opts.signal?.throwIfAborted()
@@ -264,7 +268,7 @@ export async function runVerifyCommands(opts: {
         : { cwd: opts.cwd, executable: process.env.SHELL || '/bin/zsh', args: ['-c', spec.command] }
       const result = await new Promise<VerifyCommandResult>((resolve) => {
         const child = spawn(launch.executable, launch.args, {
-          cwd: launch.cwd, env: { ...terminalEnv(), CI: '1' }, detached: true, stdio: ['ignore', 'pipe', 'pipe']
+          cwd: launch.cwd, env: toolchain.env, detached: true, stdio: ['ignore', 'pipe', 'pipe']
         })
         let output = Buffer.alloc(0)
         let timedOut = false

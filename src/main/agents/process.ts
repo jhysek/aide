@@ -1,5 +1,6 @@
 import { spawn } from 'node:child_process'
 import { agentEnv } from '../env'
+import { withProjectRuby } from '../toolchain/ruby'
 
 export interface SpawnedLines {
   /** Resolves with the exit code (null when killed by a signal). */
@@ -19,9 +20,10 @@ export function spawnLines(
   onLine: (line: string) => void,
   onStderr: (text: string) => void
 ): SpawnedLines {
+  const { env: baseEnv } = withProjectRuby(opts.cwd, agentEnv())
   const child = spawn(cmd, args, {
     cwd: opts.cwd,
-    env: { ...agentEnv(), ...opts.env },
+    env: { ...baseEnv, ...opts.env },
     detached: true,
     stdio: ['pipe', 'pipe', 'pipe']
   })

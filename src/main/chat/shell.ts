@@ -5,6 +5,7 @@ import { relative } from 'node:path'
 import { terminalEnv } from '../env'
 import { canonicalPath, projectPath } from '../git/paths'
 import { operationsStopping } from '../services/operationContext'
+import { withProjectRuby } from '../toolchain/ruby'
 
 export interface ShellResult {
   ok: boolean
@@ -59,6 +60,7 @@ export function projectShellCommand(projectRoot: string, cwd: string, command: s
 (deny default)
 (allow file-read* process-exec process-fork sysctl-read)
 (allow signal (target same-sandbox))
+(allow file-write* (literal "/dev/null") (literal "/dev/zero") (literal "/dev/dtracehelper") (literal "/dev/tty"))
 (allow file-write* (subpath ${JSON.stringify(root)}))`
   return { cwd: scopedCwd, executable: '/usr/bin/sandbox-exec', args: ['-p', profile, process.env.SHELL || '/bin/zsh', '-c', command] }
 }
@@ -68,7 +70,7 @@ function runShellProcess(cwd: string, executable: string, args: string[], timeou
   if (operationsStopping()) return Promise.resolve({ ok: false, exitCode: null, output: 'Application is shutting down.', timedOut: false, cancelled: true })
   return new Promise((resolve) => {
     const child = spawn(executable, args, {
-      cwd, env: terminalEnv(), detached: true, stdio: ['ignore', 'pipe', 'pipe']
+      cwd, env: withProjectRuby(cwd, terminalEnv()).env, detached: true, stdio: ['ignore', 'pipe', 'pipe']
     })
     const limit = 1024 * 1024
     const chunks: Buffer[] = []

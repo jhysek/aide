@@ -6,6 +6,7 @@ import { StringDecoder } from 'node:string_decoder'
 import type { GuardContext } from '@shared/irreversible'
 import { agentEnv } from '../env'
 import { canonicalPath } from '../git/paths'
+import { withProjectRuby } from '../toolchain/ruby'
 
 const SANDBOX_EXEC = '/usr/bin/sandbox-exec'
 const DEFAULT_OUTPUT_LIMIT = 32 * 1024
@@ -218,8 +219,9 @@ export async function runSandboxedBash(opts: SandboxedBashOptions): Promise<Bash
       forbiddenRoots: opts.guardContext.forbiddenRoots,
       proxyPort: opts.proxyPort
     })
+    const cwd = canonicalPath(opts.cwd)
     const proxyUrl = `http://127.0.0.1:${opts.proxyPort}`
-    const env = agentEnv()
+    const { env } = withProjectRuby(cwd, agentEnv())
     env.HTTP_PROXY = proxyUrl
     env.HTTPS_PROXY = proxyUrl
     env.http_proxy = proxyUrl
@@ -236,7 +238,7 @@ export async function runSandboxedBash(opts: SandboxedBashOptions): Promise<Bash
     return await spawnShellBounded({
       executable: SANDBOX_EXEC,
       args: ['-p', profile, '/bin/sh', '-c', opts.command],
-      cwd: canonicalPath(opts.cwd),
+      cwd,
       env,
       timeoutSec: opts.timeoutSec,
       signal: opts.signal,

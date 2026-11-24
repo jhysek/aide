@@ -1,12 +1,13 @@
 import { execFileSync } from 'node:child_process'
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { delimiter, join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { getVerifyCommands } from '../src/shared/deployCommands'
 import { ORCHESTRATOR_SCHEMA, dispatchSchema, parseDispatch, parseVerificationCommands, repoTaskDescription, reviewerFixPrompt, reviewerPrompt, verificationFailurePrompt } from '../src/main/orchestration/prompts'
 import { parsePlan } from '../src/main/orchestration/pipeline'
 import { detectDefaultVerifyCommands, prepareVerifyDependencies, runVerifyCommands, summarizeFailure, type VerifyCommandResult } from '../src/main/orchestration/verification'
+import { clearRubyCache, type ResolvedRuby } from '../src/main/toolchain/ruby'
 import type { Task } from '../src/shared/types'
 
 let dir: string
@@ -310,6 +311,112 @@ describe('command runner', () => {
     expect(skipped[0].status).toBe('skipped')
     expect(skipped[0].summary).toBe('dependencies not installed')
     expect((await run(['test "$CI" = 1 && ! read value']))[0].status).toBe('passed')
+  })
+})
+
+describe('Ruby toolchain auto-selection in runVerifyCommands', () => {
+  const savedEnv: Record<string, string | undefined> = {}
+  const envKeys = [
+    'HOME', 'PATH', 'rvm_path', 'GEM_HOME', 'GEM_PATH', 'MY_RUBY_HOME', 'RUBY_VERSION',
+    'RBENV_ROOT', 'ASDF_DATA_DIR', 'MISE_DATA_DIR', 'XDG_DATA_HOME'
+  ]
+  let fakeHome: string
+
+  beforeEach(() => {
+    clearRubyCache()
+    for (const k of envKeys) savedEnv[k] = process.env[k]
+    fakeHome = mkdtempSync(join(tmpdir(), 'aide-verify-ruby-home-'))
+    const setupFakeRvmRuby = (version: string) => {
+      const rubyBinDir = join(fakeHome, '.rvm', 'rubies', `ruby-${version}`, 'bin')
+      const gemBinDir = join(fakeHome, '.rvm', 'gems', `ruby-${version}`, 'bin')
+      const globalGemBinDir = join(fakeHome, '.rvm', 'gems', `ruby-${version}@global`, 'bin')
+      mkdirSync(rubyBinDir, { recursive: true })
+      mkdirSync(gemBinDir, { recursive: true })
+      mkdirSync(globalGemBinDir, { recursive: true })
+      const rubyScript = join(rubyBinDir, 'ruby')
+      writeFileSync(rubyScript, `#!/bin/sh\necho "ruby ${version} (fake)"\n`)
+      chmodSync(rubyScript, 0o755)
+      const bundleScript = join(gemBinDir, 'bundle')
+      writeFileSync(bundleScript, `#!/bin/sh\necho "bundle:${version}:$GEM_HOME:$RUBY_VERSION"\n`)
+      chmodSync(bundleScript, 0o755)
+      return { rubyBinDir, gemBinDir, globalGemBinDir }
+    }
+    const r32 = setupFakeRvmRuby('3.2.8')
+    setupFakeRvmRuby('3.4.10')
+
+    process.env.HOME = fakeHome
+    delete process.env.rvm_path
+    delete process.env.RBENV_ROOT
+    delete process.env.ASDF_DATA_DIR
+    delete process.env.MISE_DATA_DIR
+    delete process.env.XDG_DATA_HOME
+    process.env.PATH = [r32.gemBinDir, r32.globalGemBinDir, r32.rubyBinDir, '/usr/bin', '/bin'].join(delimiter)
+    process.env.GEM_HOME = join(fakeHome, '.rvm', 'gems', 'ruby-3.2.8')
+    process.env.GEM_PATH = `${join(fakeHome, '.rvm', 'gems', 'ruby-3.2.8')}:${join(fakeHome, '.rvm', 'gems', 'ruby-3.2.8@global')}`
+    process.env.MY_RUBY_HOME = join(fakeHome, '.rvm', 'rubies', 'ruby-3.2.8')
+    process.env.RUBY_VERSION = 'ruby-3.2.8'
+  })
+
+  afterEach(() => {
+    clearRubyCache()
+    for (const k of envKeys) {
+      if (savedEnv[k] === undefined) delete process.env[k]
+      else process.env[k] = savedEnv[k]
+    }
+    rmSync(fakeHome, { recursive: true, force: true })
+  })
+
+  it('runs verification commands with the pinned Ruby instead of the default rvm Ruby', async () => {
+    file('.ruby-version', '3.4.10\n')
+    let reported: { ruby?: ResolvedRuby; note?: string } | undefined
+    const results = await run(
+      ['ruby -v | grep -q "ruby 3.4.10" && bundle exec rspec | grep -q "bundle:3.4.10:.*ruby-3.4.10:ruby-3.4.10"'],
+      { onToolchain: (info) => { reported = info } }
+    )
+    expect(results[0].status).toBe('passed')
+    expect(reported?.ruby).toMatchObject({ version: '3.4.10', source: '.ruby-version', manager: 'rvm' })
+    expect(reported?.note).toBeUndefined()
+  })
+
+  const canSandbox = process.platform === 'darwin' && (() => {
+    try {
+      execFileSync('/usr/bin/sandbox-exec', ['-p', '(version 1)(allow default)', 'true'], { stdio: 'ignore' })
+      return true
+    } catch {
+      return false
+    }
+  })()
+
+  it.skipIf(!canSandbox)('resolves pinned Ruby inside macOS sandbox-exec (sandboxRoot)', async () => {
+    file('.ruby-version', '3.4.10\n')
+    const results = await run(
+      ['ruby -v | grep -q "ruby 3.4.10"'],
+      { sandboxRoot: dir }
+    )
+    expect(results[0].status).toBe('passed')
+  })
+
+  it.skipIf(!canSandbox)('allows device sinks inside macOS sandbox-exec', async () => {
+    const results = await run(
+      ['sh -c "echo sink > /dev/null"'],
+      { sandboxRoot: dir }
+    )
+    expect(results[0].status).toBe('passed')
+  })
+
+  it('reports a note when pinned Ruby is not installed and stays a no-op for non-Ruby dirs', async () => {
+    file('.ruby-version', '3.9.9\n')
+    let missingReported: { ruby?: ResolvedRuby; note?: string } | undefined
+    const missing = await run(['ruby -v | grep -q "ruby 3.2.8"'], { onToolchain: (info) => { missingReported = info } })
+    expect(missing[0].status).toBe('passed')
+    expect(missingReported?.ruby).toBeUndefined()
+    expect(missingReported?.note).toContain('3.9.9')
+
+    rmSync(join(dir, '.ruby-version'))
+    let plainReported: { ruby?: ResolvedRuby; note?: string } | undefined
+    const plain = await run(['ruby -v | grep -q "ruby 3.2.8"'], { onToolchain: (info) => { plainReported = info } })
+    expect(plain[0].status).toBe('passed')
+    expect(plainReported).toBeUndefined()
   })
 })
 

@@ -4,6 +4,7 @@ import { existsSync, lstatSync, statSync, unlinkSync } from 'node:fs'
 import { basename, dirname, join, relative } from 'node:path'
 import { getVerifyCommands } from '@shared/deployCommands'
 import { detectDefaultVerifyCommands, prepareVerifyDependencies, runVerifyCommands, type VerifyCommandResult } from './verification'
+import type { ResolvedRuby } from '../toolchain/ruby'
 import { getRepoDescription } from '@shared/repoDescriptions'
 import { isImageAttachment, MAX_ATTACHMENTS_PER_TASK, normalizeAttachmentMimeType, TIERS, WORKSPACE_TARGET, repoScanDepth, type AgentConfig, type AgentEvent, type AgentRole, type AttemptMetrics, type FileAnchor, type ImageRequest, type ModelOption, type Project, type Provider, type Task, type TaskAttachment, type Tier } from '@shared/types'
 import { classifyFallbackFailure, exhaustionKey, failureExhaustionKey, fallbackChain, isExhausted } from '../agents/fallback'
@@ -1240,16 +1241,21 @@ async function runPipeline(ctl: Control, taskId: string, opts: StartOptions): Pr
             const controller = new AbortController()
             ctl.verification = controller
             if (ctl.cancelled) controller.abort()
+            let rubyToolchain: { ruby?: ResolvedRuby; note?: string } | undefined
             try {
               verificationResults = await runVerifyCommands({
                 cwd, commands, signal: controller.signal,
                 ...(task.agentGuard ? { sandboxRoot: cwd } : {}),
-                onProgress: (command) => setStatus(taskId, `Verifying · ${command}…`)
+                onProgress: (command) => setStatus(taskId, `Verifying · ${command}…`),
+                onToolchain: (info) => { rubyToolchain = info }
               })
             } finally { ctl.verification = undefined }
+            const rubyTag = rubyToolchain?.ruby
+              ? ` · Ruby ${rubyToolchain.ruby.version}${rubyToolchain.ruby.gemset ? `@${rubyToolchain.ruby.gemset}` : ''} (${rubyToolchain.ruby.manager})`
+              : rubyToolchain?.note ? ` · ${rubyToolchain.note}` : ''
             repo.addRunEvent(repo.listRuns(taskId).at(-1)!.id, taskId, {
               type: 'system',
-              text: `Verification: ${verificationResults.map((r) => `${r.status === 'passed' ? '✓' : r.status === 'skipped' ? '–' : '✗'} ${r.command} (${r.status === 'passed' ? `${Math.round(r.durationMs / 1000)}s` : r.status === 'skipped' ? `skipped: ${r.summary}` : r.status === 'timeout' ? 'timeout' : `exit ${r.exitCode}`})`).join(' · ')}`
+              text: `Verification: ${verificationResults.map((r) => `${r.status === 'passed' ? '✓' : r.status === 'skipped' ? '–' : '✗'} ${r.command} (${r.status === 'passed' ? `${Math.round(r.durationMs / 1000)}s` : r.status === 'skipped' ? `skipped: ${r.summary}` : r.status === 'timeout' ? 'timeout' : `exit ${r.exitCode}`})`).join(' · ')}${rubyTag}`
             })
           } else if (!noChecksReported) {
             noChecksReported = true
