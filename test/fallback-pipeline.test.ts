@@ -215,15 +215,173 @@ describe('pipeline fallback', () => {
     const done = await settle(task.id)
     expect(done.runState).toBe('waiting')
 
-    // Orchestrator follows global Hard order: claude → gemini (2nd!) → vendor/tier-hard (3rd!)
-    // Worker & reviewer skip exhausted claude & gemini and start straight on vendor/tier-hard
+    // Orchestrator follows global Hard order: claude → gemini (2nd!) → codex (3rd; OpenRouter only after all subscriptions)
+    // Worker & reviewer skip exhausted claude & gemini and start straight on codex
     expect(calls.map((c) => `${c.provider}:${c.model}`)).toEqual([
       'claude:claude-opus-5-5',
       'gemini:gemini-4-neon-xhigh',
-      'openrouter:vendor/tier-hard',
-      'openrouter:vendor/tier-hard',
-      'openrouter:vendor/tier-hard'
+      'codex:gpt-6.1-sol',
+      'codex:gpt-6.1-sol',
+      'codex:gpt-6.1-sol'
     ])
+  }, 15_000)
+
+  const setupOrTierProject = () => {
+    repo.updateProject(project.id, {
+      settings: {
+        ...project.settings,
+        agents: {
+          ...project.settings.agents,
+          orchestrator: { provider: 'claude', model: 'claude-opus-5-5' },
+          reviewer: { provider: 'claude', model: 'claude-opus-5-5' },
+          workers: [
+            { provider: 'claude', model: 'claude-opus-5-5', tier: 'hard' },
+            { provider: 'openrouter', model: 'vendor/or-model', tier: 'standard' }
+          ]
+        }
+      }
+    })
+  }
+  const planOrWork = (opts: AgentRunOptions) => {
+    if (opts.jsonSchema && 'tier' in ((opts.jsonSchema as any).properties ?? {})) {
+      return result({ structured: { tier: 'standard', workerIndex: 1, summary: 'plan', instructions: 'do it' } })
+    }
+    if (opts.jsonSchema && 'verdict' in ((opts.jsonSchema as any).properties ?? {})) {
+      return result({ structured: { verdict: 'approve', summary: 'ok', comments: [] } })
+    }
+    writeFileSync(join(opts.cwd, 'work.txt'), 'done\n')
+    return result({ finalText: 'done' })
+  }
+
+  const systemNotes = (taskId: string) => repo.listRuns(taskId).flatMap((r) => repo.listRunEvents(r.id)).map((e) => JSON.stringify(e)).join('\n')
+
+  it('replaces an unpinned OpenRouter worker with a subscription candidate and notes the switch', async () => {
+    setupOrTierProject()
+    handler = (_provider, opts) => planOrWork(opts)
+    const task = repo.createTask({ projectId: project.id, title: 'Unpinned OR', description: 'Do work' })
+    startTask(task.id)
+    expect((await settle(task.id)).runState).toBe('waiting')
+    const worker = calls.find((c) => c.opts.profile === 'worker')!
+    expect(worker.provider).toBe('claude')
+    expect(systemNotes(task.id)).toContain('Subscription available')
+    expect(calls.some((c) => c.provider === 'openrouter')).toBe(false)
+  }, 15_000)
+
+  it('notes Subscription available when the first configured subscription is exhausted and the second replaces an unpinned OpenRouter worker', async () => {
+    repo.updateProject(project.id, {
+      settings: {
+        ...project.settings,
+        agents: {
+          ...project.settings.agents,
+          orchestrator: { provider: 'claude', model: 'claude-opus-5-5' },
+          reviewer: { provider: 'claude', model: 'claude-opus-5-5' },
+          workers: [
+            { provider: 'claude', model: 'claude-opus-5-5', tier: 'hard' },
+            { provider: 'codex', model: 'gpt-6.1-sol', tier: 'hard' },
+            { provider: 'openrouter', model: 'vendor/or-model', tier: 'standard' }
+          ]
+        }
+      }
+    })
+    handler = (provider, opts) => {
+      if (provider === 'claude') return limitErr('Claude AI usage limit reached')
+      if (opts.jsonSchema && 'tier' in ((opts.jsonSchema as any).properties ?? {})) {
+        return result({ structured: { tier: 'standard', workerIndex: 2, summary: 'plan', instructions: 'do it' } })
+      }
+      return planOrWork(opts)
+    }
+    const task = repo.createTask({ projectId: project.id, title: 'Partial sub exhaustion', description: 'Do work' })
+    startTask(task.id)
+    expect((await settle(task.id)).runState).toBe('waiting')
+    const worker = calls.find((c) => c.opts.profile === 'worker')!
+    expect(worker.provider).toBe('codex')
+    expect(calls.some((c) => c.provider === 'openrouter')).toBe(false)
+    const notes = systemNotes(task.id)
+    expect(notes).toContain('Subscription available: using Terra 6.1 instead of vendor/or-model')
+    expect(notes).not.toContain('vendor/or-model is out of usage')
+  }, 15_000)
+
+  it('switches a warm-session OpenRouter follow-up to an available subscription and clears resumeSessionId', async () => {
+    setupOrTierProject()
+    handler = (provider, opts) => {
+      if (provider === 'claude') return limitErr('Claude AI usage limit reached')
+      const res = planOrWork(opts)
+      return provider === 'openrouter' ? { ...res, sessionId: 'or-session-1' } : res
+    }
+    const task = repo.createTask({ projectId: project.id, title: 'Warm OR follow-up', description: 'Do work' })
+    startTask(task.id)
+    expect((await settle(task.id)).runState).toBe('waiting')
+    expect(calls.some((c) => c.opts.profile === 'worker' && c.provider === 'openrouter')).toBe(true)
+
+    const prevRunIds = new Set(repo.listRuns(task.id).map((r) => r.id))
+    calls = []
+    handler = (_provider, opts) => {
+      if (opts.jsonSchema && 'verdict' in ((opts.jsonSchema as any).properties ?? {})) {
+        return result({ structured: { verdict: 'approve', summary: 'ok', comments: [] } })
+      }
+      writeFileSync(join(opts.cwd, 'work.txt'), 'continued\n')
+      return result({ finalText: 'continued' })
+    }
+    startTask(task.id, { feedback: 'continue' })
+    expect((await settle(task.id)).runState).toBe('waiting')
+    const worker = calls.find((c) => c.opts.profile === 'worker')!
+    expect(worker.provider).toBe('claude')
+    expect(worker.opts.resumeSessionId).toBeNull()
+    expect(calls.some((c) => c.provider === 'openrouter')).toBe(false)
+    const followUpNotes = repo.listRuns(task.id)
+      .filter((r) => !prevRunIds.has(r.id))
+      .flatMap((r) => repo.listRunEvents(r.id))
+      .map((e) => JSON.stringify(e))
+      .join('\n')
+    expect(followUpNotes).toContain('Follow-up sent to warm session')
+    expect(followUpNotes).toContain('Subscription available')
+  }, 15_000)
+
+  it('preserves resumeSessionId without bogus switch notes across a fix round when subscriptions are exhausted', async () => {
+    setupOrTierProject()
+    let reviewCount = 0
+    handler = (provider, opts) => {
+      if (provider === 'claude') return limitErr('Claude AI usage limit reached')
+      if (opts.jsonSchema && 'tier' in ((opts.jsonSchema as any).properties ?? {})) {
+        return result({ structured: { tier: 'standard', workerIndex: 1, summary: 'plan', instructions: 'do it' } })
+      }
+      if (opts.jsonSchema && 'verdict' in ((opts.jsonSchema as any).properties ?? {})) {
+        reviewCount++
+        if (reviewCount === 1) return result({ structured: { verdict: 'changes', summary: 'fix it', comments: ['missing detail'] } })
+        return result({ structured: { verdict: 'approve', summary: 'ok', comments: [] } })
+      }
+      writeFileSync(join(opts.cwd, 'work.txt'), `done-${calls.length}\n`)
+      return result({ finalText: 'done', sessionId: 'or-session-1' })
+    }
+    const task = repo.createTask({ projectId: project.id, title: 'Exhausted subs fix round', description: 'Do work' })
+    startTask(task.id)
+    expect((await settle(task.id)).runState).toBe('waiting')
+    const workerCalls = calls.filter((c) => c.opts.profile === 'worker')
+    expect(workerCalls.map((c) => `${c.provider}:${c.model}`)).toEqual(['openrouter:vendor/or-model', 'openrouter:vendor/or-model'])
+    expect(workerCalls[0].opts.resumeSessionId).toBeNull()
+    expect(workerCalls[1].opts.resumeSessionId).toBe('or-session-1')
+    const notes = systemNotes(task.id)
+    expect(notes).not.toContain('Subscription available')
+    expect(notes).not.toContain('is out of usage — using vendor')
+  }, 15_000)
+
+  it('skips later OpenRouter candidates after a budget refusal and continues on a subscription', async () => {
+    repo.updateProject(project.id, {
+      settings: {
+        ...project.settings,
+        agents: { ...project.settings.agents, orchestrator: { provider: 'openrouter', model: 'vendor/a' }, reviewer: { provider: 'claude', model: 'claude-opus-5-5' }, workers: [{ provider: 'openrouter', model: 'vendor/a', tier: 'hard' }, { provider: 'openrouter', model: 'vendor/b', tier: 'hard' }] }
+      }
+    })
+    handler = (provider, opts) => provider === 'openrouter'
+      ? result({ isError: true, exitCode: 1, budgetRefused: true, errorMessage: 'OpenRouter weekly budget exhausted' } as Partial<AgentResult>)
+      : planOrWork(opts)
+    const task = repo.createTask({ projectId: project.id, title: 'Budget', description: 'Do work' })
+    startTask(task.id)
+    const done = await settle(task.id)
+    expect(done.runState).toBe('waiting')
+    const orCalls = calls.filter((c) => c.provider === 'openrouter')
+    expect(orCalls.map((c) => c.model)).toEqual(['vendor/a'])
+    expect(calls.some((c) => c.provider === 'claude')).toBe(true)
   }, 15_000)
 
   it('preserves role-specific prompts on fallback for planner, reviewer, and dispatcher', async () => {

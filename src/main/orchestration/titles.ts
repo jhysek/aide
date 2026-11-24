@@ -1,4 +1,4 @@
-import { classifyFallbackFailure, exhaustionKey, fallbackChain, isExhausted, modelExhaustionKey } from '../agents/fallback'
+import { classifyFallbackFailure, failureExhaustionKey, fallbackChain, isExhausted } from '../agents/fallback'
 import { resolveWorkers } from '../agents/workers'
 import { canUseOpenRouterModel, openRouterFallbacks } from '../openrouter/catalog'
 import { getAdapter } from '../agents/registry'
@@ -73,7 +73,7 @@ async function run(taskId: string): Promise<void> {
     for (;;) {
       const failure = res.isError ? classifyFallbackFailure(res) : null
       if (!failure) break
-      exhausted.add(failure.scope === 'model' ? modelExhaustionKey(chain[i]) : exhaustionKey(chain[i]))
+      exhausted.add(failureExhaustionKey(failure, chain[i]))
       let n = i + 1
       while (n < chain.length && isExhausted(exhausted, chain[n])) n++
       if (n >= chain.length) break

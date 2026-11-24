@@ -6,7 +6,7 @@ import { getVerifyCommands } from '@shared/deployCommands'
 import { detectDefaultVerifyCommands, prepareVerifyDependencies, runVerifyCommands, type VerifyCommandResult } from './verification'
 import { getRepoDescription } from '@shared/repoDescriptions'
 import { isImageAttachment, MAX_ATTACHMENTS_PER_TASK, normalizeAttachmentMimeType, TIERS, WORKSPACE_TARGET, repoScanDepth, type AgentConfig, type AgentEvent, type AgentRole, type AttemptMetrics, type FileAnchor, type ImageRequest, type ModelOption, type Project, type Provider, type Task, type TaskAttachment, type Tier } from '@shared/types'
-import { classifyFallbackFailure, exhaustionKey, fallbackChain, isExhausted, modelExhaustionKey } from '../agents/fallback'
+import { classifyFallbackFailure, exhaustionKey, failureExhaustionKey, fallbackChain, isExhausted } from '../agents/fallback'
 import { cachedQuotaExhausted } from '../agents/quota'
 import { resolveWorkers } from '../agents/workers'
 import { canUseOpenRouterModel, openRouterFallbacks } from '../openrouter/catalog'
@@ -327,6 +327,8 @@ type RunOpts = Omit<AgentRunOptions, 'model' | 'prompt'> & {
   acceptanceCriteria?: string[]
   /** Absolute paths of attached documents (Markdown, text, PDF) readable via native file tools. */
   documents?: string[]
+  /** The user explicitly chose this exact agent; it is not replaced by a subscription candidate. */
+  pinnedAgent?: boolean
 }
 
 /**
@@ -359,12 +361,12 @@ async function runAgent(
   const workers = resolveWorkers(repo.getProject(task.projectId).settings.agents.workers)
   const chain = fallbackChain(agent, role, (tier) => openRouterFallbacks(tier, orReq), {
     workers,
-    canUseOpenRouter: (model) => canUseOpenRouterModel(model, orReq)
+    canUseOpenRouter: (model) => canUseOpenRouterModel(model, orReq),
+    pinned: !!opts.pinnedAgent
   }).filter((candidate) => !task.agentGuard || !!checkRuntimeGuardCompatibility(candidate.provider, opts.launchProfile))
   const describe = (a: AgentConfig) => a.provider === 'openrouter' ? `${label(a)} (OpenRouter${a.tier ? `, ${a.tier}` : ''})` : label(a)
   const original = agent
   if (!chain.length) throw new Error(GUARD_UNAVAILABLE_MESSAGE)
-  if (task.agentGuard && chain[0] !== agent) agent = switchTo(chain[0], `Using ${describe(chain[0])} with a verified task guard`)
   let idx = 0
   const nextIndex = (from: number) => { let i = from; while (i < chain.length && isExhausted(ctl.exhausted, chain[i])) i++; return i }
   // Skip providers whose cached usage already shows a full window; if that leaves nothing, run the original anyway.
@@ -375,9 +377,15 @@ async function runAgent(
   while (start < chain.length && blocked(chain[start])) start++
   if (start >= chain.length) start = 0
   else for (const p of proactive) ctl.exhausted.add(p)
-  if (start > 0) {
-    idx = start
-    agent = switchTo(chain[idx], `${label(original)} is out of usage — using ${describe(chain[idx])} instead`)
+  idx = start
+  if (chain[idx] !== original) {
+    const guardExcluded = !!task.agentGuard && !checkRuntimeGuardCompatibility(original.provider, opts.launchProfile)
+    const note = guardExcluded
+      ? `Using ${describe(chain[idx])} with a verified task guard`
+      : chain[0] !== original && chain[idx].provider !== 'openrouter'
+        ? `Subscription available: using ${describe(chain[idx])} instead of ${describe(original)}`
+        : `${label(original)} is out of usage — using ${describe(chain[idx])} instead`
+    agent = switchTo(chain[idx], note)
   }
   for (;;) {
     const r = await runOnce(ctl, task, role, agent, opts)
@@ -387,7 +395,7 @@ async function runAgent(
       const done = finish(r, role, agent, agent === original ? undefined : original)
       return { ...done, resumed: r.resumed }
     }
-    ctl.exhausted.add(failure.scope === 'model' ? modelExhaustionKey(agent) : exhaustionKey(agent))
+    ctl.exhausted.add(failureExhaustionKey(failure, agent))
     const n = nextIndex(idx + 1)
     if (n >= chain.length) {
       const done = finish(r, role, agent, agent === original ? undefined : original)
@@ -446,6 +454,7 @@ async function runOnce(
     reviewInline,
     reviewFixInline,
     reviewRange,
+    pinnedAgent: _pinnedAgent,
     repoCtx,
     repoDesc,
     planInstructions,
@@ -1043,6 +1052,7 @@ async function runPipeline(ctl: Control, taskId: string, opts: StartOptions): Pr
       const orchPromptFor = (m: PromptMode) =>
         orchestratorPrompt(task, workers, opts.feedback, feedbackImages, repoDesc, isFollowUp && hasEarlierWork ? { applied: wasApplied } : undefined, m, feedbackDocuments)
       const { res } = await runAgent(ctl, task, 'orchestrator', agents.orchestrator, {
+        pinnedAgent: true,
         cwd,
         promptKind: 'orchestrator',
         launchProfile: 'read-only',
@@ -1069,6 +1079,7 @@ async function runPipeline(ctl: Control, taskId: string, opts: StartOptions): Pr
         return
       }
       // Start direct execution fresh: provider resumes are not verified to drop read-only planning restrictions.
+      orchestratorExecutor = plan.executor === 'orchestrator'
       worker = plan.executor === 'orchestrator' ? agents.orchestrator : pickWorker(workers, plan.tier, plan.workerIndex).worker
       reviewEnabled = !task.skipReview && plan.review !== false
       repo.addRunEvent(repo.listRuns(taskId).at(-1)!.id, taskId, {
@@ -1158,6 +1169,7 @@ async function runPipeline(ctl: Control, taskId: string, opts: StartOptions): Pr
       const currentTurnFor = workerTurnPromptFor
       const isBootstrapTurn = workerIsBootstrap
       const ran = await runAgent(ctl, task, 'worker', worker, {
+        pinnedAgent: manualWorker || orchestratorExecutor,
         cwd,
         promptKind: 'worker',
         launchProfile: 'worker',
@@ -1345,6 +1357,7 @@ async function runPipeline(ctl: Control, taskId: string, opts: StartOptions): Pr
           : freshReviewFor(m)
 
       const reviewed = await runAgent(ctl, task, 'reviewer', reviewerAgent, {
+        pinnedAgent: reviewerAgent === agents.reviewer,
         cwd,
         promptKind: 'reviewer',
         launchProfile: 'read-only',
@@ -1487,6 +1500,7 @@ async function runPlanPipeline(
     const planPromptFor = (m: PromptMode) =>
       planPrompt(task, { repos, repoDescriptions: project.settings.repoDescriptions, existingPlan, documentPath: task.documentPath, revising, createdTasks: repo.listTasks(task.projectId).filter((t) => t.parentId === task.id).map((t) => t.title), feedback, feedbackImages, feedbackDocuments, tools: !!m.tools })
     const ran = await runAgent(ctl, task, 'orchestrator', planner, {
+      pinnedAgent: true,
       cwd: project.path,
       promptKind: 'planner',
       launchProfile: 'read-only',
@@ -1596,6 +1610,7 @@ async function dispatchTask(
       dispatchPrompt(task, overviews, workers, [previousFailure, opts.feedback].filter(Boolean).join('\n\n'), feedbackImages, project.settings.repoDescriptions, m, feedbackDocuments)
     setStatus(task.id, `Orchestrator · ${label(agents.orchestrator)} is choosing repositories…`)
     const { res } = await runAgent(ctl, task, 'orchestrator', agents.orchestrator, {
+      pinnedAgent: true,
       cwd: project.path,
       promptKind: 'dispatcher',
       launchProfile: 'read-only',

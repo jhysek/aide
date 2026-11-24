@@ -14,7 +14,8 @@ export function chatAgentChain(project: Project, orReq: ChatRequirements): Agent
   const primary = project.settings.chatAgent ?? project.settings.agents.orchestrator
   return fallbackChain(primary, 'orchestrator', (tier) => openRouterFallbacks(tier, orReq), {
     workers: resolveWorkers(project.settings.agents.workers),
-    canUseOpenRouter: (model) => canUseOpenRouterModel(model, orReq)
+    canUseOpenRouter: (model) => canUseOpenRouterModel(model, orReq),
+    pinned: true
   })
 }
 

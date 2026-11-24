@@ -1,6 +1,6 @@
 import type { AgentResult } from './types'
 
-export { exhaustionKey, isExhausted, modelExhaustionKey, quotaExhaustedProviders, fallbackAgent, fallbackChain, type FallbackOptions } from '@shared/fallback'
+export { exhaustionKey, failureExhaustionKey, isExhausted, modelExhaustionKey, quotaExhaustedProviders, fallbackAgent, fallbackChain, type FallbackOptions } from '@shared/fallback'
 
 const LIMIT_RE =
   /usage limit|rate[ _-]?limit|hit your (?:usage )?limit|limit reached|limit will reset|out of (?:credits|tokens)|quota|resource[ _-]?exhausted|\b429\b|too many requests/i
@@ -37,12 +37,16 @@ export function isModelUnavailableError(
   return MODEL_UNAVAILABLE_RE.test(res.errorMessage || res.finalText || '')
 }
 
-export type FallbackFailure = { scope: 'provider' | 'model'; reason: string }
+export type FallbackFailure = { scope: 'provider' | 'model' | 'openrouter'; reason: string }
 
 /** Classifies a failed run as a reason to move down the fallback chain, or null when it is a normal failure. */
 export function classifyFallbackFailure(
   res: Parameters<typeof isUsageLimitError>[0] & { budgetRefused?: boolean }
 ): FallbackFailure | null {
+  if (res.cancelled || !res.isError) return null
+  if (res.budgetRefused || /aide_budget_exhausted|OpenRouter weekly budget/i.test(res.errorMessage ?? '')) {
+    return { scope: 'openrouter', reason: 'OpenRouter budget is exhausted' }
+  }
   if (isUsageLimitError(res)) return { scope: 'provider', reason: 'hit its usage limit' }
   if (isUnavailableError(res)) return { scope: 'provider', reason: 'is unavailable' }
   if (isModelUnavailableError(res)) return { scope: 'model', reason: 'model is unavailable' }

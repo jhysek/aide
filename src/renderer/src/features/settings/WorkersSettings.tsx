@@ -112,7 +112,7 @@ function RoleDefaultRow({
     (tier) => (!orCatalog.fallback || !hasKey)
       ? []
       : selectOpenRouterFallbacks(tier, { structuredOutput: true }, workers, orCatalog.models, orCatalog.enabled),
-    { workers: explicitWorkers, canUseOpenRouter }
+    { workers: explicitWorkers, canUseOpenRouter, pinned: true }
   )
   const fallbacks = chain.slice(1)
 

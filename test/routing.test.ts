@@ -12,6 +12,15 @@ describe('pickWorker', () => {
     expect(pickWorker(workers, 'trivial').worker.model).toBe('claude-haiku-5-5')
   })
 
+  it('prefers a subscription worker over a suggested OpenRouter worker in the same tier', () => {
+    const roster: AgentConfig[] = [
+      { provider: 'openrouter', model: 'v/or', tier: 'hard' },
+      { provider: 'codex', model: 'sol', tier: 'hard' }
+    ]
+    expect(pickWorker(roster, 'hard', 0).worker.model).toBe('sol')
+    expect(pickWorker([roster[0]], 'hard', 0).worker.model).toBe('v/or')
+  })
+
   it('honors the orchestrator suggestion within the tier', () => {
     const luna = workers.findIndex((w) => w.model === 'gpt-6-luna')
     expect(pickWorker(workers, 'trivial', luna).worker.model).toBe('gpt-6-luna')

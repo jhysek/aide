@@ -234,7 +234,7 @@ describe('OpenRouter model tiers and fallback', () => {
     setGlobalWorkers(reordered)
     expect(getMigratedOpenRouterModels()).toEqual(['m/or-b'])
     const promotedChain = fallbackChain(orA, 'orchestrator', (t) => openRouterFallbacks(t, {}), { workers: resolveWorkers(), canUseOpenRouter: (m) => canUseOpenRouterModel(m, {}) })
-    expect(promotedChain.map((a) => `${a.provider}:${a.model}`)).toEqual(['openrouter:m/or-a', 'codex:gpt-6.1-sol', 'claude:claude-opus-5-5', 'gemini:gemini-4-neon-high', 'cursor:composer-2.5'])
+    expect(promotedChain.map((a) => `${a.provider}:${a.model}`)).toEqual(['codex:gpt-6.1-sol', 'claude:claude-opus-5-5', 'gemini:gemini-4-neon-high', 'openrouter:m/or-a'])
   })
   it('preserves custom project legacy workers when legacy OpenRouter tiers exist and no global roster was saved', () => {
     seed(['m/or-hard'])

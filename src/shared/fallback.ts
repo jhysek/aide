@@ -83,7 +83,20 @@ export function modelExhaustionKey(agent: Pick<AgentConfig, 'provider' | 'model'
 
 /** True when the agent's provider or its specific model is marked exhausted. */
 export function isExhausted(exhausted: ReadonlySet<string>, agent: Pick<AgentConfig, 'provider' | 'model'>): boolean {
-  return exhausted.has(exhaustionKey(agent)) || exhausted.has(modelExhaustionKey(agent))
+  return (
+    exhausted.has(exhaustionKey(agent)) ||
+    exhausted.has(modelExhaustionKey(agent)) ||
+    (agent.provider === 'openrouter' && exhausted.has('openrouter'))
+  )
+}
+
+/** Exhaustion key for a classified failure: all of OpenRouter, a single model, or the whole provider. */
+export function failureExhaustionKey(
+  failure: { scope: 'provider' | 'model' | 'openrouter' },
+  agent: Pick<AgentConfig, 'provider' | 'model'>
+): string {
+  if (failure.scope === 'openrouter') return 'openrouter'
+  return failure.scope === 'model' ? modelExhaustionKey(agent) : exhaustionKey(agent)
 }
 
 /**
@@ -135,15 +148,21 @@ export interface FallbackOptions {
   workers?: AgentConfig[]
   /** Checks whether an OpenRouter model configured in `workers` is usable for this run. */
   canUseOpenRouter?: (model: string) => boolean
+  /** The user explicitly chose this exact (OpenRouter) agent; keep it first even when subscriptions are available. */
+  pinned?: boolean
 }
 
 /**
- * Ordered agents to try: the agent itself, any additional models configured in the matching tier
- * (in priority order), then the same-tier model of any remaining subscription providers
- * (Claude → Codex → Gemini → Cursor), then a top-tier model of each subscription, and finally global
- * OpenRouter models for the role's tier.
- * Image generators never fall back to OpenRouter; standalone OpenRouter agents fall back within
- * their configured tier list, then to top-tier subscription models, never to other OpenRouter models.
+ * Ordered agents to try. OpenRouter is a paid last resort: every subscription candidate comes before any
+ * OpenRouter candidate.
+ * - Subscription primary: the agent, configured same-tier subscription workers (priority order), the same-tier
+ *   model of the remaining subscription providers (Claude → Codex → Gemini → Cursor), a top-tier model of each
+ *   subscription, then same-tier OpenRouter workers and global OpenRouter models for the role's tier
+ *   (never for image generators).
+ * - OpenRouter primary, pinned or without any configured subscription provider: the agent first, its configured
+ *   tier workers, then top-tier subscription models; never other global OpenRouter models.
+ * - OpenRouter primary, unpinned, with configured subscription providers: subscription candidates first
+ *   (so chain[0] is not the passed agent), then the OpenRouter agent and other OpenRouter workers of its tier.
  */
 export function fallbackChain(
   agent: AgentConfig,
@@ -154,10 +173,16 @@ export function fallbackChain(
   const orTier = roleFallbackOpenRouterTier(agent, role)
   const cap = MODEL_TIER[`${agent.provider}:${agent.model}`] ?? orTier
   const poolTier = roleFallbackPoolTier(agent, role)
+  const isOr = agent.provider === 'openrouter'
+  const roster = role !== 'imageGenerator' ? (opts?.workers ?? []) : []
 
-  const chain: AgentConfig[] = [agent]
-  const seen = new Set<string>([`${agent.provider}:${agent.model}`])
-  const coveredSub = new Set<SubscriptionProvider>(agent.provider === 'openrouter' ? [] : [agent.provider])
+  const configured = new Set<SubscriptionProvider>()
+  for (const w of opts?.workers ?? []) if (w.provider !== 'openrouter') configured.add(w.provider)
+  const subFirst = isOr && !opts?.pinned && configured.size > 0
+
+  const chain: AgentConfig[] = []
+  const seen = new Set<string>()
+  const coveredSub = new Set<SubscriptionProvider>()
 
   const push = (candidate: AgentConfig) => {
     const key = `${candidate.provider}:${candidate.model}`
@@ -166,30 +191,37 @@ export function fallbackChain(
     if (candidate.provider !== 'openrouter') coveredSub.add(candidate.provider)
     chain.push(candidate)
   }
-
-  if (role !== 'imageGenerator' && opts?.workers?.length) {
-    for (const w of opts.workers) {
-      if ((w.tier ?? 'standard') !== poolTier) continue
-      if (w.provider === 'openrouter' && opts.canUseOpenRouter && !opts.canUseOpenRouter(w.model)) continue
+  const rosterTier = (w: AgentConfig) => (w.tier ?? 'standard') === poolTier
+  const pushRoster = (orOnly: boolean) => {
+    for (const w of roster) {
+      if (!rosterTier(w) || (w.provider === 'openrouter') !== orOnly) continue
+      if (orOnly && opts?.canUseOpenRouter && !opts.canUseOpenRouter(w.model)) continue
       push(w)
     }
   }
 
-  if (agent.provider !== 'openrouter') {
+  if (!subFirst) push(agent)
+
+  if (!isOr || subFirst) {
+    pushRoster(false)
     for (const p of SUBSCRIPTION_ORDER) {
-      if (!coveredSub.has(p)) push(toAgent(TIER_TARGETS[p][cap], agent.tier))
+      if ((!isOr || configured.has(p)) && !coveredSub.has(p)) push(toAgent(TIER_TARGETS[p][cap], agent.tier))
     }
+    for (const p of SUBSCRIPTION_ORDER) if (!isOr || configured.has(p)) push(toAgent(TIER_TARGETS[p].hard, agent.tier))
+    if (subFirst) {
+      push(agent)
+      pushRoster(true)
+    } else {
+      pushRoster(true)
+      if (role !== 'imageGenerator') for (const c of openRouter(orTier)) push(c)
+    }
+    return chain
   }
 
-  // Last subscription resort: a top-tier model from every subscription, in priority order.
+  // Pinned OpenRouter primary, or no subscription configured: the agent first, then tier workers, then top tiers.
+  pushRoster(false)
+  pushRoster(true)
   for (const p of SUBSCRIPTION_ORDER) push(toAgent(TIER_TARGETS[p].hard, agent.tier))
-
-  if (agent.provider === 'openrouter') return chain
-
-  if (role !== 'imageGenerator') {
-    for (const candidate of openRouter(orTier)) push(candidate)
-  }
-
   return chain
 }
 

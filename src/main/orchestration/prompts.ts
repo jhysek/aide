@@ -389,7 +389,7 @@ function followUpParagraph(f: { applied: boolean }): string {
 
 function formatRoster(workers: AgentConfig[]): string {
   return workers
-    .map((w, i) => `  ${i}: ${w.provider}/${w.model}${w.label && w.label !== w.model ? ` (${w.label})` : ''} [${w.tier ?? 'standard'}]`)
+    .map((w, i) => `  ${i}: ${w.provider}/${w.model}${w.label && w.label !== w.model ? ` (${w.label})` : ''} [${w.tier ?? 'standard'}]${w.provider === 'openrouter' ? ' (OpenRouter: paid fallback, used automatically only when subscriptions are exhausted; do not pick)' : ''}`)
     .join('\n')
 }
 

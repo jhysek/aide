@@ -7,7 +7,7 @@ import { AGENT_TOOL_NAMES, AGENT_TOOLS_SERVER, AGENT_TURN_TIMEOUT_MS, MAX_FOLLOW
 import type { AgentProcess, AgentResult } from '../agents/types'
 import type { AgentConfig } from '@shared/types'
 import { getAdapter } from '../agents/registry'
-import { classifyFallbackFailure, exhaustionKey, isExhausted, modelExhaustionKey } from '../agents/fallback'
+import { classifyFallbackFailure, failureExhaustionKey, isExhausted } from '../agents/fallback'
 import { existsSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 import { loadProjectContext, projectInstructions } from '../orchestration/context'
@@ -319,7 +319,7 @@ async function execute(project: Project, turn: ActiveTurn): Promise<void> {
       if (result.cancelled) { turn.stopping = 'user'; return }
       const fallbackFailure = result.isError ? classifyFallbackFailure(result) : null
       if (!fallbackFailure) break
-      exhausted.add(fallbackFailure.scope === 'model' ? modelExhaustionKey(agent) : exhaustionKey(agent))
+      exhausted.add(failureExhaustionKey(fallbackFailure, agent))
       let n = idx + 1
       while (n < chain.length && isExhausted(exhausted, chain[n])) n++
       if (n >= chain.length) break

@@ -10,7 +10,7 @@ import { awaitTitle, fallbackTitle, generateTitle } from '../src/main/orchestrat
 let dir: string
 
 afterEach(() => { getDb().$client.close(); rmSync(dir, { recursive: true, force: true }) })
-it('preserves the provisional title on an OpenRouter budget refusal without falling back', async () => {
+it('falls back to subscriptions after an OpenRouter budget refusal and keeps the provisional title when all fail', async () => {
   dir = mkdtempSync(join(tmpdir(), 'aide-openrouter-title-'))
   initDb(dir)
   const project = repo.createProject('Project', dir)
@@ -21,5 +21,8 @@ it('preserves the provisional title on an OpenRouter budget refusal without fall
   generateTitle(task.id)
   await awaitTitle(task.id)
   expect(repo.getTask(task.id).title).toBe(fallbackTitle(description))
-  expect(getAdapter).toHaveBeenCalledExactlyOnceWith('openrouter')
+  const providers = vi.mocked(getAdapter).mock.calls.map((c) => c[0])
+  expect(providers[0]).toBe('openrouter')
+  expect(providers).toContain('claude')
+  expect(providers.filter((p) => p === 'openrouter')).toHaveLength(1)
 })

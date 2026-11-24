@@ -9,7 +9,10 @@ export function pickWorker(workers: AgentConfig[], tier: Tier, suggested?: numbe
   for (const t of candidates) {
     const matches = workers.map((w, i) => ({ w, i })).filter(({ w }) => (w.tier ?? 'standard') === t)
     if (!matches.length) continue
-    const chosen = matches.find(({ i }) => i === suggested) ?? matches[0]
+    // OpenRouter is a paid fallback: prefer a subscription worker within the tier.
+    const subs = matches.filter(({ w }) => w.provider !== 'openrouter')
+    const pool = subs.length ? subs : matches
+    const chosen = pool.find(({ i }) => i === suggested) ?? pool[0]
     return { worker: chosen.w, index: chosen.i }
   }
   return { worker: workers[0], index: 0 }

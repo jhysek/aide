@@ -343,7 +343,7 @@ describe('pipeline browser integration', () => {
     })
 
     const task = repo.createTask({ projectId: project.id, title: 'OR browser', description: 'Check UI' })
-    startTask(task.id)
+    startTask(task.id, { workerIndex: 0 })
     await settle([task.id])
 
     const workers = calls.filter((c) => c.opts.profile === 'worker')

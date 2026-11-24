@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { exhaustionKey, fallbackAgent, fallbackChain, isModelUnavailableError, isUnavailableError, isUsageLimitError } from '../src/main/agents/fallback'
+import { classifyFallbackFailure, exhaustionKey, failureExhaustionKey, isExhausted, fallbackAgent, fallbackChain, isModelUnavailableError, isUnavailableError, isUsageLimitError } from '../src/main/agents/fallback'
 import { inferredModelTier, modelExhaustionKey, quotaExhaustedProviders, roleFallbackOpenRouterTier, roleFallbackPoolTier, selectOpenRouterFallbacks } from '../src/shared/fallback'
 
 const fail = (errorMessage: string, extra = {}) => ({ isError: true, cancelled: false, errorMessage, finalText: '', ...extra })
@@ -173,10 +173,10 @@ describe('fallbackChain', () => {
     expect(chain.map((a) => `${a.provider}:${a.model}`)).toEqual([
       'claude:claude-opus-5-5',
       'gemini:gemini-4-neon-xhigh',
-      'openrouter:vendor/hard',
       'codex:gpt-6.1-sol',
       'cursor:composer-2.5',
       'gemini:gemini-4-neon-high',
+      'openrouter:vendor/hard',
       'openrouter:vendor/extra'
     ])
   })
@@ -219,6 +219,7 @@ describe('fallbackChain', () => {
     ]
     const chain = fallbackChain(workers[0], 'worker', () => [or('vendor/global')], {
       workers,
+      pinned: true,
       canUseOpenRouter: (m) => m !== 'vendor/unusable'
     })
     expect(chain.map((a) => `${a.provider}:${a.model}`)).toEqual([
@@ -230,6 +231,44 @@ describe('fallbackChain', () => {
       'gemini:gemini-4-neon-high',
       'cursor:composer-2.5'
     ])
+  })
+  it('puts every subscription candidate before OpenRouter for a subscription primary', () => {
+    const workers = [
+      { provider: 'openrouter' as const, model: 'vendor/s', tier: 'standard' as const },
+      { provider: 'claude' as const, model: 'claude-sonnet-5-5', tier: 'standard' as const }
+    ]
+    const chain = fallbackChain(workers[1], 'worker', () => [or('vendor/g')], { workers, canUseOpenRouter: () => true })
+    const ids = chain.map((a) => `${a.provider}:${a.model}`)
+    const firstOr = ids.findIndex((i) => i.startsWith('openrouter'))
+    expect(ids.slice(firstOr).every((i) => i.startsWith('openrouter'))).toBe(true)
+    expect(ids.slice(firstOr)).toEqual(['openrouter:vendor/s', 'openrouter:vendor/g'])
+  })
+  it('starts an unpinned OpenRouter primary with subscription candidates', () => {
+    const workers = [
+      { provider: 'openrouter' as const, model: 'vendor/p', tier: 'standard' as const },
+      { provider: 'claude' as const, model: 'claude-sonnet-5-5', tier: 'standard' as const },
+      { provider: 'codex' as const, model: 'gpt-6.1-terra', tier: 'standard' as const }
+    ]
+    const ids = (pinned: boolean) =>
+      fallbackChain(workers[0], 'worker', () => [or('vendor/g')], { workers, pinned, canUseOpenRouter: () => true }).map((a) => `${a.provider}:${a.model}`)
+    expect(ids(false)).toEqual(['claude:claude-sonnet-5-5', 'codex:gpt-6.1-terra', 'claude:claude-opus-5-5', 'codex:gpt-6.1-sol', 'openrouter:vendor/p'])
+    expect(ids(true)[0]).toBe('openrouter:vendor/p')
+  })
+  it('keeps an OpenRouter primary first when the roster has no subscription worker', () => {
+    const workers = [{ provider: 'openrouter' as const, model: 'vendor/p', tier: 'trivial' as const }]
+    expect(fallbackChain(workers[0], 'worker', () => [], { workers, canUseOpenRouter: () => true })[0].model).toBe('vendor/p')
+  })
+  it('does not classify cancelled or non-error budget results as a fallback failure', () => {
+    expect(classifyFallbackFailure({ ...fail('OpenRouter weekly budget exhausted'), cancelled: true, budgetRefused: true })).toBeNull()
+    expect(classifyFallbackFailure({ ...fail('OpenRouter weekly budget exhausted'), isError: false, budgetRefused: true })).toBeNull()
+  })
+  it('classifies a budget refusal as OpenRouter scope and exhausts all OpenRouter agents', () => {
+    expect(classifyFallbackFailure({ ...fail('x'), budgetRefused: true })?.scope).toBe('openrouter')
+    expect(classifyFallbackFailure(fail('OpenRouter weekly budget exhausted'))?.scope).toBe('openrouter')
+    const set = new Set(['openrouter'])
+    expect(isExhausted(set, or('x/a'))).toBe(true)
+    expect(isExhausted(set, opus)).toBe(false)
+    expect(failureExhaustionKey({ scope: 'openrouter' }, or('x/a'))).toBe('openrouter')
   })
   it('does not pull worker tier lists for imageGenerator', () => {
     const workers = [{ provider: 'gemini' as const, model: 'gemini-4-neon-xhigh', tier: 'hard' as const }]
