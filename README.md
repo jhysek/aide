@@ -22,6 +22,85 @@ pnpm test      # parser, routing and git worktree tests
 pnpm typecheck
 ```
 
+## Local macOS DMG
+
+`pnpm build:dmg` builds a **local, ad-hoc-signed** `aIDE.app` and a drag-to-Applications
+DMG. It never publishes, notarizes, looks up signing identities/credentials, or uses a
+Developer ID. This is **not a distribution-ready release**: ad-hoc signing is not trusted
+by Gatekeeper, and a downloaded/quarantined copy may be blocked. For a trusted local
+build, use macOS's explicit Open Anyway workflow if offered; do not disable Gatekeeper
+globally. Distribution to other users needs a separate Developer ID signing/notarization process.
+
+Prerequisites:
+
+- macOS, Node **22.12+**, pnpm (lockfile v9 compatible; pnpm 10 recommended), and Xcode
+  Command Line Tools (`xcode-select --install`, including the compiler, SDK, Python 3 and
+  `make` needed by node-gyp). The script also checks the macOS `ditto`, `hdiutil`, `lipo`,
+  `codesign` and `PlistBuddy` utilities.
+- A normal, matching-architecture development install: `pnpm install --frozen-lockfile`.
+  This downloads Electron and builds the checkout's development native modules. Do this
+  explicitly before packaging, not as an implicit step of the DMG script.
+- The pnpm store must already contain the locked production packages. Staging uses
+  `--offline --prod --frozen-lockfile --ignore-scripts` and fails rather than downloading
+  missing packages or changing the lockfile. The subsequent forced native **source**
+  rebuild may fetch Electron headers/node-gyp tooling if not already cached; provision
+  those caches separately for an offline build. There is no new packaging dependency.
+
+From this repository:
+
+```sh
+pnpm build:dmg                 # executing Node's host architecture (arm64 or x64)
+pnpm build:dmg --arch arm64    # optional; must match the executing Node architecture
+pnpm test:dmg                  # isolated mock tests; no install, build, signing or network
+# equivalent test command: node --test scripts/build-dmg.test.mjs
+```
+
+The script runs `pnpm build`, then copies **all of `out/`**, including the five main
+entries (`index`, `projectTools`, `browserTools`, `agentTools`, `agentGuard`), shared
+chunks, preload, renderer and assets. `Contents/Resources/app/` is intentionally
+unpacked: existing resource paths, dynamic Playwright resolution, and tool scripts run
+with `ELECTRON_RUN_AS_NODE=1` keep working. Electron's RunAsNode fuse is left enabled.
+Only the icon resources used at runtime are added; no source, repository metadata, user
+caches/data, browsers, credentials, or external agent CLIs are copied.
+
+A separate frozen production install in staging resolves pnpm's full transitive runtime
+closure (including `@playwright/mcp` and `playwright-core`), using file copies from the
+store and internal symlinks only. It does not prune/rebuild checkout dependencies.
+`better-sqlite3` and `node-pty` are forcibly rebuilt from source **in staging** for the
+installed Electron version and target architecture. Native architecture, node-pty's
+executable `spawn-helper`, signature validity, SQLite in-memory access, PTY startup and
+dynamic Playwright imports are checked before creating the image. This is not a full
+GUI smoke test. The app uses bundle ID `dev.aide.desktop`, the package version, and
+`resources/icon.icns`.
+
+Default output: **`dist/dmg/aIDE-<package-version>-<arch>.dmg`** (currently, for example,
+`dist/dmg/aIDE-0.1.0-arm64.dmg`). Open it and copy `aIDE.app` to Applications. The owned
+staging directory `dist/dmg/.build-dmg/` is removed on success/failure; the selected
+version/architecture's old DMG is removed when a build starts so failure cannot leave a
+stale success. Other `dist/` files and other DMG versions are preserved. Symlinked
+output/staging paths are rejected. A pre-existing staging directory blocks a second
+build; after an interrupted/killed process, inspect it and remove **only**
+`dist/dmg/.build-dmg/` once you know no build is active.
+
+Only same-host **arm64/x64** builds are supported, not cross-compilation or universal
+images. Under Rosetta, x64 Node means an x64 build; use an x64 Electron install/toolchain
+too. For native Apple Silicon output, run arm64 Node/pnpm with matching arm64 Electron.
+The script checks the actual installed Electron architecture/version and rejects a
+mismatch before building. It uses that installed Electron version for native rebuilding;
+keep the development install synchronized with `pnpm-lock.yaml`.
+
+On the destination Mac, git and the configured agent CLIs still need to be installed and
+authenticated as described above. Browser tools need an installed Chromium-family browser
+(or `AIDE_BROWSER_EXECUTABLE_PATH` pointing to one); the app's existing browser setup may
+also provision Playwright's browser cache at runtime. Browser downloads/caches are not
+bundled. The packaging process does not authenticate or run an agent/browser.
+
+The tests import the script without launching it and inject subprocesses plus in-memory
+build/install/native fixtures. Focused filesystem fixtures live only under
+`scripts/.dmg-test-*` and are cleaned afterward, never in OS temp or real
+`node_modules/`, `out/` or `dist/`. Passing these tests does **not** establish that a real
+DMG was built or that the packaged GUI works.
+
 ## OpenRouter and weekly spending
 
 Open **Settings → OpenRouter & spending** (menu button at the top right of the title bar, or the command palette). Save an OpenRouter inference key (use **Change key** later to replace it), then use **Add models from OpenRouter** to pick models. Use
@@ -96,7 +175,8 @@ data folder.
 - `resources/icon.png` and `resources/icons/*.png` – Linux / general use
 - `src/renderer/public/favicon.png` – renderer favicon
 
-The `.icns`/`.ico` files are for future packaging; the running app uses `icon.png`.
+The local macOS DMG uses `.icns` for the application bundle; `.ico` is reserved for future
+Windows packaging. The running app uses `icon.png`.
 
 ## How it works
 
