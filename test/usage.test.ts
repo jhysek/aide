@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { normalizeAgyUsage, normalizeClaudeUsage, normalizeCodexApiUsage, normalizeCodexRateLimits } from '../src/main/usage'
+import { claudeTokenState, normalizeAgyUsage, normalizeClaudeUsage, normalizeCodexApiUsage, normalizeCodexRateLimits } from '../src/main/usage'
 
 describe('normalizeClaudeUsage', () => {
   it('maps windows, handles missing resets_at and clamps', () => {
@@ -84,5 +84,18 @@ describe('garbage input', () => {
       expect(normalizeCodexRateLimits(g, 0)).toEqual({ fiveHour: null, weekly: null })
       expect(normalizeAgyUsage(g)).toEqual({ fiveHour: null, weekly: null })
     }
+  })
+})
+
+describe('claudeTokenState', () => {
+  const now = 1_000_000
+  it('classifies credentials', () => {
+    expect(claudeTokenState(null, now)).toBe('missing')
+    expect(claudeTokenState({}, now)).toBe('missing')
+    expect(claudeTokenState({ accessToken: 't' }, now)).toBe('valid')
+    expect(claudeTokenState({ accessToken: 't', expiresAt: now + 1 }, now)).toBe('valid')
+    expect(claudeTokenState({ accessToken: 't', expiresAt: now - 1, refreshToken: 'r' }, now)).toBe('stale')
+    expect(claudeTokenState({ accessToken: 't', expiresAt: now - 1 }, now)).toBe('expired')
+    expect(claudeTokenState({ accessToken: 't', expiresAt: now - 1, refreshToken: '' }, now)).toBe('expired')
   })
 })

@@ -105,28 +105,60 @@ const base = (provider: SubscriptionProvider, email?: string): ProviderUsage => 
   return { provider, status: 'unavailable', fiveHour: null, weekly: null, fetchedAt: Date.now(), ...(accountLabel ? { accountLabel } : {}) }
 }
 
+export type ClaudeTokenState = 'missing' | 'valid' | 'stale' | 'expired'
+
+/** stale = access token past expiresAt but a refreshToken exists (the Claude CLI renews it on its next run). */
+export function claudeTokenState(creds: Record<string, unknown> | null | undefined, now = Date.now()): ClaudeTokenState {
+  if (!creds || typeof creds.accessToken !== 'string' || !creds.accessToken) return 'missing'
+  const exp = num(creds.expiresAt)
+  if (exp === null || exp >= now) return 'valid'
+  return typeof creds.refreshToken === 'string' && creds.refreshToken.length > 0 ? 'stale' : 'expired'
+}
+
+const STALE_HINT = 'Usage updates after your next Claude run'
+const lastGoodClaude = new Map<string, ProviderUsage>()
+
+function claudeAccountKey(): string {
+  try {
+    return activeAccountId('claude') || 'default'
+  } catch {
+    return 'default'
+  }
+}
+
 async function fetchClaude(): Promise<ProviderUsage> {
   const out = base('claude')
   const { creds } = await claudeCredentials(activeDir('claude'))
-  const token = creds && typeof creds.accessToken === 'string' ? creds.accessToken : null
-  if (!token) return { ...out, message: `Not logged in — log in in ${LOGIN_HINT}` }
-  const exp = num(creds!.expiresAt)
-  if (exp !== null && exp < Date.now()) return { ...out, message: `Login expired — log in again in ${LOGIN_HINT}` }
-  const plan = typeof creds!.subscriptionType === 'string' ? creds!.subscriptionType : undefined
+  const plan = creds && typeof creds.subscriptionType === 'string' ? creds.subscriptionType : undefined
+  const key = claudeAccountKey()
+  // Never renew the token ourselves: that would rotate the refresh token and break the CLI's login.
+  const stale = (): ProviderUsage => {
+    const last = lastGoodClaude.get(key)
+    return last ? { ...last, message: STALE_HINT } : { ...out, status: 'unavailable', plan, message: STALE_HINT }
+  }
+  const state = claudeTokenState(creds)
+  if (state === 'missing') return { ...out, message: `Not logged in — log in in ${LOGIN_HINT}` }
+  if (state === 'expired') return { ...out, message: `Login expired — log in again in ${LOGIN_HINT}` }
+  if (state === 'stale') return stale()
+  const refreshable = typeof creds!.refreshToken === 'string' && creds!.refreshToken.length > 0
   try {
     const res = await fetch('https://api.anthropic.com/api/oauth/usage', {
       headers: {
-        Authorization: `Bearer ${token}`,
+        Authorization: `Bearer ${creds!.accessToken}`,
         'anthropic-beta': 'oauth-2025-04-20',
         'Content-Type': 'application/json',
         'User-Agent': 'aide'
       },
       signal: AbortSignal.timeout(8000)
     })
-    if (res.status === 401 || res.status === 403) return { ...out, message: `Login expired — log in again in ${LOGIN_HINT}` }
+    if (res.status === 401 || res.status === 403) {
+      return refreshable ? stale() : { ...out, message: `Login expired — log in again in ${LOGIN_HINT}` }
+    }
     if (!res.ok) return { ...out, status: 'error', message: `HTTP ${res.status}` }
     const w = normalizeClaudeUsage(await res.json())
-    return { ...out, status: 'ok', ...w, plan, source: 'api' }
+    const result: ProviderUsage = { ...out, status: 'ok', ...w, plan, source: 'api' }
+    lastGoodClaude.set(key, result)
+    return result
   } catch (e) {
     return { ...out, status: 'error', message: e instanceof Error && e.name === 'TimeoutError' ? 'Timed out' : 'Request failed' }
   }

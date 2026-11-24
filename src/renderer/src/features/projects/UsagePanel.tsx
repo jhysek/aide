@@ -101,6 +101,11 @@ function Provider({ name, u }: { name: string; u: ProviderUsage }) {
         <>
           <WindowRow label="5h" w={u.fiveHour} />
           <WindowRow label="Week" w={u.weekly} />
+          {u.message && (
+            <div className="truncate text-[9px] text-faint" title={u.message}>
+              {u.message}
+            </div>
+          )}
         </>
       ) : (
         <div className="truncate text-[11px] text-muted" title={u.message}>
