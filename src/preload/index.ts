@@ -101,7 +101,8 @@ const api: AideApi = {
   usage: invoke(IPC.usage) as AideApi['usage'],
   keepAwake: {
     get: invoke(IPC.keepAwakeGet) as AideApi['keepAwake']['get'],
-    set: invoke(IPC.keepAwakeSet) as AideApi['keepAwake']['set']
+    set: invoke(IPC.keepAwakeSet) as AideApi['keepAwake']['set'],
+    setUntilFinished: invoke(IPC.keepAwakeSetUntilFinished) as AideApi['keepAwake']['setUntilFinished']
   },
   chat: {
     history: invoke(IPC.chatHistory) as AideApi['chat']['history'],

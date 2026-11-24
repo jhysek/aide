@@ -34,6 +34,7 @@ vi.mock('../src/main/agents/registry', () => ({ getAdapter: vi.fn() }))
 vi.mock('../src/main/chat/service', () => ({ chatHistory: () => ({ activeMessageId: null, messages: [] }) }))
 vi.mock('../src/main/terminal/ptyManager', () => ({ killTerminal: vi.fn() }))
 vi.mock('../src/main/sleepGuard', () => ({ setKeepAwake: vi.fn() }))
+vi.mock('../src/main/power/keepAwake', () => ({ setTasksRunning: vi.fn() }))
 
 let dir: string, project: Project, session: BridgeSession, valid: boolean
 let launches: { opts: AgentRunOptions; finish: (result?: Partial<AgentResult>) => void }[]

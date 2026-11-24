@@ -71,8 +71,9 @@ interface State {
   extraTerminals: Record<string, TerminalTab[]>
   activeTerminalId: Record<string, string>
 
-  keepAwake: { enabled: boolean; supported: boolean }
+  keepAwake: { enabled: boolean; supported: boolean; untilFinished: boolean }
   setKeepAwake(enabled: boolean): Promise<void>
+  setKeepAwakeUntilFinished(enabled: boolean): Promise<void>
 
   init(): Promise<void>
   setActiveProject(id: string): void
@@ -139,10 +140,17 @@ export const useStore = create<State>((set, get) => ({
   extraTerminals: {},
   activeTerminalId: {},
 
-  keepAwake: { enabled: false, supported: true },
+  keepAwake: { enabled: false, supported: true, untilFinished: false },
   async setKeepAwake(enabled) {
     try {
       set({ keepAwake: await api.keepAwake.set(enabled) })
+    } catch (e) {
+      toast.error('Could not change keep awake', { description: String(e) })
+    }
+  },
+  async setKeepAwakeUntilFinished(enabled) {
+    try {
+      set({ keepAwake: await api.keepAwake.setUntilFinished(enabled) })
     } catch (e) {
       toast.error('Could not change keep awake', { description: String(e) })
     }

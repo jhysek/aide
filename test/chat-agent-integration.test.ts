@@ -19,6 +19,7 @@ import type { AgentResult, AgentRunOptions } from '../src/main/agents/types'
 vi.mock('../src/main/agents/registry', () => ({ getAdapter: vi.fn(), listModels: vi.fn(() => []) }))
 vi.mock('../src/main/terminal/ptyManager', () => ({ killTerminal: vi.fn() }))
 vi.mock('../src/main/sleepGuard', () => ({ setKeepAwake: vi.fn() }))
+vi.mock('../src/main/power/keepAwake', () => ({ setTasksRunning: vi.fn() }))
 vi.mock('../src/main/usage', () => ({ getSubscriptionUsage: vi.fn() }))
 vi.mock('electron', () => ({ powerSaveBlocker: { start: vi.fn(() => 1), stop: vi.fn() } }))
 

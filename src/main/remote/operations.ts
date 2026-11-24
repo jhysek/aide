@@ -1,6 +1,6 @@
 import { desktopStatus } from './desktopStatus'
 import { getSubscriptionUsage } from '../usage'
-import { getKeepAwake, setKeepAwake } from '../power/keepAwake'
+import { getKeepAwake, setKeepAwake, setKeepAwakeUntilFinished } from '../power/keepAwake'
 import { getNotification } from './notifications'
 import * as repo from '../repo'
 import { listDocuments, readDocument } from '../documents'
@@ -175,6 +175,12 @@ export const operations: Readonly<Record<string, Operation>> = Object.freeze({
   'keepAwake.get': operation('query', v.object({}), () => getKeepAwake()),
   'keepAwake.set': operation('mutation', v.object({ enabled: v.boolean }), (p) => {
     try { return setKeepAwake(p.enabled) } catch (error) {
+      console.warn('Keep awake failed:', error)
+      throw new ServiceError('internal', 'Keeping the computer awake is not supported on this system.')
+    }
+  }),
+  'keepAwake.setUntilFinished': operation('mutation', v.object({ enabled: v.boolean }), (p) => {
+    try { return setKeepAwakeUntilFinished(p.enabled) } catch (error) {
       console.warn('Keep awake failed:', error)
       throw new ServiceError('internal', 'Keeping the computer awake is not supported on this system.')
     }

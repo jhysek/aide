@@ -6,7 +6,7 @@ vi.mock('electron', () => ({ powerSaveBlocker: { start: vi.fn(() => 7), stop: vi
 
 import { spawn } from 'node:child_process'
 import { powerSaveBlocker } from 'electron'
-import { getKeepAwake, onKeepAwakeChange, setKeepAwake, stopKeepAwake } from '../src/main/power/keepAwake'
+import { getKeepAwake, onKeepAwakeChange, setKeepAwake, setKeepAwakeUntilFinished, setTasksRunning, stopKeepAwake } from '../src/main/power/keepAwake'
 import { operations } from '../src/main/remote/operations'
 
 const child = () => Object.assign(new EventEmitter(), { kill: vi.fn() })
@@ -28,7 +28,7 @@ describe('keep awake service', () => {
   it('spawns caffeinate once and kills it when disabled', () => {
     const c = child()
     vi.mocked(spawn).mockReturnValue(c as never)
-    expect(setKeepAwake(true)).toEqual({ enabled: true, supported: true })
+    expect(setKeepAwake(true)).toEqual({ enabled: true, supported: true, untilFinished: false })
     setKeepAwake(true)
     expect(spawn).toHaveBeenCalledTimes(1)
     expect(spawn).toHaveBeenCalledWith('/usr/bin/caffeinate', ['-dis', '-w', String(process.pid)], { stdio: 'ignore' })
@@ -45,7 +45,7 @@ describe('keep awake service', () => {
     setKeepAwake(true)
     a.emit('exit')
     expect(getKeepAwake().enabled).toBe(false)
-    expect(listener).toHaveBeenLastCalledWith({ enabled: false, supported: true })
+    expect(listener).toHaveBeenLastCalledWith({ enabled: false, supported: true, untilFinished: false })
     setKeepAwake(true)
     a.emit('exit')
     expect(getKeepAwake().enabled).toBe(true)
@@ -66,10 +66,65 @@ describe('keep awake service', () => {
   })
 })
 
+describe('keep awake until finished', () => {
+  it('holds only while tasks run, without duplicate spawns', () => {
+    const a = child()
+    const b = child()
+    vi.mocked(spawn).mockReturnValueOnce(a as never).mockReturnValueOnce(b as never)
+    expect(setKeepAwakeUntilFinished(true)).toEqual({ enabled: false, supported: true, untilFinished: true })
+    expect(spawn).not.toHaveBeenCalled()
+    setTasksRunning(true)
+    setTasksRunning(true)
+    expect(spawn).toHaveBeenCalledTimes(1)
+    expect(spawn).toHaveBeenCalledWith('/usr/bin/caffeinate', ['-dis', '-w', String(process.pid)], { stdio: 'ignore' })
+    setTasksRunning(false)
+    expect(a.kill).toHaveBeenCalledTimes(1)
+    expect(getKeepAwake().untilFinished).toBe(true)
+    setTasksRunning(true)
+    expect(spawn).toHaveBeenCalledTimes(2)
+    setKeepAwakeUntilFinished(false)
+    expect(b.kill).toHaveBeenCalledTimes(1)
+  })
+
+  it('does not release while the manual switch is on', () => {
+    const c = child()
+    vi.mocked(spawn).mockReturnValue(c as never)
+    setKeepAwake(true)
+    setKeepAwakeUntilFinished(true)
+    setTasksRunning(true)
+    setTasksRunning(false)
+    expect(spawn).toHaveBeenCalledTimes(1)
+    expect(c.kill).not.toHaveBeenCalled()
+  })
+
+  it('resets both flags and notifies on unexpected exit', () => {
+    const c = child()
+    vi.mocked(spawn).mockReturnValue(c as never)
+    const listener = vi.fn()
+    const off = onKeepAwakeChange(listener)
+    setKeepAwakeUntilFinished(true)
+    setTasksRunning(true)
+    listener.mockClear()
+    c.emit('exit')
+    expect(listener).toHaveBeenLastCalledWith({ enabled: false, supported: true, untilFinished: false })
+    off()
+  })
+
+  it('setTasksRunning never throws when acquiring fails', () => {
+    vi.mocked(spawn).mockImplementation(() => { throw new Error('ENOENT') })
+    vi.mocked(powerSaveBlocker.start).mockImplementationOnce(() => { throw new Error('no') })
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    setKeepAwakeUntilFinished(true)
+    expect(() => setTasksRunning(true)).not.toThrow()
+    warn.mockRestore()
+  })
+})
+
 describe('keep awake operations', () => {
   it('are allowlisted with the right kinds', () => {
     expect(operations['keepAwake.get']).toMatchObject({ kind: 'query', permission: 'read' })
     expect(operations['keepAwake.set']).toMatchObject({ kind: 'mutation', permission: 'control' })
+    expect(operations['keepAwake.setUntilFinished']).toMatchObject({ kind: 'mutation', permission: 'control' })
   })
 
   it('validates enabled as a boolean', () => {
@@ -77,6 +132,9 @@ describe('keep awake operations', () => {
     expect(validate({ enabled: true })).toEqual({ enabled: true })
     expect(() => validate({ enabled: 'yes' })).toThrow()
     expect(() => validate({})).toThrow()
+    const until = operations['keepAwake.setUntilFinished'].validate
+    expect(until({ enabled: false })).toEqual({ enabled: false })
+    expect(() => until({ enabled: 1 })).toThrow()
     expect(() => operations['keepAwake.get'].validate({})).not.toThrow()
   })
 })

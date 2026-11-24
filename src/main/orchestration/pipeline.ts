@@ -22,6 +22,7 @@ import * as repo from '../repo'
 import { DEFAULT_ACCOUNT_ID } from '@shared/subscriptions'
 import { accountExists, activeAccountId } from '../subscriptions/store'
 import { setKeepAwake } from '../sleepGuard'
+import { setTasksRunning } from '../power/keepAwake'
 import { loadProjectContext, projectInstructions, toolsInstructions } from './context'
 import { buildProjectToolsContext, projectToolsEnabled, writeProjectToolsContext } from '../projectTools/snapshot'
 import { projectToolsScript } from '../projectTools/script'
@@ -234,7 +235,10 @@ function partitionTaskAttachments(
 }
 
 const active = new Map<string, Control>()
-const syncKeepAwake = () => setKeepAwake(active.size > 0)
+const syncKeepAwake = () => {
+  setKeepAwake(active.size > 0)
+  setTasksRunning(active.size > 0)
+}
 
 export function isRunning(taskId: string): boolean {
   return active.has(taskId)

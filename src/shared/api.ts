@@ -76,8 +76,9 @@ export interface AideApi {
   models(): Promise<ModelOption[]>
   usage(opts?: { force?: boolean }): Promise<SubscriptionUsage>
   keepAwake: {
-    get(): Promise<{ enabled: boolean; supported: boolean }>
-    set(enabled: boolean): Promise<{ enabled: boolean; supported: boolean }>
+    get(): Promise<{ enabled: boolean; supported: boolean; untilFinished: boolean }>
+    set(enabled: boolean): Promise<{ enabled: boolean; supported: boolean; untilFinished: boolean }>
+    setUntilFinished(enabled: boolean): Promise<{ enabled: boolean; supported: boolean; untilFinished: boolean }>
   }
   chat: {
     history(projectId: string): Promise<ChatSnapshot>
@@ -146,7 +147,7 @@ export interface AideApi {
     terminalData(cb: (payload: { id: string; data: string }) => void): () => void
     deployOutput(cb: (payload: { projectId: string; repoPath: string; data: string }) => void): () => void
     terminalExit(cb: (payload: { id: string; code: number }) => void): () => void
-    keepAwakeChanged(cb: (state: { enabled: boolean; supported: boolean }) => void): () => void
+    keepAwakeChanged(cb: (state: { enabled: boolean; supported: boolean; untilFinished: boolean }) => void): () => void
   }
 }
 
@@ -210,6 +211,7 @@ export const IPC = {
   usage: 'usage:get',
   keepAwakeGet: 'keepAwake:get',
   keepAwakeSet: 'keepAwake:set',
+  keepAwakeSetUntilFinished: 'keepAwake:setUntilFinished',
   chatHistory: 'chat:history',
   chatSend: 'chat:send',
   chatAttachmentData: 'chat:attachmentData',

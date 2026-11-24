@@ -14,7 +14,7 @@ import { documents } from '../services/documents'
 import { chat } from '../services/chat'
 import { setChatViewState } from '../chat/notifications'
 import { models, usage } from '../services/system'
-import { getKeepAwake, setKeepAwake as setKeepAwakeService } from '../power/keepAwake'
+import { getKeepAwake, setKeepAwake as setKeepAwakeService, setKeepAwakeUntilFinished } from '../power/keepAwake'
 import { ensureTerminal, killTerminal, resizeTerminal, writeTerminal } from '../terminal/ptyManager'
 import { registerWindowSink } from './windowSink'
 import { authorizeOperation } from '../services/operationContext'
@@ -103,6 +103,7 @@ export function registerIpc(): void {
   handle(IPC.usage, usage)
   handle(IPC.keepAwakeGet, () => getKeepAwake())
   handle(IPC.keepAwakeSet, (enabled: boolean) => setKeepAwakeService(enabled))
+  handle(IPC.keepAwakeSetUntilFinished, (enabled: boolean) => setKeepAwakeUntilFinished(enabled))
   handle(IPC.chatHistory, chat.history)
   handle(IPC.chatSend, chat.send)
   handle(IPC.chatAttachmentData, chat.attachmentData)

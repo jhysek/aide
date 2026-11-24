@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react'
 import { SHOW_MCP_SETTINGS } from '@/lib/features'
-import { Bot, Coffee, Command, KeyRound, Menu, Plug, Settings2, Smartphone } from 'lucide-react'
+import { Bot, Coffee, Command, Hourglass, KeyRound, Menu, Plug, Settings2, Smartphone } from 'lucide-react'
 import { Button, Kbd } from '@/components/ui'
 import { cn } from '@/lib/cn'
 import { mod } from '@/lib/format'
@@ -12,6 +12,7 @@ export function AppMenu() {
   const set = useStore((s) => s.set)
   const keepAwake = useStore((s) => s.keepAwake)
   const setKeepAwake = useStore((s) => s.setKeepAwake)
+  const setKeepAwakeUntilFinished = useStore((s) => s.setKeepAwakeUntilFinished)
   useEffect(() => {
     if (!open) return
     const down = (e: MouseEvent) => { if (!root.current?.contains(e.target as Node)) setOpen(false) }
@@ -37,23 +38,43 @@ export function AppMenu() {
           {SHOW_MCP_SETTINGS && <MenuItem icon={<Plug size={14} />} onClick={() => openSettings('mcp')}>MCP servers</MenuItem>}
           {keepAwake.supported && <>
             <div className="my-1.5 border-t border-line" role="separator" />
-            <div className="flex items-center gap-2 rounded-lg px-2 py-1.5" title="Prevents display and system sleep while on">
-              <Coffee size={14} className={keepAwake.enabled ? 'text-accent' : 'text-faint'} />
-              <span className="flex-1">Keep computer awake</span>
-              <button
-                type="button"
-                role="switch"
-                aria-checked={keepAwake.enabled}
-                aria-label="Keep computer awake"
-                onClick={() => void setKeepAwake(!keepAwake.enabled)}
-                className={cn('relative h-4 w-7 shrink-0 rounded-full transition-colors', keepAwake.enabled ? 'bg-accent' : 'bg-white/15')}
-              >
-                <span className={cn('absolute left-0.5 top-0.5 h-3 w-3 rounded-full bg-white transition-transform', keepAwake.enabled && 'translate-x-3')} />
-              </button>
-            </div>
+            <SwitchRow
+              icon={<Coffee size={14} />}
+              label="Keep computer awake"
+              title="Prevents display and system sleep while on"
+              checked={keepAwake.enabled}
+              onToggle={() => void setKeepAwake(!keepAwake.enabled)}
+            />
+            <SwitchRow
+              icon={<Hourglass size={14} />}
+              label="Keep awake until finished"
+              title="Prevents sleep while tasks are running; allows sleep once all tasks finish"
+              checked={keepAwake.untilFinished}
+              dim={keepAwake.enabled}
+              onToggle={() => void setKeepAwakeUntilFinished(!keepAwake.untilFinished)}
+            />
           </>}
         </div>
       )}
+    </div>
+  )
+}
+
+function SwitchRow({ icon, label, title, checked, dim, onToggle }: { icon: ReactNode; label: string; title: string; checked: boolean; dim?: boolean; onToggle: () => void }) {
+  return (
+    <div className={cn('flex items-center gap-2 rounded-lg px-2 py-1.5', dim && 'opacity-60')} title={title}>
+      <span className={checked ? 'text-accent' : 'text-faint'}>{icon}</span>
+      <span className="flex-1">{label}</span>
+      <button
+        type="button"
+        role="switch"
+        aria-checked={checked}
+        aria-label={label}
+        onClick={onToggle}
+        className={cn('relative h-4 w-7 shrink-0 rounded-full transition-colors', checked ? 'bg-accent' : 'bg-white/15')}
+      >
+        <span className={cn('absolute left-0.5 top-0.5 h-3 w-3 rounded-full bg-white transition-transform', checked && 'translate-x-3')} />
+      </button>
     </div>
   )
 }
