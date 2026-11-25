@@ -126,6 +126,8 @@ export function repoScanDepth(settings: Pick<ProjectSettings, 'repoScanDepth'>):
 
 export interface RepoFile {
   path: string
+  /** Source path of a rename. */
+  origPath?: string
   /** Porcelain status letters for the index / worktree side ('.' = unchanged). */
   index: string
   worktree: string

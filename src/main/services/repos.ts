@@ -1,6 +1,6 @@
 import type { AideApi } from '@shared/api'
 import type { Service } from './types'
-import { isAbsolute, join, relative, resolve } from 'node:path'
+import { dirname, isAbsolute, join, relative, resolve } from 'node:path'
 import { realpathSync } from 'node:fs'
 import { ServiceError } from './errors'
 import { getDeployCommand } from '@shared/deployCommands'
@@ -53,13 +53,16 @@ export function assertRepoFile(projectId: string, repoPath: string, file?: strin
   const path = resolve(abs, file)
   const rel = relative(abs, path)
   if (isAbsolute(file) || rel.startsWith('..') || isAbsolute(rel) || file.startsWith(':')) throw new ServiceError('forbidden', 'File is outside the repository.')
-  try {
-    const real = relative(realpathSync(abs), realpathSync(path))
+  // Deleted tracked files are still valid targets, also when a file replaced their folder:
+  // check the nearest existing path so a symlinked parent cannot lead outside.
+  for (let target = path; target !== resolve(abs); target = dirname(target)) {
+    let real: string
+    try { real = relative(realpathSync(abs), realpathSync(target)) } catch (error) {
+      if (['ENOENT', 'ENOTDIR'].includes((error as NodeJS.ErrnoException).code ?? '')) continue
+      throw error
+    }
     if (real.startsWith('..') || isAbsolute(real)) throw new ServiceError('forbidden', 'File is outside the repository.')
-  } catch (error) {
-    if (error instanceof ServiceError) throw error
-    // Deleted tracked files are still valid diff targets.
-    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+    return
   }
 }
 
@@ -95,6 +98,11 @@ export function executeRepoApproval(projectId: string, action: Extract<ChatAppro
         (data) => emit.deployOutput(projectId, action.repo, data))
     }
   })
+}
+
+/** Remote-only entry point: deliberately not part of AideApi. */
+export function discardFiles(projectId: string, p: string, files: string[]) {
+  return repositoryOperation(projectId, p, () => {}, (r) => gitRepos.discard(r.abs, files, r.nested))
 }
 
 export const repos: Service<AideApi['repos']> = {

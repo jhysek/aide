@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { mkdtempSync, mkdirSync, readdirSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
 import { execFileSync } from 'node:child_process'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -236,6 +236,250 @@ describe('remote repo push and deploy', () => {
     expect(out.message.endsWith('aaaEND')).toBe(true)
     expect(out.message.length).toBe(64 * 1024 + 'Earlier output truncated.\n'.length)
     expect(await remoteRepoAction({ ok: false, message: 'short' })).toEqual({ ok: false, message: 'short' })
+  })
+})
+
+describe('remote repo stage, unstage, commit and discard', () => {
+  const base = () => ({ projectId: project.id, repoPath: '.' })
+  const git = (...args: string[]) => execFileSync('git', args, { cwd: project.path, encoding: 'utf8' })
+  const path = (file: string) => join(project.path, file)
+  const write = (file: string, text: string) => writeFileSync(path(file), text)
+  const read = (file: string) => readFileSync(path(file), 'utf8')
+  const status = () => git('status', '--porcelain', '-uall')
+  let command = 0
+  const run = (op: string, params: Record<string, unknown>) => call(`repos.${op}`, { ...base(), ...params }, `git-${++command}`)
+  const done = (message: string) => ({ ok: true, result: { ok: true, message } })
+  const init = () => {
+    git('init', '-q', '-b', 'main')
+    git('config', 'user.name', 'Test')
+    git('config', 'user.email', 'test@example.com')
+    git('config', 'commit.gpgsign', 'false')
+  }
+  const seed = (...files: string[]) => {
+    for (const file of files) write(file, `${file} original\n`)
+    git('add', '-A')
+    git('commit', '-q', '-m', 'seed')
+  }
+
+  it.each([
+    ['repos.stage', { files: 'all' }], ['repos.unstage', { files: 'all' }],
+    ['repos.commit', { message: 'm' }], ['repos.discard', { files: ['a'] }]
+  ])('%s is a control mutation needing a commandId and a known repo', async (op, extra) => {
+    const params = { ...base(), ...extra }
+    expect(operations[op]).toMatchObject({ kind: 'mutation', permission: 'control' })
+    expect(await call(op, params, 'c1', 'reader')).toMatchObject({ ok: false, error: { code: 'forbidden' } })
+    expect(await call(op, params)).toMatchObject({ ok: false })
+    expect(await call(op, { ...params, repoPath: 'missing' }, 'c2')).toMatchObject({ ok: false, error: { code: 'not_found' } })
+    expect(await call(op, { ...params, repoPath: '../other' }, 'c3')).toMatchObject({ ok: false, error: { code: 'forbidden' } })
+  })
+  it('validates files and messages', async () => {
+    init()
+    for (const op of ['stage', 'unstage', 'discard']) {
+      for (const files of [[], [''], ['a\0b'], ['x'.repeat(4097)], Array(1001).fill('a'), 'a', undefined]) {
+        expect(await run(op, { files })).toMatchObject({ ok: false, error: { code: 'invalid_request' } })
+      }
+    }
+    expect(await run('discard', { files: 'all' })).toMatchObject({ ok: false, error: { code: 'invalid_request' } })
+    for (const message of ['', '  ', 'x'.repeat(10_001)]) {
+      expect(await run('commit', { message })).toMatchObject({ ok: false, error: { code: 'invalid_request' } })
+    }
+  })
+  it('forbids paths outside the repo, under .aide and in or around nested repos', async () => {
+    init()
+    mkdirSync(path('libs/nested'), { recursive: true })
+    execFileSync('git', ['init', '-q'], { cwd: path('libs/nested') })
+    write('libs/nested/f', 'keep')
+    write('ok', 'ok')
+    repo.updateProject(project.id, { settings: { ...repo.getProject(project.id).settings, repos: ['.', 'libs/nested'] } })
+    for (const op of ['stage', 'unstage', 'discard']) {
+      for (const file of ['../x', path('ok'), ':(glob)*', '.', '.aide', '.aide/x', './.aide/x', 'libs', 'libs/nested', 'libs/nested/f', 'ok/../libs/nested/f']) {
+        expect(await run(op, { files: ['ok', file] }), `${op} ${file}`).toMatchObject({ ok: false, error: { code: 'forbidden' } })
+      }
+    }
+    expect(status()).toContain('?? ok')
+    expect(read('libs/nested/f')).toBe('keep')
+  })
+  it('stages and commits', async () => {
+    init()
+    expect(await run('commit', { message: 'empty' })).toEqual({ ok: true, result: { ok: false, message: 'Nothing is staged.' } })
+    write('a', 'a')
+    write('b', 'b')
+    expect(await run('stage', { files: ['a'] })).toEqual(done('Staged.'))
+    expect(status()).toBe('A  a\n?? b\n')
+    expect(await run('commit', { message: 'first commit' })).toMatchObject({ ok: true, result: { ok: true } })
+    expect(git('log', '--format=%s')).toBe('first commit\n')
+    expect(await run('stage', { files: 'all' })).toEqual(done('Staged.'))
+    expect(status()).toBe('A  b\n')
+  })
+  it.each([false, true])('unstages (with commits: %s)', async (commits) => {
+    init()
+    if (commits) seed('seed')
+    write('a', 'a')
+    write('b', 'b')
+    git('add', '-A')
+    write('a', 'edited after staging')
+    expect(await run('unstage', { files: ['a'] })).toEqual(done('Unstaged.'))
+    expect(status()).toBe('A  b\n?? a\n')
+    expect(await run('unstage', { files: 'all' })).toEqual(done('Unstaged.'))
+    expect(status()).toBe('?? a\n?? b\n')
+    expect(read('a')).toBe('edited after staging')
+  })
+  it('discards every kind of change', async () => {
+    init()
+    seed('modified', 'both', 'deleted', 'removed', 'old', 'kept')
+    write('modified', 'x')
+    write('both', 'staged')
+    git('add', 'both')
+    write('both', 'unstaged')
+    rmSync(path('deleted'))
+    git('rm', '-q', 'removed')
+    git('mv', 'old', 'new')
+    write('added', 'added')
+    git('add', 'added')
+    write('untracked', 'u')
+    write('kept', 'still changed')
+    const files = ['modified', 'both', 'deleted', 'removed', 'new', 'added', 'untracked']
+    expect(await run('discard', { files })).toEqual(done('Discarded changes in 7 file(s).'))
+    expect(status()).toBe(' M kept\n')
+    for (const file of ['modified', 'both', 'deleted', 'removed', 'old']) expect(read(file)).toBe(`${file} original\n`)
+    for (const file of ['new', 'added', 'untracked']) expect(existsSync(path(file))).toBe(false)
+  })
+  it('discards staged files in a repo with no commits', async () => {
+    init()
+    write('a', 'a')
+    git('add', 'a')
+    write('a', 'edited')
+    expect(await run('discard', { files: ['a'] })).toEqual(done('Discarded changes in 1 file(s).'))
+    expect(status()).toBe('')
+    expect(existsSync(path('a'))).toBe(false)
+  })
+  it('discards conflicted files back to HEAD', async () => {
+    init()
+    seed('edit', 'theirsDeleted', 'oursDeleted')
+    git('checkout', '-q', '-b', 'side')
+    write('edit', 'side')
+    git('rm', '-q', 'theirsDeleted')
+    write('oursDeleted', 'side')
+    write('both', 'side')
+    git('add', '-A')
+    git('commit', '-q', '-m', 'side')
+    git('checkout', '-q', 'main')
+    write('edit', 'main')
+    write('theirsDeleted', 'main')
+    git('rm', '-q', 'oursDeleted')
+    write('both', 'main')
+    git('add', '-A')
+    git('commit', '-q', '-m', 'main')
+    expect(() => git('merge', 'side')).toThrow()
+    const files = ['edit', 'theirsDeleted', 'oursDeleted', 'both']
+    expect(await run('discard', { files })).toEqual(done('Discarded changes in 4 file(s).'))
+    expect(status()).toBe('')
+    for (const file of ['edit', 'theirsDeleted', 'both']) expect(read(file)).toBe('main')
+    expect(existsSync(path('oursDeleted'))).toBe(false)
+  })
+  it('touches nothing when any path has no changes', async () => {
+    init()
+    seed('a', 'clean')
+    write('a', 'changed')
+    for (const file of ['clean', 'missing', './a']) {
+      expect(await run('discard', { files: ['a', file] })).toEqual({ ok: true, result: { ok: false, message: `No changes to discard in ${file}.` } })
+    }
+    expect(read('a')).toBe('changed')
+  })
+  it('treats pathspec characters literally', async () => {
+    init()
+    seed('a', 'b')
+    write('a', 'changed')
+    write('b', 'changed')
+    for (const op of ['stage', 'discard']) {
+      expect(await run(op, { files: [':(glob)**'] })).toMatchObject({ ok: false, error: { code: 'forbidden' } })
+    }
+    expect(await run('discard', { files: ['*'] })).toMatchObject({ result: { ok: false } })
+    expect(status()).toBe(' M a\n M b\n')
+    write('*', 'star')
+    expect(await run('stage', { files: ['*'] })).toEqual(done('Staged.'))
+    expect(status()).toBe('A  *\n M a\n M b\n')
+    expect(await run('unstage', { files: ['*'] })).toEqual(done('Unstaged.'))
+    expect(await run('discard', { files: ['*'] })).toEqual(done('Discarded changes in 1 file(s).'))
+    expect(status()).toBe(' M a\n M b\n')
+    expect(existsSync(path('*'))).toBe(false)
+    seed('*')
+    write('*', 'changed')
+    write('a', 'again')
+    expect(await run('discard', { files: ['*'] })).toEqual(done('Discarded changes in 1 file(s).'))
+    expect(read('*')).toBe('* original\n')
+    expect(read('a')).toBe('again')
+  })
+  it('refuses to overwrite a new file at a renamed path unless it is discarded too', async () => {
+    init()
+    seed('old')
+    git('mv', 'old', 'new')
+    write('old', 'unrelated work')
+    expect(await run('discard', { files: ['new'] })).toMatchObject({ result: { ok: false, message: expect.stringContaining('old') } })
+    expect(read('old')).toBe('unrelated work')
+    expect(existsSync(path('new'))).toBe(true)
+    expect(await run('discard', { files: ['new', 'old'] })).toMatchObject({ result: { ok: true } })
+    expect(status()).toBe('')
+  })
+  it('reverts a case-only rename', async () => {
+    init()
+    seed('name')
+    git('mv', 'name', 'Name')
+    expect(await run('discard', { files: ['Name'] })).toMatchObject({ result: { ok: true } })
+    expect(status()).toBe('')
+    expect(readdirSync(project.path)).toContain('name')
+  })
+  it('does not restore over unrequested files when a file and folder swapped places', async () => {
+    init()
+    seed('x')
+    rmSync(path('x'))
+    mkdirSync(path('x'))
+    write('x/work', 'work')
+    expect(await run('discard', { files: ['x'] })).toMatchObject({ result: { ok: false } })
+    expect(read('x/work')).toBe('work')
+    expect(await run('discard', { files: ['x/work'] })).toMatchObject({ result: { ok: true } })
+    expect(await run('discard', { files: ['x'] })).toMatchObject({ result: { ok: true } })
+    expect(status()).toBe('')
+  })
+  it('discards a tracked file whose folder was replaced by a file', async () => {
+    init()
+    mkdirSync(path('d'))
+    seed('d/f')
+    rmSync(path('d'), { recursive: true })
+    write('d', 'replacement')
+    expect(await run('discard', { files: ['d/f'] })).toMatchObject({ ok: true, result: { ok: false } })
+    expect(read('d')).toBe('replacement')
+    expect(await run('stage', { files: ['d/f'] })).toEqual(done('Staged.'))
+    expect(await run('unstage', { files: ['d/f'] })).toEqual(done('Unstaged.'))
+    expect(read('d')).toBe('replacement')
+    expect(await run('discard', { files: ['d', 'd/f'] })).toEqual(done('Discarded changes in 2 file(s).'))
+    expect(read('d/f')).toBe('d/f original\n')
+    expect(status()).toBe('')
+  })
+  it('forbids missing paths behind a symlink that leaves the repo', async () => {
+    init()
+    mkdirSync(join(dir, 'external'))
+    writeFileSync(join(dir, 'external', 'file'), 'keep')
+    symlinkSync(join(dir, 'external'), path('link'))
+    for (const op of ['stage', 'unstage', 'discard']) {
+      for (const file of ['link', 'link/missing', 'link/missing/deeper', 'link/file/below']) {
+        expect(await run(op, { files: [file] }), `${op} ${file}`).toMatchObject({ ok: false, error: { code: 'forbidden' } })
+      }
+    }
+    expect(readFileSync(join(dir, 'external', 'file'), 'utf8')).toBe('keep')
+  })
+  it('never deletes through a symlinked folder', async () => {
+    init()
+    seed('seed')
+    mkdirSync(path('d'))
+    write('d/f', 'inside')
+    git('add', 'd/f')
+    renameSync(path('d'), join(dir, 'outside'))
+    mkdirSync(path('real'))
+    writeFileSync(path('real/f'), 'target')
+    symlinkSync(path('real'), path('d'))
+    await run('discard', { files: ['d/f'] })
+    expect(read('real/f')).toBe('target')
   })
 })
 

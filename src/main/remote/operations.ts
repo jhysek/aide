@@ -6,7 +6,9 @@ import * as repo from '../repo'
 import { listDocuments, readDocument } from '../documents'
 import { tasks, assertTaskInProject, assertRunInTask } from '../services/tasks'
 import { chat } from '../services/chat'
-import { repos, resolveRepo, statusAll, assertRepoFile } from '../services/repos'
+import { repos, resolveRepo, statusAll, assertRepoFile, discardFiles as discardRepoFiles } from '../services/repos'
+import { isNested } from '../git/repos'
+import { relative, resolve } from 'node:path'
 import { ServiceError } from '../services/errors'
 import { commandStatus, lookupCommand } from './commands'
 import { snapshot, resume } from './sync'
@@ -47,6 +49,26 @@ const stash = v.optional(v.object({ stash: v.optional(v.boolean) }))
 const columns = v.enumeration(['backlog', 'in_progress', 'review', 'done'] as const)
 const repoParams = { ...project, repoPath: v.string(4096, true) }
 const knownRepo = (p: { projectId: string; repoPath: string }) => { resolveRepo(p.projectId, p.repoPath) }
+const fileList = v.array(v.string(4096, true), 1000)
+const discardFiles: v.Validator<string[]> = (value) => {
+  const files = fileList(value)
+  return files.length ? files : v.invalid('Select at least one file.')
+}
+const repoFiles: v.Validator<string[] | 'all'> = (value) => value === 'all' ? value : discardFiles(value)
+/** Every explicit path must be inside the repo, outside .aide/ and clear of nested registered repos. */
+const knownRepoFiles = (p: { projectId: string; repoPath: string; files: string[] | 'all' }) => {
+  const { abs, nested } = resolveRepo(p.projectId, p.repoPath)
+  if (p.files === 'all') return
+  for (const file of p.files) {
+    assertRepoFile(p.projectId, p.repoPath, file)
+    const path = relative(abs, resolve(abs, file))
+    // The repo root and parents of nested repos would pull those repos into the operation.
+    if (!path || path.split('/')[0].toLowerCase() === '.aide' || isNested(path, nested) || nested.some((n) => n.startsWith(`${path}/`))) {
+      throw new ServiceError('forbidden', 'File path is not allowed.')
+    }
+  }
+}
+const repoFileParams = { ...repoParams, files: repoFiles }
 const dimension = (min: number, max: number): v.Validator<number> => (value) => {
   const number = v.integer(value)
   return number >= min && number <= max ? number : v.invalid('Invalid terminal dimensions.')
@@ -161,8 +183,10 @@ const openrouterBudget = (): OpenRouterBudget => budget()
 /** Deliberate allowlist, independent of AideApi. Local dialogs, arbitrary shell,
  * deploy commands, MCP settings, project removal, subscriptions/logins, the
  * OpenRouter key and remote-access settings stay local. Global model settings and
- * project settings are editable through a deliberate field allowlist. Push and deploy are
- * available to controlling devices for registered repositories only. Terminal
+ * project settings are editable through a deliberate field allowlist. Stage, unstage,
+ * commit, discard, push and deploy are available to controlling devices for registered
+ * repositories only; file paths must stay inside the repo, outside .aide/ and nested
+ * repos, and discard needs an explicit file list. Terminal
  * access is available to controlling devices only when explicitly enabled.
  */
 export const operations: Readonly<Record<string, Operation>> = Object.freeze({
@@ -224,6 +248,16 @@ export const operations: Readonly<Record<string, Operation>> = Object.freeze({
   }),
   'repos.status': operation('query', v.object(repoParams), (p) => repos.status(p.projectId, p.repoPath), knownRepo),
   'repos.diff': operation('query', v.object({ ...repoParams, opts: v.optional(v.object({ file: v.optional(v.string(4096, true)), staged: v.optional(v.boolean), untracked: v.optional(v.boolean) })) }), (p) => repos.diff(p.projectId, p.repoPath, p.opts ?? {}), (p) => assertRepoFile(p.projectId, p.repoPath, p.opts?.file)),
+  'repos.stage': operation('mutation', v.object(repoFileParams), async (p) => {
+    await repos.stage(p.projectId, p.repoPath, p.files)
+    return { ok: true, message: 'Staged.' }
+  }, knownRepoFiles),
+  'repos.unstage': operation('mutation', v.object(repoFileParams), async (p) => {
+    await repos.unstage(p.projectId, p.repoPath, p.files)
+    return { ok: true, message: 'Unstaged.' }
+  }, knownRepoFiles),
+  'repos.commit': operation('mutation', v.object({ ...repoParams, message: v.string(10_000, true) }), (p) => remoteRepoAction(repos.commit(p.projectId, p.repoPath, p.message)), knownRepo),
+  'repos.discard': operation('mutation', v.object({ ...repoParams, files: discardFiles }), (p) => remoteRepoAction(discardRepoFiles(p.projectId, p.repoPath, p.files)), knownRepoFiles),
   'repos.push': operation('mutation', v.object(repoParams), (p) => remoteRepoAction(repos.push(p.projectId, p.repoPath)), knownRepo),
   'repos.deploy': operation('mutation', v.object(repoParams), (p) => remoteRepoAction(repos.deploy(p.projectId, p.repoPath)), knownRepo),
   'settings.get': operation('query', v.object({}), () => ({

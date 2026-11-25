@@ -1,4 +1,4 @@
-import { existsSync, readdirSync, readFileSync } from 'node:fs'
+import { existsSync, lstatSync, readdirSync, readFileSync, unlinkSync, type Stats } from 'node:fs'
 import { basename, join, resolve } from 'node:path'
 import { DEFAULT_REPO_SCAN_DEPTH, WORKSPACE_TARGET, repoScanDepth, type RepoActionResult, type RepoFile, type RepoStatus } from '@shared/types'
 import { GitError, commitArgs, git, isRepositoryRoot } from './worktrees'
@@ -147,11 +147,14 @@ export async function repoStatus(absPath: string, relPath = '.', exclude: string
         const fields = l.split(' ')
         const xy = fields[1]
         const path = fields.slice(kind === '1' ? 8 : kind === 'u' ? 10 : 9).join(' ')
-        if (kind === '2') i++ // skip original path
+        // With -z the original path of a rename or copy is the next field. A copy leaves its source in place.
+        const source = kind === '2' ? parts[++i] : undefined
+        const origPath = fields[8]?.startsWith('R') ? source : undefined
         if (path.startsWith('.aide/')) continue
         const conflicted = kind === 'u'
         files.push({
           path,
+          ...(origPath ? { origPath } : {}),
           index: xy[0],
           worktree: xy[1],
           staged: !conflicted && xy[0] !== '.',
@@ -174,7 +177,7 @@ export async function repoStatus(absPath: string, relPath = '.', exclude: string
   }
 }
 
-const isNested = (path: string, nested: string[]) => nested.some((n) => path === n || path === `${n}/` || path.startsWith(`${n}/`))
+export const isNested = (path: string, nested: string[]) => nested.some((n) => path === n || path === `${n}/` || path.startsWith(`${n}/`))
 
 const all = (files: string[] | 'all') => files === 'all'
 
@@ -186,7 +189,7 @@ export async function stage(abs: string, files: string[] | 'all', exclude: strin
   await requireRepository(abs)
   // Nested repos must never be added as embedded gitlinks.
   if (all(files)) await git(abs, ['add', '-A', '--', '.', ...exclude.map((n) => `:(exclude)${n}`)])
-  else if (files.length) await git(abs, ['add', '-A', '--', ...files])
+  else if (files.length) await git(abs, ['--literal-pathspecs', 'add', '-A', '--', ...files])
 }
 
 export async function unstage(abs: string, files: string[] | 'all'): Promise<void> {
@@ -194,8 +197,104 @@ export async function unstage(abs: string, files: string[] | 'all'): Promise<voi
   const paths = all(files) ? ['.'] : files
   if (!paths.length) return
   const hasCommits = await git(abs, ['rev-parse', '--verify', 'HEAD']).then(() => true, () => false)
-  if (hasCommits) await git(abs, ['restore', '--staged', '--', ...paths])
-  else await git(abs, ['rm', '--cached', '-r', '-q', '--', ...paths])
+  if (hasCommits) await git(abs, ['--literal-pathspecs', 'restore', '--staged', '--', ...paths])
+  // -f only affects the index here; without it git refuses files edited after staging.
+  else await git(abs, ['--literal-pathspecs', 'rm', '--cached', '-r', '-f', '-q', '--', ...paths])
+}
+
+/** lstat that treats a missing path (or a file in place of a parent folder) as absent. */
+function statEntry(path: string): Stats | null {
+  try { return lstatSync(path) } catch (error) {
+    if (['ENOENT', 'ENOTDIR'].includes((error as NodeJS.ErrnoException).code ?? '')) return null
+    throw error
+  }
+}
+
+/** The first parent of `path` that is not a real folder (a file or a symlink), relative to the repo. */
+function blockingParent(abs: string, path: string): string | null {
+  const segments = path.split('/')
+  for (let i = 1; i < segments.length; i++) {
+    const parent = segments.slice(0, i).join('/')
+    const stat = statEntry(join(abs, parent))
+    if (!stat) return null
+    if (!stat.isDirectory()) return parent
+  }
+  return null
+}
+
+const hasFiles = (dir: string): boolean => readdirSync(dir, { withFileTypes: true })
+  .some((e) => !e.isDirectory() || hasFiles(join(dir, e.name)))
+
+/** Whether restoring `target` from HEAD would destroy something the caller did not ask to discard. */
+function isObstructed(abs: string, target: string, discarded: Set<string>, renamedTo?: string): boolean {
+  const parent = blockingParent(abs, target)
+  if (parent) return !discarded.has(parent)
+  const stat = statEntry(join(abs, target))
+  if (!stat) return false
+  if (stat.isDirectory()) return hasFiles(join(abs, target))
+  if (discarded.has(target)) return false
+  // A case-only rename on a case-insensitive disk: both names are the same file.
+  const renamed = renamedTo ? statEntry(join(abs, renamedTo)) : null
+  return !renamed || renamed.ino !== stat.ino || renamed.dev !== stat.dev
+}
+
+/** Never follows a symlinked parent and never removes folders. */
+function removeFile(abs: string, path: string): void {
+  if (blockingParent(abs, path)) return
+  const stat = statEntry(join(abs, path))
+  if (stat && !stat.isDirectory()) unlinkSync(join(abs, path))
+}
+
+/**
+ * Reverts the staged and unstaged changes of `files` to HEAD; files HEAD does not have are deleted.
+ * Every path must be a changed file reported by repoStatus, otherwise nothing is touched.
+ */
+export async function discard(abs: string, files: string[], exclude: string[] = []): Promise<RepoActionResult> {
+  await requireRepository(abs)
+  const status = await repoStatus(abs, '.', exclude)
+  if (status.error) return { ok: false, message: status.error }
+  const requested = new Set(files)
+  const origins = new Map<string, string>()
+  const tracked = new Set<string>()
+  for (const path of requested) {
+    const entries = status.files.filter((f) => f.path === path)
+    if (!entries.length || isNested(path, exclude)) return { ok: false, message: `No changes to discard in ${path}.` }
+    // Untracked folders are other repositories; git does not list their files.
+    if (path.endsWith('/')) return { ok: false, message: `Cannot discard the nested repository ${path}.` }
+    for (const entry of entries) {
+      if (!entry.untracked) tracked.add(path)
+      if (!entry.origPath) continue
+      if (entry.origPath.startsWith('.aide/') || isNested(entry.origPath, exclude)) {
+        return { ok: false, message: `Cannot discard ${path}: it was renamed from the protected path ${entry.origPath}.` }
+      }
+      origins.set(path, entry.origPath)
+    }
+  }
+  const literal = (args: string[]) => git(abs, ['--literal-pathspecs', ...args])
+  try {
+    // -r lists files only, so a folder in HEAD never matches a requested path.
+    const candidates = [...requested, ...origins.values()]
+    const head = new Set(status.hasCommits ? (await literal(['ls-tree', '-r', '-z', '--name-only', 'HEAD', '--', ...candidates])).split('\0') : [])
+    const restore = [...new Set(candidates.filter((p) => head.has(p)))]
+    const added = [...requested].filter((p) => !head.has(p) && tracked.has(p))
+    const untracked = [...requested].filter((p) => !head.has(p) && !tracked.has(p))
+    for (const target of restore) {
+      const renamedTo = [...origins].find(([, from]) => from === target)?.[0]
+      if (isObstructed(abs, target, requested, renamedTo)) {
+        return { ok: false, message: `Cannot restore ${target}: other files are in the way.` }
+      }
+    }
+    // Deletions go first so they cannot block the restore.
+    if (untracked.length) await literal(['clean', '-f', '-q', '--', ...untracked])
+    if (added.length) {
+      await literal(['rm', '--cached', '-q', '-f', '--', ...added])
+      for (const path of added) removeFile(abs, path)
+    }
+    if (restore.length) await literal(['restore', '--source=HEAD', '--staged', '--worktree', '--', ...restore])
+    return { ok: true, message: `Discarded changes in ${requested.size} file(s).` }
+  } catch (e: any) {
+    return { ok: false, message: e.message ?? String(e) }
+  }
 }
 
 export async function fileDiff(abs: string, opts: { file?: string; staged?: boolean; untracked?: boolean } = {}): Promise<string> {
