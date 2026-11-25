@@ -710,4 +710,20 @@ while [ ! -f ready ]; do sleep 0.01; done`, timeout)
     const failed = await runShell(join(root, 'absent'), 'true', 10)
     expect(failed).toMatchObject({ ok: false, exitCode: null, timedOut: false })
   })
+
+  it('persists originating message conversationId on approval follow-up schedules and resolves null when cleared', async () => {
+    const conv = repo.createChatConversation(project.id, 'Approval conv')
+    const msgs = repo.recordChatTurn(project.id, 'Run command', { provider: 'codex', model: 'test' }, { source: 'user', conversationId: conv.id })
+    const item = await request(command('printf ok'), true, msgs[1].id)
+    expect(item.conversationId).toBe(conv.id)
+    approve(item.id)
+    await settled(item.id)
+    const followUps = repo.listChatSchedules(project.id).filter((s) => s.approvalId === item.id)
+    expect(followUps).toHaveLength(1)
+    expect(followUps[0].conversationId).toBe(conv.id)
+
+    // Clearing the conversation turns approval.conversationId into null dynamically.
+    repo.clearChatMessages(project.id, conv.id)
+    expect(listApprovals(project.id).find((a) => a.id === item.id)?.conversationId).toBeNull()
+  })
 })

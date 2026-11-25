@@ -1,9 +1,10 @@
 import { describe, expect, it, vi } from 'vitest'
-import type { ChatApproval, ChatMessage, ChatSchedule, ChatSnapshot } from '../src/shared/types'
+import type { ChatApproval, ChatConversation, ChatMessage, ChatSchedule, ChatSnapshot } from '../src/shared/types'
 import {
   bindChatViewState,
   createChatStore,
   isChatTurnBusy,
+  isConversationBusy,
   partitionApprovals,
   type ChatStoreApi
 } from '../src/renderer/src/features/chat/state'
@@ -13,6 +14,24 @@ function deferred<T>() {
   let reject!: (reason: unknown) => void
   const promise = new Promise<T>((yes, no) => { resolve = yes; reject = no })
   return { promise, resolve, reject }
+}
+
+function conversation(
+  id = 'conv-1',
+  projectId = 'p',
+  revision = 0,
+  overrides: Partial<ChatConversation> = {}
+): ChatConversation {
+  return {
+    id,
+    projectId,
+    title: `Conv ${id}`,
+    createdAt: 1,
+    updatedAt: 1,
+    messageCount: 1,
+    revision,
+    ...overrides
+  }
 }
 
 function message(
@@ -35,6 +54,7 @@ function message(
     undoneAt: null,
     id,
     projectId,
+    conversationId: 'conv-1',
     revision,
     status,
     sequence: Number(id) || 1,
@@ -51,6 +71,30 @@ function message(
   }
 }
 
+function snap(
+  messages: ChatMessage[],
+  activeMessageId: string | null = null,
+  overrides: Partial<ChatSnapshot> = {}
+): ChatSnapshot {
+  const convId = overrides.conversationId !== undefined
+    ? overrides.conversationId
+    : messages[0]?.conversationId ?? (messages.length ? 'conv-1' : null)
+  const conversations = overrides.conversations ?? (convId ? [conversation(convId, messages[0]?.projectId ?? 'p', 0, { messageCount: messages.length })] : [])
+  const activeConversationId = overrides.activeConversationId !== undefined
+    ? overrides.activeConversationId
+    : activeMessageId
+      ? messages.find((m) => m.id === activeMessageId)?.conversationId ?? convId
+      : null
+  return {
+    conversationId: convId,
+    conversations,
+    messages,
+    activeMessageId,
+    activeConversationId,
+    ...overrides
+  }
+}
+
 function schedule(
   id: string,
   projectId = 'p',
@@ -60,6 +104,7 @@ function schedule(
   return {
     id,
     projectId,
+    conversationId: null,
     purpose: 'recurring',
     title: `Schedule ${id}`,
     prompt: 'Check status',
@@ -91,6 +136,7 @@ function approval(
   return {
     id,
     projectId,
+    conversationId: 'conv-1',
     messageId,
     title: `Approval ${id}`,
     reason: 'Agent needs this action',
@@ -110,6 +156,8 @@ function approval(
 
 function setup() {
   const snapshots: ReturnType<typeof deferred<ChatSnapshot>>[] = []
+  const createdConversations: ReturnType<typeof deferred<ChatConversation>>[] = []
+  const deletedConversations: ReturnType<typeof deferred<ChatSnapshot>>[] = []
   const scheduleSnapshots: ReturnType<typeof deferred<ChatSchedule[]>>[] = []
   const approvalSnapshots: ReturnType<typeof deferred<ChatApproval[]>>[] = []
   const clears: ReturnType<typeof deferred<ChatSnapshot>>[] = []
@@ -118,20 +166,25 @@ function setup() {
   const undos: ReturnType<typeof deferred<ChatMessage>>[] = []
   const scheduleRuns: ReturnType<typeof deferred<ChatSnapshot>>[] = []
   const listeners = new Set<(m: ChatMessage) => void>()
-  const clearedListeners = new Set<(payload: { projectId: string }) => void>()
+  const clearedListeners = new Set<(payload: { projectId: string; conversationId?: string | null }) => void>()
+  const conversationChangedListeners = new Set<(c: ChatConversation) => void>()
+  const conversationRemovedListeners = new Set<(payload: { projectId: string; conversationId: string }) => void>()
   const scheduleChangedListeners = new Set<(s: ChatSchedule) => void>()
   const scheduleRemovedListeners = new Set<(payload: { id: string; projectId: string }) => void>()
   const approvalChangedListeners = new Set<(a: ChatApproval) => void>()
-  const openChatListeners = new Set<(payload: { projectId: string; approvalId?: string }) => void>()
+  const openChatListeners = new Set<(payload: { projectId: string; conversationId?: string; approvalId?: string }) => void>()
   const sent = deferred<ChatSnapshot>()
 
   const api = {
     chat: {
+      conversations: vi.fn(async () => []),
+      createConversation: vi.fn(() => { const d = deferred<ChatConversation>(); createdConversations.push(d); return d.promise }),
+      deleteConversation: vi.fn(() => { const d = deferred<ChatSnapshot>(); deletedConversations.push(d); return d.promise }),
       history: vi.fn(() => { const d = deferred<ChatSnapshot>(); snapshots.push(d); return d.promise }),
       send: vi.fn(() => sent.promise),
       attachmentData: vi.fn(async () => ''),
       cancel: vi.fn(async () => {}),
-agentAvailability: vi.fn(async () => ({ available: true })),
+      agentAvailability: vi.fn(async () => ({ available: true })),
       clear: vi.fn(() => { const d = deferred<ChatSnapshot>(); clears.push(d); return d.promise }),
       schedules: vi.fn(() => { const d = deferred<ChatSchedule[]>(); scheduleSnapshots.push(d); return d.promise }),
       createSchedule: vi.fn(async (input) => schedule('created', input.projectId, 0, { title: input.title, prompt: input.prompt, spec: input.spec, mode: input.mode })),
@@ -146,11 +199,13 @@ agentAvailability: vi.fn(async () => ({ available: true })),
     },
     on: {
       chatChanged: (cb: (m: ChatMessage) => void) => { listeners.add(cb); return () => { listeners.delete(cb) } },
-      chatCleared: (cb: (payload: { projectId: string }) => void) => { clearedListeners.add(cb); return () => { clearedListeners.delete(cb) } },
+      chatCleared: (cb: (payload: { projectId: string; conversationId?: string | null }) => void) => { clearedListeners.add(cb); return () => { clearedListeners.delete(cb) } },
+      chatConversationChanged: (cb: (c: ChatConversation) => void) => { conversationChangedListeners.add(cb); return () => { conversationChangedListeners.delete(cb) } },
+      chatConversationRemoved: (cb: (payload: { projectId: string; conversationId: string }) => void) => { conversationRemovedListeners.add(cb); return () => { conversationRemovedListeners.delete(cb) } },
       chatScheduleChanged: (cb: (s: ChatSchedule) => void) => { scheduleChangedListeners.add(cb); return () => { scheduleChangedListeners.delete(cb) } },
       chatScheduleRemoved: (cb: (payload: { id: string; projectId: string }) => void) => { scheduleRemovedListeners.add(cb); return () => { scheduleRemovedListeners.delete(cb) } },
       chatApprovalChanged: (cb: (a: ChatApproval) => void) => { approvalChangedListeners.add(cb); return () => { approvalChangedListeners.delete(cb) } },
-      openChat: (cb: (payload: { projectId: string; approvalId?: string }) => void) => { openChatListeners.add(cb); return () => { openChatListeners.delete(cb) } }
+      openChat: (cb: (payload: { projectId: string; conversationId?: string; approvalId?: string }) => void) => { openChatListeners.add(cb); return () => { openChatListeners.delete(cb) } }
     }
   } satisfies ChatStoreApi
 
@@ -158,6 +213,8 @@ agentAvailability: vi.fn(async () => ({ available: true })),
     ...createChatStore(api),
     api,
     snapshots,
+    createdConversations,
+    deletedConversations,
     scheduleSnapshots,
     approvalSnapshots,
     clears,
@@ -168,16 +225,22 @@ agentAvailability: vi.fn(async () => ({ available: true })),
     sent,
     listeners,
     clearedListeners,
+    conversationChangedListeners,
+    conversationRemovedListeners,
     scheduleChangedListeners,
     scheduleRemovedListeners,
     approvalChangedListeners,
     openChatListeners,
     event: (m: ChatMessage) => listeners.forEach((l) => l(m)),
-    cleared: (projectId: string) => clearedListeners.forEach((l) => l({ projectId })),
+    cleared: (projectId: string, conversationId?: string | null) =>
+      clearedListeners.forEach((l) => l(conversationId === undefined ? { projectId } : { projectId, conversationId })),
+    conversationChanged: (c: ChatConversation) => conversationChangedListeners.forEach((l) => l(c)),
+    conversationRemoved: (projectId: string, conversationId: string) =>
+      conversationRemovedListeners.forEach((l) => l({ projectId, conversationId })),
     scheduleChanged: (s: ChatSchedule) => scheduleChangedListeners.forEach((l) => l(s)),
     scheduleRemoved: (id: string, projectId: string) => scheduleRemovedListeners.forEach((l) => l({ id, projectId })),
     approvalChanged: (a: ChatApproval) => approvalChangedListeners.forEach((l) => l(a)),
-    emitOpenChat: (payload: { projectId: string; approvalId?: string }) => openChatListeners.forEach((l) => l(payload))
+    emitOpenChat: (payload: { projectId: string; conversationId?: string; approvalId?: string }) => openChatListeners.forEach((l) => l(payload))
   }
 }
 
@@ -187,19 +250,21 @@ describe('chat renderer state', () => {
     const stop = chat.connect('p')
     chat.event(message('2', 'p', 2))
     chat.event(message('3', 'other'))
-    chat.snapshots[0].resolve({ activeMessageId: '2', messages: [message('1'), message('2', 'p', 0, 'running')] })
+    chat.snapshots[0].resolve(snap([message('1'), message('2', 'p', 0, 'running')], '2'))
     await Promise.resolve()
     expect(chat.store.getState().projects.p.messages.map((m) => [m.id, m.revision])).toEqual([['1', 0], ['2', 2]])
     stop()
     expect(chat.listeners.size).toBe(0)
     expect(chat.clearedListeners.size).toBe(0)
+    expect(chat.conversationChangedListeners.size).toBe(0)
+    expect(chat.conversationRemovedListeners.size).toBe(0)
     expect(chat.scheduleChangedListeners.size).toBe(0)
     expect(chat.scheduleRemovedListeners.size).toBe(0)
     expect(chat.approvalChangedListeners.size).toBe(0)
 
     const staleStop = chat.connect('other')
     staleStop()
-    chat.snapshots[1].resolve({ activeMessageId: null, messages: [message('4', 'other')] })
+    chat.snapshots[1].resolve(snap([message('4', 'other')], null))
     chat.scheduleSnapshots[1].resolve([schedule('s-other', 'other')])
     chat.approvalSnapshots[1].resolve([approval('a-other', 'other')])
     await Promise.resolve()
@@ -256,7 +321,7 @@ describe('chat renderer state', () => {
   it('prevents duplicate sends and retains separate drafts and pending actions while switching projects', async () => {
     const chat = setup()
     const stopP = chat.connect('p')
-    chat.snapshots[0].resolve({ activeMessageId: null, messages: [message('1', 'p', 0)] })
+    chat.snapshots[0].resolve(snap([message('1', 'p', 0)], null))
     chat.approvalSnapshots[0].resolve([approval('a1', 'p', '1', 0, 'pending')])
     chat.scheduleSnapshots[0].resolve([])
     await Promise.resolve()
@@ -273,7 +338,7 @@ describe('chat renderer state', () => {
     // Switch away to another project while send and approve are still in flight.
     stopP()
     const stopOther = chat.connect('other')
-    chat.snapshots[1].resolve({ activeMessageId: null, messages: [] })
+    chat.snapshots[1].resolve(snap([], null))
     chat.scheduleSnapshots[1].resolve([])
     chat.approvalSnapshots[1].resolve([])
     await Promise.resolve()
@@ -282,7 +347,7 @@ describe('chat renderer state', () => {
     expect(chat.store.getState().projects.p.approvalActions.a1).toMatchObject({ kind: 'approve', submitting: true })
     chat.draft('p', 'next draft')
 
-    chat.sent.resolve({ activeMessageId: '2', messages: [message('2', 'p', 0, 'running')] })
+    chat.sent.resolve(snap([message('2', 'p', 0, 'running')], '2'))
     chat.approves[0].resolve(approval('a1', 'p', '1', 1, 'approved'))
     await Promise.all([pendingSend, pendingApprove])
 
@@ -299,7 +364,7 @@ describe('chat renderer state', () => {
   it('disables double-click on approve and refuses blind side-effect retries on network errors until reloaded', async () => {
     const chat = setup()
     const stop = chat.connect('p')
-    chat.snapshots[0].resolve({ activeMessageId: null, messages: [message('1', 'p', 0)] })
+    chat.snapshots[0].resolve(snap([message('1', 'p', 0)], null))
     chat.scheduleSnapshots[0].resolve([])
     chat.approvalSnapshots[0].resolve([approval('a1', 'p', '1', 0, 'pending')])
     await Promise.resolve()
@@ -346,18 +411,18 @@ describe('chat renderer state', () => {
   it('restores completed background replies on remount and clears only an accepted draft', async () => {
     const chat = setup()
     const disconnect = chat.connect('p')
-    chat.snapshots[0].resolve({ activeMessageId: null, messages: [] })
+    chat.snapshots[0].resolve(snap([], null))
     chat.scheduleSnapshots[0].resolve([])
     chat.approvalSnapshots[0].resolve([])
     await Promise.resolve()
     chat.draft('p', 'hello')
     const pending = chat.send('p')
-    chat.sent.resolve({ activeMessageId: '1', messages: [message('1', 'p', 0, 'running')] })
+    chat.sent.resolve(snap([message('1', 'p', 0, 'running')], '1'))
     await pending
     expect(chat.store.getState().projects.p.draft).toBe('')
     disconnect()
     const stop = chat.connect('p')
-    chat.snapshots[1].resolve({ activeMessageId: null, messages: [message('1', 'p', 1)] })
+    chat.snapshots[1].resolve(snap([message('1', 'p', 1)], null))
     chat.scheduleSnapshots[1].resolve([])
     chat.approvalSnapshots[1].resolve([])
     await Promise.resolve()
@@ -371,14 +436,14 @@ describe('chat renderer state', () => {
     await chat.clear('p')
     expect(chat.api.chat.clear).not.toHaveBeenCalled()
 
-    chat.snapshots[0].resolve({ activeMessageId: null, messages: [message('1')] })
+    chat.snapshots[0].resolve(snap([message('1')], null))
     chat.scheduleSnapshots[0].resolve([schedule('s1', 'p', 0)])
     chat.approvalSnapshots[0].resolve([approval('a1', 'p', '1', 0, 'pending')])
     await Promise.resolve()
     chat.draft('p', 'unsent text')
 
     // Before clear, a1 is anchored to message 1.
-    expect(partitionApprovals(chat.store.getState().projects.p.messages, chat.store.getState().projects.p.approvals).orphans).toEqual([])
+    expect(partitionApprovals(chat.store.getState().projects.p.messages, chat.store.getState().projects.p.approvals, 'conv-1').orphans).toEqual([])
 
     const pending = chat.clear('p')
     expect(chat.store.getState().projects.p.clearing).toBe(true)
@@ -387,14 +452,14 @@ describe('chat renderer state', () => {
     expect(chat.api.chat.clear).toHaveBeenCalledOnce()
     expect(chat.api.chat.send).not.toHaveBeenCalled()
 
-    chat.clears[0].resolve({ activeMessageId: null, messages: [] })
+    chat.clears[0].resolve(snap([], null, { conversationId: 'conv-1', conversations: [conversation('conv-1', 'p', 1, { title: '', messageCount: 0 })] }))
     await pending
     const afterClear = chat.store.getState().projects.p
     expect(afterClear).toMatchObject({ messages: [], draft: 'unsent text', clearing: false, error: null })
     expect(afterClear.schedules.map((s) => s.id)).toEqual(['s1'])
-    expect(afterClear.approvals.map((a) => a.id)).toEqual(['a1'])
+    expect(afterClear.approvals.map((a) => [a.id, a.conversationId])).toEqual([['a1', null]])
     // After clear, a1 becomes an orphan approval in the standalone list.
-    expect(partitionApprovals(afterClear.messages, afterClear.approvals).orphans.map((a) => a.id)).toEqual(['a1'])
+    expect(partitionApprovals(afterClear.messages, afterClear.approvals, 'conv-1').orphans.map((a) => a.id)).toEqual(['a1'])
 
     await chat.clear('p')
     expect(chat.api.chat.clear).toHaveBeenCalledOnce()
@@ -410,7 +475,7 @@ describe('chat renderer state', () => {
     const stop = chat.connect('p')
     chat.cleared('p')
     chat.event(message('2', 'p', 0))
-    chat.snapshots[0].resolve({ activeMessageId: null, messages: [message('1', 'p', 0)] })
+    chat.snapshots[0].resolve(snap([message('1', 'p', 0)], null))
     chat.scheduleSnapshots[0].resolve([schedule('s1', 'p', 0)])
     chat.approvalSnapshots[0].resolve([approval('a1', 'p', '1', 0, 'pending')])
     await Promise.resolve()
@@ -431,7 +496,7 @@ describe('chat renderer state', () => {
   it('replaces stale messages on remount after a remote clear while unmounted and surfaces clear errors', async () => {
     const chat = setup()
     const firstStop = chat.connect('p')
-    chat.snapshots[0].resolve({ activeMessageId: null, messages: [message('1', 'p', 0)] })
+    chat.snapshots[0].resolve(snap([message('1', 'p', 0)], null))
     chat.scheduleSnapshots[0].resolve([])
     chat.approvalSnapshots[0].resolve([])
     await Promise.resolve()
@@ -439,7 +504,7 @@ describe('chat renderer state', () => {
     firstStop()
 
     const secondStop = chat.connect('p')
-    chat.snapshots[1].resolve({ activeMessageId: null, messages: [] })
+    chat.snapshots[1].resolve(snap([], null, { conversationId: 'conv-1', conversations: [conversation('conv-1', 'p', 1, { title: '', messageCount: 0 })] }))
     chat.scheduleSnapshots[1].resolve([])
     chat.approvalSnapshots[1].resolve([])
     await Promise.resolve()
@@ -465,7 +530,7 @@ describe('chat renderer state', () => {
       undoable: true,
       changes: [{ repo: '.', path: 'src/a.ts', status: 'modified' }]
     })
-    chat.snapshots[0].resolve({ activeMessageId: null, messages: [turn] })
+    chat.snapshots[0].resolve(snap([turn], null))
     chat.scheduleSnapshots[0].resolve([])
     chat.approvalSnapshots[0].resolve([])
     await Promise.resolve()
@@ -499,16 +564,15 @@ describe('chat renderer state', () => {
     const chat = setup()
     const stop = chat.connect('p')
     const plan = schedule('s1', 'p', 2, { nextRunAt: 99_000, spec: { kind: 'daily', time: '09:00' } })
-    chat.snapshots[0].resolve({ activeMessageId: null, messages: [] })
+    chat.snapshots[0].resolve(snap([], null))
     chat.scheduleSnapshots[0].resolve([plan])
     chat.approvalSnapshots[0].resolve([])
     await Promise.resolve()
 
     const run = chat.runScheduleNow('p', 's1')
-    chat.scheduleRuns[0].resolve({
-      activeMessageId: '5',
-      messages: [message('5', 'p', 0, 'running', { source: 'user', mode: 'agent', scheduleId: 's1' })]
-    })
+    chat.scheduleRuns[0].resolve(
+      snap([message('5', 'p', 0, 'running', { source: 'user', mode: 'agent', scheduleId: 's1' })], '5')
+    )
     await run
 
     expect(chat.store.getState().projects.p.schedules[0]).toEqual(plan)
@@ -531,9 +595,9 @@ describe('chat renderer state', () => {
     const navigated: string[] = []
     const offOpen = chat.bindOpenChat((projectId) => navigated.push(projectId))
 
-    chat.emitOpenChat({ projectId: 'proj-2', approvalId: 'appr-7' })
+    chat.emitOpenChat({ projectId: 'proj-2', conversationId: 'conv-9', approvalId: 'appr-7' })
     expect(navigated).toEqual(['proj-2'])
-    expect(chat.store.getState().focusApproval).toMatchObject({ projectId: 'proj-2', approvalId: 'appr-7' })
+    expect(chat.store.getState().focusApproval).toMatchObject({ projectId: 'proj-2', conversationId: 'conv-9', approvalId: 'appr-7' })
 
     chat.clearFocusApproval(chat.store.getState().focusApproval!.nonce)
     expect(chat.store.getState().focusApproval).toBeNull()
@@ -592,10 +656,7 @@ describe('chat renderer state', () => {
     chat.api.chat.cancel.mockImplementationOnce(() => cancelGate.promise)
 
     const stop = chat.connect('p')
-    chat.snapshots[0].resolve({
-      activeMessageId: null,
-      messages: [message('1', 'p', 1, 'completed')]
-    })
+    chat.snapshots[0].resolve(snap([message('1', 'p', 1, 'completed')], null))
     chat.scheduleSnapshots[0].resolve([])
     chat.approvalSnapshots[0].resolve([])
     await Promise.resolve()
@@ -623,7 +684,7 @@ describe('chat renderer state', () => {
     stop()
 
     const stopAgain = chat.connect('p')
-    chat.snapshots[1].resolve({ activeMessageId: null, messages: [message('3', 'p', 1, 'completed')] })
+    chat.snapshots[1].resolve(snap([message('3', 'p', 1, 'completed')], null))
     chat.scheduleSnapshots[1].resolve([])
     chat.approvalSnapshots[1].resolve([])
     await Promise.resolve()
@@ -635,7 +696,7 @@ describe('chat renderer state', () => {
   it('tracks per-connect sync epochs and resets approvalsLoaded on revisit until both history and approvals settle', async () => {
     const chat = setup()
     const first = chat.connect('p')
-    chat.snapshots[0].resolve({ activeMessageId: null, messages: [message('1', 'p', 0)] })
+    chat.snapshots[0].resolve(snap([message('1', 'p', 0)], null))
     chat.scheduleSnapshots[0].resolve([])
     chat.approvalSnapshots[0].resolve([approval('a1', 'p', '1', 0, 'pending')])
     await Promise.resolve()
@@ -676,10 +737,7 @@ describe('chat renderer state', () => {
     })
 
     // History snapshot resolves next, completing the connect epoch.
-    chat.snapshots[1].resolve({
-      activeMessageId: null,
-      messages: [message('1', 'p', 0), message('2', 'p', 0)]
-    })
+    chat.snapshots[1].resolve(snap([message('1', 'p', 0), message('2', 'p', 0)], null))
     chat.scheduleSnapshots[1].resolve([])
     await Promise.resolve()
     expect(chat.store.getState().projects.p).toMatchObject({
@@ -692,11 +750,19 @@ describe('chat renderer state', () => {
     second()
   })
 
-  it('syncs active turn status via connectTurnStatus without disrupting ChatView loading/connect state', async () => {
+  it('syncs active turn status via connectTurnStatus without disrupting ChatView loading/connect state or activeConversationId', async () => {
     const chat = setup()
+    const c1 = conversation('c1', 'p', 0, { updatedAt: 20 })
+    const c2 = conversation('c2', 'p', 0, { updatedAt: 10 })
     // Leave a stale running turn in the store after disconnecting ChatView.
     const disconnectChat = chat.connect('p')
-    chat.snapshots[0].resolve({ activeMessageId: '1', messages: [message('1', 'p', 0, 'running')] })
+    chat.snapshots[0].resolve(
+      snap([message('1', 'p', 0, 'running', { conversationId: 'c1' })], '1', {
+        conversationId: 'c1',
+        conversations: [c1, c2],
+        activeConversationId: 'c1'
+      })
+    )
     chat.scheduleSnapshots[0].resolve([])
     chat.approvalSnapshots[0].resolve([])
     await Promise.resolve()
@@ -709,19 +775,610 @@ describe('chat renderer state', () => {
     expect(chat.store.getState().projects.p.loading).toBe(false)
     expect(chat.store.getState().projects.p.connectEpoch).toBe(1)
 
-    chat.snapshots[1].resolve({ activeMessageId: null, messages: [message('1', 'p', 1, 'completed')] })
+    chat.snapshots[1].resolve(
+      snap([message('1', 'p', 1, 'completed', { conversationId: 'c1' })], null, {
+        conversationId: 'c1',
+        conversations: [c1, c2],
+        activeConversationId: null
+      })
+    )
     await Promise.resolve()
     expect(settledCount).toBe(1)
     expect(isChatTurnBusy(chat.store.getState().projects.p)).toBe(false)
+    expect(chat.store.getState().projects.p.activeConversationId).toBe('c1')
 
-    // An autonomous turn starting while ProjectSettings is open immediately marks busy, then clears on finish.
-    chat.event(message('2', 'p', 0, 'running', { source: 'schedule', mode: 'agent' }))
+    // An autonomous turn starting in another conversation marks project busy without clobbering activeConversationId.
+    chat.event(message('2', 'p', 0, 'running', { conversationId: 'c2', source: 'schedule', mode: 'agent' }))
     expect(isChatTurnBusy(chat.store.getState().projects.p)).toBe(true)
-    chat.event(message('2', 'p', 1, 'completed', { source: 'schedule', mode: 'agent' }))
+    expect(chat.store.getState().projects.p.runningConversationId).toBe('c2')
+    expect(chat.store.getState().projects.p.activeConversationId).toBe('c1')
+    chat.event(message('2', 'p', 1, 'completed', { conversationId: 'c2', source: 'schedule', mode: 'agent' }))
     expect(isChatTurnBusy(chat.store.getState().projects.p)).toBe(false)
 
     stopStatus()
     expect(chat.listeners.size).toBe(0)
     expect(chat.clearedListeners.size).toBe(0)
+    expect(chat.conversationRemovedListeners.size).toBe(0)
+  })
+
+  it('handles rapid selectConversation out-of-order responses, preserves per-conversation drafts, and merges live events', async () => {
+    const chat = setup()
+    const c1 = conversation('c1', 'p', 0, { updatedAt: 30 })
+    const c2 = conversation('c2', 'p', 0, { updatedAt: 20 })
+    const c3 = conversation('c3', 'p', 0, { updatedAt: 10 })
+    const stop = chat.connect('p')
+    chat.snapshots[0].resolve(
+      snap([message('1', 'p', 0, 'completed', { conversationId: 'c1' })], null, {
+        conversationId: 'c1',
+        conversations: [c1, c2, c3]
+      })
+    )
+    chat.scheduleSnapshots[0].resolve([])
+    chat.approvalSnapshots[0].resolve([])
+    await Promise.resolve()
+
+    chat.draft('p', 'draft for c1')
+    const sw2 = chat.selectConversation('p', 'c2')
+    chat.draft('p', 'draft for c2')
+    const sw3 = chat.selectConversation('p', 'c3')
+    chat.draft('p', 'draft for c3')
+
+    // Snapshot for c3 resolves first, then stale snapshot for c2 resolves later and MUST be ignored.
+    chat.snapshots[2].resolve(
+      snap([message('30', 'p', 0, 'completed', { conversationId: 'c3' })], null, {
+        conversationId: 'c3',
+        conversations: [c1, c2, c3]
+      })
+    )
+    await sw3
+    chat.snapshots[1].resolve(
+      snap([message('20', 'p', 0, 'completed', { conversationId: 'c2' })], null, {
+        conversationId: 'c2',
+        conversations: [c1, c2, c3]
+      })
+    )
+    await sw2
+
+    const afterRace = chat.store.getState().projects.p
+    expect(afterRace.activeConversationId).toBe('c3')
+    expect(afterRace.messages.map((m) => m.id)).toEqual(['30'])
+    expect(afterRace.draft).toBe('draft for c3')
+
+    // Switching back to c1 restores its draft immediately.
+    const sw1 = chat.selectConversation('p', 'c1')
+    expect(chat.store.getState().projects.p.draft).toBe('draft for c1')
+    expect(chat.store.getState().projects.p.messages.map((m) => m.id)).toEqual(['1'])
+    chat.snapshots[3].resolve(
+      snap([message('1', 'p', 0, 'completed', { conversationId: 'c1' })], null, {
+        conversationId: 'c1',
+        conversations: [c1, c2, c3]
+      })
+    )
+    await sw1
+    stop()
+  })
+
+  it('supports createConversation, deleteConversation (active vs non-active), conversation events, and cross-conversation approvals', async () => {
+    const chat = setup()
+    const c1 = conversation('c1', 'p', 0, { updatedAt: 20, title: 'One' })
+    const c2 = conversation('c2', 'p', 0, { updatedAt: 10, title: 'Two' })
+    const stop = chat.connect('p')
+    chat.snapshots[0].resolve(
+      snap([message('1', 'p', 0, 'running', { conversationId: 'c1' })], '1', {
+        conversationId: 'c1',
+        conversations: [c1, c2],
+        activeConversationId: 'c1'
+      })
+    )
+    chat.scheduleSnapshots[0].resolve([])
+    chat.approvalSnapshots[0].resolve([
+      approval('a-c1', 'p', '1', 0, 'pending', { conversationId: 'c1' }),
+      approval('a-c2', 'p', '2', 0, 'pending', { conversationId: 'c2' }),
+      approval('a-orphan', 'p', 'gone', 0, 'pending', { conversationId: null })
+    ])
+    await Promise.resolve()
+
+    // Partitioning: a-c2 belongs to another conversation so it is NOT an orphan, while still in pending/active.
+    const part = partitionApprovals(
+      chat.store.getState().projects.p.messages,
+      chat.store.getState().projects.p.approvals,
+      'c1'
+    )
+    expect(part.byMessageId.get('1')?.map((a) => a.id)).toEqual(['a-c1'])
+    expect(part.orphans.map((a) => a.id)).toEqual(['a-orphan'])
+    expect(part.pending.map((a) => a.id)).toEqual(['a-c1', 'a-c2', 'a-orphan'])
+
+    // Running conversation c1 is busy; idle conversation c2 is NOT busy.
+    expect(isConversationBusy(chat.store.getState().projects.p, 'c1')).toBe(true)
+    expect(isConversationBusy(chat.store.getState().projects.p, 'c2')).toBe(false)
+    expect(await chat.deleteConversation('p', 'c1')).toBe(false)
+    expect(chat.api.chat.deleteConversation).not.toHaveBeenCalled()
+
+    // Deleting non-active c2 keeps activeConversationId on c1 and turns a-c2 into an orphan.
+    const del2 = chat.deleteConversation('p', 'c2')
+    chat.deletedConversations[0].resolve(
+      snap([message('1', 'p', 0, 'running', { conversationId: 'c1' })], '1', {
+        conversationId: 'c1',
+        conversations: [c1],
+        activeConversationId: 'c1'
+      })
+    )
+    expect(await del2).toBe(true)
+    expect(chat.store.getState().projects.p.activeConversationId).toBe('c1')
+    expect(chat.store.getState().projects.p.conversations.map((c) => c.id)).toEqual(['c1'])
+    expect(chat.store.getState().projects.p.approvals.find((a) => a.id === 'a-c2')?.conversationId).toBeNull()
+
+    // Creating a new conversation switches to it with empty messages and loaded=true.
+    const creating = chat.createConversation('p')
+    const c3 = conversation('c3', 'p', 0, { updatedAt: 30, title: '', messageCount: 0 })
+    chat.createdConversations[0].resolve(c3)
+    expect(await creating).toEqual(c3)
+    expect(chat.store.getState().projects.p.activeConversationId).toBe('c3')
+    expect(chat.store.getState().projects.p.messages).toEqual([])
+    expect(chat.store.getState().projects.p.conversations.map((c) => c.id)).toEqual(['c3', 'c1'])
+
+    // Live chatConversationChanged respects monotonic revision & re-sorts by updatedAt DESC.
+    chat.conversationChanged(conversation('c1', 'p', 2, { updatedAt: 50, title: 'Updated One' }))
+    chat.conversationChanged(conversation('c1', 'p', 1, { updatedAt: 5, title: 'Stale One' }))
+    expect(chat.store.getState().projects.p.conversations.map((c) => [c.id, c.title])).toEqual([
+      ['c1', 'Updated One'],
+      ['c3', '']
+    ])
+
+    // Live chatConversationRemoved on active c3 switches back to c1.
+    chat.conversationRemoved('p', 'c3')
+    expect(chat.store.getState().projects.p.activeConversationId).toBe('c1')
+    expect(chat.store.getState().projects.p.conversations.map((c) => c.id)).toEqual(['c1'])
+
+    // focusApproval switches to another conversation when needed.
+    chat.conversationChanged(conversation('c4', 'p', 0, { updatedAt: 60, title: 'Four' }))
+    chat.approvalChanged(approval('a-c4', 'p', '40', 0, 'pending', { conversationId: 'c4' }))
+    chat.focusApproval('p', 'a-c4')
+    expect(chat.store.getState().projects.p.activeConversationId).toBe('c4')
+    expect(chat.store.getState().focusApproval).toMatchObject({ projectId: 'p', approvalId: 'a-c4', conversationId: 'c4' })
+    stop()
+  })
+
+  const rows = () => [
+    conversation('c1', 'p', 0, { updatedAt: 30 }),
+    conversation('c2', 'p', 0, { updatedAt: 20 }),
+    conversation('c3', 'p', 0, { updatedAt: 10 })
+  ]
+  const history = (id: string, ids: string[], conversations = rows()) =>
+    snap(ids.map((m) => message(m, 'p', 0, 'completed', { conversationId: id })), null, { conversationId: id, conversations })
+  async function connected(chat: ReturnType<typeof setup>, id = 'c1', ids = ['1'], conversations = rows()) {
+    const next = chat.snapshots.length
+    const stop = chat.connect('p')
+    chat.snapshots[next].resolve(history(id, ids, conversations))
+    chat.scheduleSnapshots.at(-1)!.resolve([])
+    chat.approvalSnapshots.at(-1)!.resolve([])
+    await Promise.resolve()
+    return stop
+  }
+  async function select(chat: ReturnType<typeof setup>, id: string, ids: string[]) {
+    const next = chat.snapshots.length
+    const done = chat.selectConversation('p', id)
+    chat.snapshots[next].resolve(history(id, ids))
+    await done
+  }
+
+  it('drops cached messages of other conversations that may have been cleared while unmounted', async () => {
+    const chat = setup()
+    const stop = await connected(chat)
+    await select(chat, 'c2', ['20'])
+    await select(chat, 'c1', ['1'])
+    stop()
+
+    const restop = await connected(chat)
+    const switching = chat.selectConversation('p', 'c2')
+    expect(chat.store.getState().projects.p.messages).toEqual([])
+    chat.snapshots.at(-1)!.resolve(history('c2', []))
+    await switching
+    expect(chat.store.getState().projects.p.messages).toEqual([])
+    restop()
+  })
+
+  it('does not stay in the switching state when the conversation being opened is removed', async () => {
+    const chat = setup()
+    const stop = await connected(chat)
+    await select(chat, 'c2', ['20'])
+    await select(chat, 'c1', ['1'])
+
+    const switching = chat.selectConversation('p', 'c3')
+    expect(chat.store.getState().projects.p.switchingConversation).toBe(true)
+    chat.conversationRemoved('p', 'c3')
+    // The fallback (c1) is cached, so nothing else will ever end the loading state.
+    expect(chat.store.getState().projects.p).toMatchObject({ activeConversationId: 'c1', switchingConversation: false })
+    chat.snapshots.at(-1)!.reject(new Error('Conversation not found.'))
+    await switching
+    expect(chat.store.getState().projects.p).toMatchObject({ activeConversationId: 'c1', switchingConversation: false, error: null })
+    stop()
+  })
+
+  it('falls back to a remaining conversation when a selected conversation no longer exists', async () => {
+    const chat = setup()
+    const stop = await connected(chat)
+    await select(chat, 'c2', ['20'])
+
+    const switching = chat.selectConversation('p', 'c3')
+    chat.snapshots.at(-1)!.reject(new Error('Conversation not found.'))
+    await switching
+    const state = chat.store.getState().projects.p
+    expect(state.conversations.map((c) => c.id)).toEqual(['c1', 'c2'])
+    expect(state.activeConversationId).toBe('c1')
+    expect(state.error).toBeNull()
+    stop()
+  })
+
+  it('does not let a consumed openChat target override a later manual switch on remount', async () => {
+    const chat = setup()
+    chat.bindOpenChat(() => {})
+    const stop = await connected(chat)
+    chat.emitOpenChat({ projectId: 'p', conversationId: 'c2' })
+    chat.snapshots.at(-1)!.resolve(history('c2', ['20']))
+    await Promise.resolve()
+    await select(chat, 'c3', ['30'])
+    stop()
+
+    const next = chat.snapshots.length
+    const restop = chat.connect('p')
+    expect(chat.api.chat.history).toHaveBeenLastCalledWith('p', 'c3')
+    chat.snapshots[next].resolve(history('c3', ['30']))
+    await Promise.resolve()
+    expect(chat.store.getState().projects.p.activeConversationId).toBe('c3')
+    restop()
+  })
+
+  it('applies an openChat target that arrives while the first connect is still loading', async () => {
+    const chat = setup()
+    chat.bindOpenChat(() => {})
+    const stop = chat.connect('p')
+    chat.emitOpenChat({ projectId: 'p', conversationId: 'c2' })
+    chat.snapshots[0].resolve(history('c1', ['1']))
+    await Promise.resolve()
+    expect(chat.api.chat.history).toHaveBeenLastCalledWith('p', 'c2')
+    chat.snapshots.at(-1)!.resolve(history('c2', ['20']))
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(chat.store.getState().projects.p.activeConversationId).toBe('c2')
+    expect(chat.store.getState().projects.p.messages.map((m) => m.id)).toEqual(['20'])
+    stop()
+  })
+
+  it('keeps the user on the conversation they switched to while Run now was in flight', async () => {
+    const chat = setup()
+    const stop = await connected(chat)
+    const running = chat.runScheduleNow('p', 's1')
+    await select(chat, 'c2', ['20'])
+    chat.scheduleRuns[0].resolve(
+      snap([message('2', 'p', 0, 'running', { conversationId: 'c1' })], '2', {
+        conversationId: 'c1', conversations: rows(), activeConversationId: 'c1'
+      })
+    )
+    await running
+    const state = chat.store.getState().projects.p
+    expect(state.activeConversationId).toBe('c2')
+    expect(state.messages.map((m) => m.id)).toEqual(['20'])
+    expect(state.runningConversationId).toBe('c1')
+    stop()
+  })
+
+  const running = (id: string, conversationId: string, revision = 0) =>
+    message(id, 'p', revision, 'running', { conversationId })
+  const done = (id: string, conversationId: string, revision = 1, status: ChatMessage['status'] = 'completed') =>
+    message(id, 'p', revision, status, { conversationId })
+  const ids = (chat: ReturnType<typeof setup>) => chat.store.getState().projects.p.conversations.map((c) => c.id)
+  const tick = async () => { await Promise.resolve(); await Promise.resolve() }
+
+  describe('connectTurnStatus stale running messages', () => {
+    async function leftRunning(chat: ReturnType<typeof setup>) {
+      const stop = await connected(chat)
+      chat.event(running('2', 'c1'))
+      stop()
+      expect(isChatTurnBusy(chat.store.getState().projects.p)).toBe(true)
+    }
+    async function sync(chat: ReturnType<typeof setup>, snapshot: ChatSnapshot) {
+      const next = chat.snapshots.length
+      const stop = chat.connectTurnStatus('p')
+      chat.snapshots[next].resolve(snapshot)
+      await tick()
+      return stop
+    }
+
+    it('rebuilds the snapshot conversation when it was cleared while unmounted', async () => {
+      const chat = setup()
+      await leftRunning(chat)
+      const stop = await sync(chat, history('c1', []))
+      const state = chat.store.getState().projects.p
+      expect(state.messages).toEqual([])
+      expect(state.messagesByConversation.c1).toEqual([])
+      expect(isChatTurnBusy(state)).toBe(false)
+      stop()
+    })
+
+    it.each([
+      ['superseded as most recent', rows()],
+      ['deleted', rows().filter((c) => c.id !== 'c1')]
+    ])('drops a stale running cache when the active conversation was %s', async (_name, conversations) => {
+      const chat = setup()
+      await leftRunning(chat)
+      const stop = await sync(chat, history('c2', ['20'], conversations))
+      const state = chat.store.getState().projects.p
+      expect(state.activeConversationId).toBe('c1')
+      expect(state.messagesByConversation.c1).toBeUndefined()
+      expect(state.loadedConversations.c1).toBeUndefined()
+      expect(state.messages.some((m) => m.status === 'running')).toBe(false)
+      expect(isChatTurnBusy(state)).toBe(false)
+      stop()
+    })
+
+    it('keeps a turn that is still running', async () => {
+      const chat = setup()
+      await leftRunning(chat)
+      const stop = await sync(chat, snap([running('2', 'c1')], '2', { conversationId: 'c1', conversations: rows(), activeConversationId: 'c1' }))
+      expect(chat.store.getState().projects.p.messages.map((m) => m.id)).toEqual(['2'])
+      expect(isChatTurnBusy(chat.store.getState().projects.p)).toBe(true)
+      stop()
+    })
+  })
+
+  it.each(['failed', 'completed'] as const)('does not stay busy when a Run now turn is already %s before invoke resolves', async (status) => {
+    const chat = setup()
+    const stop = await connected(chat)
+    const run = chat.runScheduleNow('p', 's1')
+    chat.event(running('2', 'c1'))
+    chat.event(done('2', 'c1', 1, status))
+    chat.scheduleRuns[0].resolve(snap([running('2', 'c1')], '2', { conversationId: 'c1', conversations: rows(), activeConversationId: 'c1' }))
+    await run
+    const state = chat.store.getState().projects.p
+    expect(state).toMatchObject({ activeMessageId: null, runningConversationId: null })
+    expect(isChatTurnBusy(state)).toBe(false)
+    stop()
+  })
+
+  describe('stale snapshots after a conversation is removed', () => {
+    it('does not resurrect it from selectConversation', async () => {
+      const chat = setup()
+      const stop = await connected(chat)
+      const switching = chat.selectConversation('p', 'c2')
+      chat.conversationRemoved('p', 'c3')
+      chat.snapshots.at(-1)!.resolve(history('c2', ['20']))
+      await switching
+      expect(ids(chat)).toEqual(['c1', 'c2'])
+      stop()
+    })
+
+    it.each(['send', 'runScheduleNow'] as const)('does not resurrect or reopen it from %s', async (action) => {
+      const chat = setup()
+      const stop = await connected(chat)
+      chat.draft('p', 'hello')
+      const pending = action === 'send' ? chat.send('p') : chat.runScheduleNow('p', 's1')
+      // The turn finishes and its conversation is deleted before the invoke response lands.
+      chat.conversationRemoved('p', 'c1')
+      chat.snapshots.at(-1)!.resolve(history('c2', ['20']))
+      await tick()
+      const response = snap([running('2', 'c1')], '2', { conversationId: 'c1', conversations: rows(), activeConversationId: 'c1' })
+      ;(action === 'send' ? chat.sent : chat.scheduleRuns[0]).resolve(response)
+      await pending
+      const state = chat.store.getState().projects.p
+      expect(ids(chat)).toEqual(['c2', 'c3'])
+      expect(state.activeConversationId).toBe('c2')
+      expect(state.messagesByConversation.c1).toBeUndefined()
+      expect(isChatTurnBusy(state)).toBe(false)
+      stop()
+    })
+
+    it('does not resurrect it from clear', async () => {
+      const chat = setup()
+      const stop = await connected(chat)
+      const clearing = chat.clear('p')
+      chat.conversationRemoved('p', 'c1')
+      chat.clears[0].resolve(history('c1', []))
+      await clearing
+      expect(ids(chat)).toEqual(['c2', 'c3'])
+      expect(chat.store.getState().projects.p.messagesByConversation.c1).toBeUndefined()
+      stop()
+    })
+
+    it('does not resurrect it from an earlier deleteConversation response', async () => {
+      const chat = setup()
+      const stop = await connected(chat)
+      const first = chat.deleteConversation('p', 'c2')
+      const second = chat.deleteConversation('p', 'c3')
+      chat.deletedConversations[1].resolve(history('c1', ['1'], [rows()[0]]))
+      await second
+      // Computed before c3 was deleted.
+      chat.deletedConversations[0].resolve(history('c1', ['1'], [rows()[0], rows()[2]]))
+      await first
+      expect(ids(chat)).toEqual(['c1'])
+      stop()
+    })
+
+    it('does not resurrect it from connectTurnStatus', async () => {
+      const chat = setup()
+      const stop = await connected(chat)
+      const next = chat.snapshots.length
+      const stopStatus = chat.connectTurnStatus('p')
+      chat.conversationRemoved('p', 'c3')
+      chat.snapshots[next].resolve(history('c1', ['1']))
+      await tick()
+      expect(ids(chat)).toEqual(['c1', 'c2'])
+      stopStatus()
+      stop()
+    })
+
+    it('does not resurrect one removed while connect was loading', async () => {
+      const chat = setup()
+      const stop = chat.connect('p')
+      chat.conversationRemoved('p', 'c3')
+      chat.snapshots[0].resolve(history('c1', ['1']))
+      await tick()
+      const switching = chat.selectConversation('p', 'c2')
+      chat.snapshots.at(-1)!.resolve(history('c2', ['20']))
+      await switching
+      expect(ids(chat)).toEqual(['c1', 'c2'])
+      stop()
+    })
+  })
+
+  describe('approvals orphaned without a revision bump', () => {
+    const stale = () => [
+      approval('a1', 'p', '10', 0, 'pending', { conversationId: 'c1' }),
+      approval('a2', 'p', '20', 0, 'pending', { conversationId: 'c2' })
+    ]
+    const conversationOf = (chat: ReturnType<typeof setup>) =>
+      Object.fromEntries(chat.store.getState().projects.p.approvals.map((a) => [a.id, a.conversationId]))
+    const events = {
+      cleared: (chat: ReturnType<typeof setup>) => chat.cleared('p', 'c2'),
+      removed: (chat: ReturnType<typeof setup>) => chat.conversationRemoved('p', 'c2')
+    }
+
+    it.each([
+      ['cleared', 'history first'], ['cleared', 'history last'],
+      ['removed', 'history first'], ['removed', 'history last']
+    ] as const)('orphans a stale approvals snapshot when %s arrives before it settles (%s)', async (kind, order) => {
+      const chat = setup()
+      const stop = chat.connect('p')
+      chat.approvalChanged(stale()[1])
+      events[kind](chat)
+      if (order === 'history first') { chat.snapshots[0].resolve(history('c1', ['1'])); await tick() }
+      chat.approvalSnapshots[0].resolve(stale())
+      await tick()
+      if (order === 'history last') { chat.snapshots[0].resolve(history('c1', ['1'])); await tick() }
+      expect(conversationOf(chat)).toEqual({ a1: 'c1', a2: null })
+      stop()
+    })
+
+    it('orphans everything when an all-clear arrives before approvals settle', async () => {
+      const chat = setup()
+      const stop = chat.connect('p')
+      chat.cleared('p', null)
+      chat.approvalSnapshots[0].resolve(stale())
+      await tick()
+      expect(conversationOf(chat)).toEqual({ a1: null, a2: null })
+      stop()
+    })
+
+    it.each(['approvals first', 'history first'])('keeps an approval created after the clear attached (%s)', async (order) => {
+      const chat = setup()
+      const stop = chat.connect('p')
+      chat.cleared('p', 'c2')
+      const fresh = approval('a3', 'p', '30', 0, 'pending', { conversationId: 'c2' })
+      chat.approvalChanged(fresh)
+      if (order === 'history first') { chat.snapshots[0].resolve(history('c1', ['1'])); await tick() }
+      chat.approvalSnapshots[0].resolve([...stale(), fresh])
+      await tick()
+      if (order === 'approvals first') { chat.snapshots[0].resolve(history('c1', ['1'])); await tick() }
+      expect(conversationOf(chat)).toEqual({ a1: 'c1', a2: null, a3: 'c2' })
+      stop()
+    })
+
+    it('accepts a same-revision orphaning on refresh but never re-attaches an orphan', async () => {
+      const chat = setup()
+      const stop = chat.connect('p')
+      chat.snapshots[0].resolve(history('c1', ['1']))
+      chat.approvalSnapshots[0].resolve(stale())
+      await tick()
+      const refresh = chat.refreshApprovals('p')
+      chat.approvalSnapshots[1].resolve([stale()[0], { ...stale()[1], conversationId: null }])
+      await refresh
+      expect(conversationOf(chat)).toEqual({ a1: 'c1', a2: null })
+      chat.approvalChanged(stale()[1])
+      expect(conversationOf(chat).a2).toBeNull()
+      stop()
+    })
+  })
+
+  describe('first message under Electron event ordering', () => {
+    async function firstSend(chat: ReturnType<typeof setup>) {
+      const stop = chat.connect('p')
+      chat.snapshots[0].resolve(snap([]))
+      await tick()
+      chat.draft('p', 'hello')
+      return { stop, sending: chat.send('p') }
+    }
+    const response = () => snap([running('2', 'new')], '2', { conversationId: 'new', activeConversationId: 'new' })
+    const expectDraft = (chat: ReturnType<typeof setup>, draft: string) => {
+      const state = chat.store.getState().projects.p
+      expect(state.draft).toBe(draft)
+      expect(state.drafts.new).toBe(draft)
+      expect(state.drafts.__new__).toBeUndefined()
+    }
+
+    it.each([
+      ['nothing more is typed', null, null, ''],
+      ['text is typed before chatChanged', 'next idea', null, 'next idea'],
+      ['text is typed after chatChanged', null, 'follow up', 'follow up'],
+      ['text is typed both times', 'next idea', 'follow up', 'follow up']
+    ])('keeps the visible draft in sync when %s', async (_name, before, after, expected) => {
+      const chat = setup()
+      const { stop, sending } = await firstSend(chat)
+      if (before) chat.draft('p', before)
+      chat.event(running('2', 'new'))
+      if (after) chat.draft('p', after)
+      chat.sent.resolve(response())
+      await sending
+      expectDraft(chat, expected)
+      stop()
+    })
+  })
+
+  it('does not restore sent text when the first conversation is deleted before send resolves', async () => {
+    const chat = setup()
+    const stop = chat.connect('p')
+    chat.snapshots[0].resolve(snap([]))
+    await tick()
+    chat.draft('p', 'hello')
+    const sending = chat.send('p')
+    chat.event(running('2', 'new'))
+    chat.event(done('2', 'new'))
+    chat.conversationRemoved('p', 'new')
+    chat.sent.resolve(snap([running('2', 'new')], '2', { conversationId: 'new', activeConversationId: 'new' }))
+    await sending
+    const state = chat.store.getState().projects.p
+    expect(state).toMatchObject({ activeConversationId: null, draft: '', activeMessageId: null })
+    expect(state.conversations).toEqual([])
+    expect(isChatTurnBusy(state)).toBe(false)
+    stop()
+  })
+
+  describe('pending openChat target versus a later manual choice', () => {
+    async function loadingWithTarget(chat: ReturnType<typeof setup>) {
+      chat.bindOpenChat(() => {})
+      const stop = chat.connect('p')
+      chat.emitOpenChat({ projectId: 'p', conversationId: 'c2' })
+      return stop
+    }
+
+    it('is dropped by a manual switch', async () => {
+      const chat = setup()
+      const stop = await loadingWithTarget(chat)
+      const switching = chat.selectConversation('p', 'c3')
+      chat.snapshots[0].resolve(history('c1', ['1']))
+      await tick()
+      chat.snapshots[1].resolve(history('c3', ['30']))
+      await switching
+      expect(chat.store.getState().projects.p.activeConversationId).toBe('c3')
+      expect(chat.api.chat.history).toHaveBeenCalledTimes(2)
+      stop()
+    })
+
+    it.each(['before', 'after'])('is dropped by + New when connect settles %s creation', async (order) => {
+      const chat = setup()
+      const stop = await loadingWithTarget(chat)
+      const creating = chat.createConversation('p')
+      const created = conversation('c4', 'p', 0, { updatedAt: 40, messageCount: 0 })
+      const settleConnect = async () => {
+        chat.snapshots[0].resolve(history('c1', ['1'], order === 'after' ? [created, ...rows()] : rows()))
+        await tick()
+      }
+      if (order === 'before') await settleConnect()
+      chat.createdConversations[0].resolve(created)
+      await creating
+      if (order === 'after') await settleConnect()
+      expect(chat.store.getState().projects.p.activeConversationId).toBe('c4')
+      expect(chat.api.chat.history).toHaveBeenCalledTimes(1)
+      stop()
+    })
   })
 })

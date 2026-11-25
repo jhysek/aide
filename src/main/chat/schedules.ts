@@ -10,6 +10,8 @@ export interface ScheduleInput {
   prompt: string
   spec: PublicChatScheduleSpec
   mode?: ChatMode
+  conversationId?: string | null
+  parentMessageId?: string
 }
 
 /** The caller owns approvals. Invalidation must finish before the plan changes. */
@@ -63,6 +65,7 @@ export function createSchedule(projectId: string, input: ScheduleInput, createdB
   }
   return repo.createChatSchedule({
     projectId, title, prompt, spec: input.spec, mode, createdBy, purpose: 'recurring',
+    conversationId: input.conversationId, parentMessageId: input.parentMessageId,
     status: createdBy === 'agent' ? 'pending_approval' : 'active',
     nextRunAt: computeNextRun(input.spec, now)
   })
@@ -125,12 +128,16 @@ export function removeSchedule(projectId: string, id: string, options: ScheduleE
 export function prepareRunNow(projectId: string, id: string) {
   const schedule = requireSchedule(projectId, id)
   if (schedule.status === 'pending_approval' || schedule.status === 'finished') throw new Error('Schedule is not approved for running')
-  return { projectId, prompt: schedule.prompt, mode: schedule.mode, source: 'user' as const, scheduleId: id, depth: 0 }
+  return {
+    projectId, prompt: schedule.prompt, mode: schedule.mode, source: 'user' as const, scheduleId: id, depth: 0,
+    ...(schedule.conversationId ? { conversationId: schedule.conversationId } : {})
+  }
 }
 
 export type FollowUpOptions = {
   approvalId?: string
   parentMessageId?: string
+  conversationId?: string | null
   depth: number
   /** Omit for an immediately due continuation. */
   at?: number
@@ -161,7 +168,7 @@ export function enqueueFollowUp(projectId: string, prompt: string, options: Foll
   return repo.createChatSchedule({
     projectId, title: spec.kind === 'onTaskSettled' ? 'Review task outcome' : 'Follow-up', prompt, spec,
     purpose: 'follow_up', createdBy: 'system', mode: 'agent', depth: options.depth,
-    approvalId: options.approvalId ?? null, parentMessageId: options.parentMessageId,
+    approvalId: options.approvalId ?? null, conversationId: options.conversationId, parentMessageId: options.parentMessageId,
     status: project.settings.chatMode === 'agent' ? 'active' : 'paused',
     nextRunAt: spec.kind === 'once' ? spec.at : null
   })

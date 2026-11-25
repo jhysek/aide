@@ -11,6 +11,8 @@ import {
   FileDiff,
   LoaderCircle,
   MessageSquare,
+  PanelLeft,
+  Plus,
   RotateCcw,
   ShieldAlert,
   Square,
@@ -18,7 +20,7 @@ import {
   XCircle
 } from 'lucide-react'
 import { toast } from 'sonner'
-import { isImageAttachment, type AgentConfig, type TaskAttachment, ChatApproval, ChatChange, ChatMessage, ChatMode, ChatSource, Project, Task } from '@shared/types'
+import { isImageAttachment, type AgentConfig, type ChatConversation, type TaskAttachment, ChatApproval, ChatChange, ChatMessage, ChatMode, ChatSource, Project, Task } from '@shared/types'
 import { AttachButton, downloadDataUrl, ThumbStrip, useAttachmentDropHandlers, usePendingAttachments } from '@/components/ImageAttachments'
 import { Button, Dialog } from '@/components/ui'
 import { FileMentionTextarea } from '@/components/FileMentionTextarea'
@@ -26,6 +28,7 @@ import { Markdown } from '@/components/Markdown'
 import { ModelPicker } from '@/components/ModelPicker'
 import { useStore } from '@/store/useStore'
 import { cn } from '@/lib/cn'
+import { timeAgo } from '@/lib/format'
 import { ChatApprovalCard } from './ChatApprovalCard'
 import { ChatSchedules } from './ChatSchedules'
 import {
@@ -33,6 +36,7 @@ import {
   formatChatError,
   getChatStore,
   isChatTurnBusy,
+  isConversationBusy,
   partitionApprovals,
   type ApprovalActionState,
   type ChatStore
@@ -63,8 +67,10 @@ export function ChatView({ project, chatStore }: { project: Project; chatStore?:
   const [savingModel, setSavingModel] = useState(false)
   const [savingMode, setSavingMode] = useState(false)
   const [schedulesOpen, setSchedulesOpen] = useState(false)
+  const [sidebarOpen, setSidebarOpen] = useState(true)
   const [agentConfirmOpen, setAgentConfirmOpen] = useState(false)
   const [clearConfirmOpen, setClearConfirmOpen] = useState(false)
+  const [deleteConfirmConversation, setDeleteConfirmConversation] = useState<ChatConversation | null>(null)
   const [undoConfirmMessageId, setUndoConfirmMessageId] = useState<string | null>(null)
   const [highlightedApprovalId, setHighlightedApprovalId] = useState<string | null>(null)
   const savingModelRef = useRef(false)
@@ -86,12 +92,29 @@ export function ChatView({ project, chatStore }: { project: Project; chatStore?:
   const agentAvailability = useAgentAvailability(project, chatMode === 'agent')
   const running = state.messages.find((m) => m.status === 'running')
   const turnBusy = isChatTurnBusy(state)
+  const currentConversationBusy = isConversationBusy(state, state.activeConversationId)
+  const runningInOtherConversation =
+    !!state.runningConversationId && state.runningConversationId !== state.activeConversationId
+  const runningConversation = useMemo(
+    () => (state.runningConversationId ? state.conversations.find((c) => c.id === state.runningConversationId) ?? null : null),
+    [state.conversations, state.runningConversationId]
+  )
   const hasRunningApproval = state.approvals.some((a) => a.status === 'running')
 
   const { byMessageId, orphans, pending: pendingApprovals, active: activeApprovals } = useMemo(
-    () => partitionApprovals(state.messages, state.approvals),
-    [state.messages, state.approvals]
+    () => partitionApprovals(state.messages, state.approvals, state.activeConversationId),
+    [state.messages, state.approvals, state.activeConversationId]
   )
+
+  const pendingCountByConversation = useMemo(() => {
+    const counts = new Map<string, number>()
+    for (const approval of pendingApprovals) {
+      if (approval.conversationId) {
+        counts.set(approval.conversationId, (counts.get(approval.conversationId) ?? 0) + 1)
+      }
+    }
+    return counts
+  }, [pendingApprovals])
 
   const activeScheduleCount = useMemo(
     () => state.schedules.filter((s) => s.status !== 'finished').length,
@@ -111,6 +134,11 @@ export function ChatView({ project, chatStore }: { project: Project; chatStore?:
       disconnect()
     }
   }, [chat, project.id, retry])
+
+  // Each conversation opens at its latest message, regardless of where the previous one was scrolled.
+  useEffect(() => {
+    nearBottom.current = true
+  }, [state.activeConversationId])
 
   useEffect(() => {
     if (nearBottom.current && scroll.current) scroll.current.scrollTop = scroll.current.scrollHeight
@@ -140,6 +168,17 @@ export function ChatView({ project, chatStore }: { project: Project; chatStore?:
     if (!scrollNow()) requestAnimationFrame(() => { scrollNow() })
   }, [])
 
+  const jumpToApproval = useCallback((approvalId: string) => {
+    setSchedulesOpen(false)
+    const current = chat.store.getState().projects[project.id] ?? EMPTY_CHAT
+    const target = current.approvals.find((a) => a.id === approvalId)
+    if (target?.conversationId && target.conversationId !== current.activeConversationId) {
+      chat.focusApproval(project.id, approvalId, target.conversationId)
+      return
+    }
+    scrollToApproval(approvalId)
+  }, [chat, project.id, scrollToApproval])
+
   useEffect(() => {
     if (!focusApproval || focusApproval.projectId !== project.id) return
     const requiredEpoch = mountConnectEpoch.current
@@ -148,10 +187,21 @@ export function ChatView({ project, chatStore }: { project: Project; chatStore?:
       requiredEpoch !== null &&
       !current.loading &&
       !current.approvalsLoading &&
+      !current.switchingConversation &&
       current.historySyncedEpoch >= requiredEpoch &&
       current.approvalsSyncedEpoch >= requiredEpoch
     if (!synced) return
-    if (current.approvals.some((a) => a.id === focusApproval.approvalId)) {
+    const targetApproval = current.approvals.find((a) => a.id === focusApproval.approvalId)
+    const targetConvId = focusApproval.conversationId ?? targetApproval?.conversationId ?? null
+    if (
+      targetConvId &&
+      targetConvId !== current.activeConversationId &&
+      current.conversations.some((c) => c.id === targetConvId)
+    ) {
+      void chat.selectConversation(project.id, targetConvId)
+      return
+    }
+    if (targetApproval) {
       scrollToApproval(focusApproval.approvalId)
     }
     chat.clearFocusApproval(focusApproval.nonce)
@@ -160,8 +210,11 @@ export function ChatView({ project, chatStore }: { project: Project; chatStore?:
     focusApproval,
     project.id,
     scrollToApproval,
+    state.activeConversationId,
     state.approvals,
+    state.conversations,
     state.loading,
+    state.switchingConversation,
     state.approvalsLoading,
     state.historySyncedEpoch,
     state.approvalsSyncedEpoch
@@ -249,30 +302,42 @@ export function ChatView({ project, chatStore }: { project: Project; chatStore?:
   return (
     <div className="flex h-full min-h-0 flex-col">
       <div className="flex shrink-0 flex-wrap items-center justify-between gap-3 border-b border-line px-6 py-3">
-        <div className="min-w-0">
-          <div className="flex items-center gap-2">
-            <h1 className="text-[14px] font-medium">Project chat</h1>
-            {chatMode === 'agent' && (
-              <button
-                type="button"
-                onClick={() => useStore.getState().set({ settingsOpen: true })}
-                title="Configure Watch in Project settings"
-                className={cn(
-                  'inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10.5px] font-medium transition-colors',
-                  watchEnabled
-                    ? 'border-accent/35 bg-accent/15 text-accent hover:bg-accent/20'
-                    : 'border-line bg-white/[0.04] text-muted hover:text-fg'
-                )}
-              >
-                <Eye size={10} /> {watchEnabled ? 'Watch on' : 'Watch off'}
-              </button>
-            )}
+        <div className="flex min-w-0 items-center gap-2.5">
+          <Button
+            variant={sidebarOpen ? 'secondary' : 'ghost'}
+            size="icon"
+            aria-label={sidebarOpen ? 'Hide conversations' : 'Show conversations'}
+            aria-expanded={sidebarOpen}
+            title={sidebarOpen ? 'Hide conversations' : 'Show conversations'}
+            onClick={() => setSidebarOpen((v) => !v)}
+          >
+            <PanelLeft size={14} />
+          </Button>
+          <div className="min-w-0">
+            <div className="flex items-center gap-2">
+              <h1 className="text-[14px] font-medium">Project chat</h1>
+              {chatMode === 'agent' && (
+                <button
+                  type="button"
+                  onClick={() => useStore.getState().set({ settingsOpen: true })}
+                  title="Configure Watch in Project settings"
+                  className={cn(
+                    'inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10.5px] font-medium transition-colors',
+                    watchEnabled
+                      ? 'border-accent/35 bg-accent/15 text-accent hover:bg-accent/20'
+                      : 'border-line bg-white/[0.04] text-muted hover:text-fg'
+                  )}
+                >
+                  <Eye size={10} /> {watchEnabled ? 'Watch on' : 'Watch off'}
+                </button>
+              )}
+            </div>
+            <p className="mt-0.5 text-[11px] text-muted">
+              {chatMode === 'agent'
+                ? 'Autonomous inside project checkpoints; irreversible actions require your approval.'
+                : 'Read project files, research the web, and turn ideas into tasks.'}
+            </p>
           </div>
-          <p className="mt-0.5 text-[11px] text-muted">
-            {chatMode === 'agent'
-              ? 'Autonomous inside project checkpoints; irreversible actions require your approval.'
-              : 'Read project files, research the web, and turn ideas into tasks.'}
-          </p>
         </div>
 
         <div className="flex shrink-0 flex-wrap items-center gap-2">
@@ -312,9 +377,9 @@ export function ChatView({ project, chatStore }: { project: Project; chatStore?:
           <Button
             variant="ghost"
             size="sm"
-            title="Clear chat history"
+            title="Clear conversation messages"
             aria-label="Clear chat history"
-            disabled={!state.loaded || state.loading || turnBusy || state.messages.length === 0}
+            disabled={!state.loaded || state.loading || state.switchingConversation || currentConversationBusy || state.messages.length === 0}
             onClick={() => setClearConfirmOpen(true)}
           >
             <Trash2 size={13} /> {state.clearing ? 'Clearing…' : 'Clear'}
@@ -326,11 +391,26 @@ export function ChatView({ project, chatStore }: { project: Project; chatStore?:
         <PendingApprovalsBar
           pending={pendingApprovals}
           active={activeApprovals}
-          onJump={scrollToApproval}
+          onJump={jumpToApproval}
         />
       )}
 
       <div className="flex min-h-0 flex-1">
+        {sidebarOpen && (
+          <ConversationsSidebar
+            conversations={state.conversations}
+            activeConversationId={state.activeConversationId}
+            runningConversationId={state.runningConversationId}
+            pendingCountByConversation={pendingCountByConversation}
+            loading={state.loading}
+            creating={state.creatingConversation}
+            isBusy={(conversationId) => isConversationBusy(state, conversationId)}
+            onSelect={(conversationId) => void chat.selectConversation(project.id, conversationId)}
+            onCreate={() => void chat.createConversation(project.id)}
+            onRequestDelete={(conversation) => setDeleteConfirmConversation(conversation)}
+          />
+        )}
+
         <div className="flex min-h-0 min-w-0 flex-1 flex-col">
           <div
             ref={scroll}
@@ -350,7 +430,7 @@ export function ChatView({ project, chatStore }: { project: Project; chatStore?:
                 </div>
               )}
 
-              {!state.loading && state.loaded && orphans.length > 0 && (
+              {!state.loading && !state.switchingConversation && state.loaded && orphans.length > 0 && (
                 <OrphanApprovalsSection
                   approvals={orphans}
                   approvalActions={state.approvalActions}
@@ -363,8 +443,8 @@ export function ChatView({ project, chatStore }: { project: Project; chatStore?:
                 />
               )}
 
-              {state.loading && <p className="text-[12px] text-muted">Loading conversation…</p>}
-              {!state.loading && state.messages.length === 0 && (
+              {(state.loading || state.switchingConversation) && <p className="text-[12px] text-muted">Loading conversation…</p>}
+              {!state.loading && !state.switchingConversation && state.messages.length === 0 && (
                 <div className="mx-auto max-w-md py-10 text-center">
                   <MessageSquare size={28} className="mx-auto mb-4 text-accent" />
                   <h2 className="text-[16px] font-medium">
@@ -378,7 +458,7 @@ export function ChatView({ project, chatStore }: { project: Project; chatStore?:
                 </div>
               )}
 
-              {state.messages.map((message) => (
+              {!state.switchingConversation && state.messages.map((message) => (
                 <ChatMessageCard
                   key={message.id}
                   message={message}
@@ -392,7 +472,7 @@ export function ChatView({ project, chatStore }: { project: Project; chatStore?:
                   undoError={state.undoErrors[message.id] ?? null}
                   registerApprovalRef={registerApprovalRef}
                   onOpenTask={openTask}
-                  onJumpApproval={scrollToApproval}
+                  onJumpApproval={jumpToApproval}
                   onOpenSchedules={() => setSchedulesOpen(true)}
                   onRequestUndo={() => setUndoConfirmMessageId(message.id)}
                   onApprove={(id) => void chat.approve(project.id, id)}
@@ -413,6 +493,26 @@ export function ChatView({ project, chatStore }: { project: Project; chatStore?:
                       Retry
                     </button>
                   )}
+                </div>
+              )}
+              {runningInOtherConversation && state.runningConversationId && (
+                <div
+                  role="status"
+                  className="mb-2 flex items-center justify-between gap-2 rounded-lg border border-running/30 bg-running/10 px-3 py-2 text-[12px] text-fg"
+                >
+                  <span className="flex min-w-0 items-center gap-1.5">
+                    <LoaderCircle size={12} className="shrink-0 animate-spin text-running" />
+                    <span className="truncate">
+                      Another conversation is running: {runningConversation?.title || 'New conversation'}
+                    </span>
+                  </span>
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    onClick={() => void chat.selectConversation(project.id, state.runningConversationId!)}
+                  >
+                    Switch to running
+                  </Button>
                 </div>
               )}
               {chatMode === 'agent' && agentAvailability && !agentAvailability.available && (
@@ -446,6 +546,7 @@ export function ChatView({ project, chatStore }: { project: Project; chatStore?:
                     running={running}
                     stopping={!!running && state.stoppingMessageId === running.id}
                     undoing={state.undoingMessageId !== null}
+                    runningInOtherConversation={runningInOtherConversation}
                   />
                 </div>
                 {running ? (
@@ -462,7 +563,7 @@ export function ChatView({ project, chatStore }: { project: Project; chatStore?:
                     variant="primary"
                     size="sm"
                     onClick={() => void send()}
-                    disabled={!state.loaded || state.loading || turnBusy || savingModel || savingMode || state.sending || !canSend}
+                    disabled={!state.loaded || state.loading || state.switchingConversation || turnBusy || savingModel || savingMode || state.sending || !canSend}
                   >
                     <ArrowUp size={13} /> {state.sending ? 'Sending…' : 'Send'}
                   </Button>
@@ -488,7 +589,7 @@ export function ChatView({ project, chatStore }: { project: Project; chatStore?:
               onUpdate={(scheduleId, patch) => chat.updateSchedule(project.id, scheduleId, patch)}
               onRemove={(scheduleId) => chat.removeSchedule(project.id, scheduleId)}
               onRunNow={(scheduleId) => chat.runScheduleNow(project.id, scheduleId)}
-              onOpenApproval={scrollToApproval}
+              onOpenApproval={jumpToApproval}
               onOpenTask={openTask}
               onClose={() => setSchedulesOpen(false)}
             />
@@ -512,6 +613,19 @@ export function ChatView({ project, chatStore }: { project: Project; chatStore?:
         onConfirm={() => {
           setClearConfirmOpen(false)
           void chat.clear(project.id)
+        }}
+      />
+
+      <DeleteConversationConfirmDialog
+        open={!!deleteConfirmConversation}
+        conversation={deleteConfirmConversation}
+        deleting={!!deleteConfirmConversation && state.deletingConversationId === deleteConfirmConversation.id}
+        onCancel={() => setDeleteConfirmConversation(null)}
+        onConfirm={() => {
+          if (!deleteConfirmConversation) return
+          const targetId = deleteConfirmConversation.id
+          setDeleteConfirmConversation(null)
+          void chat.deleteConversation(project.id, targetId)
         }}
       />
 
@@ -571,7 +685,118 @@ export function ChatModeToggle({
   )
 }
 
-function ComposerStatus({ running, stopping, undoing }: { running?: ChatMessage; stopping: boolean; undoing: boolean }) {
+export function ConversationsSidebar({
+  conversations,
+  activeConversationId,
+  runningConversationId,
+  pendingCountByConversation,
+  loading,
+  creating,
+  isBusy,
+  onSelect,
+  onCreate,
+  onRequestDelete
+}: {
+  conversations: ChatConversation[]
+  activeConversationId: string | null
+  runningConversationId: string | null
+  pendingCountByConversation: Map<string, number>
+  loading: boolean
+  creating: boolean
+  isBusy: (conversationId: string) => boolean
+  onSelect: (conversationId: string) => void
+  onCreate: () => void
+  onRequestDelete: (conversation: ChatConversation) => void
+}) {
+  return (
+    <aside aria-label="Conversations" className="flex w-60 shrink-0 flex-col border-r border-line">
+      <div className="flex items-center justify-between border-b border-line p-3">
+        <span className="text-[12px] font-medium text-muted">Conversations</span>
+        <Button size="sm" variant="secondary" disabled={creating} onClick={onCreate}>
+          <Plus size={13} /> New
+        </Button>
+      </div>
+      <div className="min-h-0 flex-1 overflow-y-auto p-2">
+        {loading && conversations.length === 0 ? (
+          <p className="p-3 text-[12px] text-muted">Loading conversations…</p>
+        ) : conversations.length === 0 ? (
+          <p className="p-3 text-[12px] leading-relaxed text-muted">
+            No conversations yet. Send a message or start a new conversation.
+          </p>
+        ) : (
+          <ul className="space-y-1">
+            {conversations.map((conv) => {
+              const active = conv.id === activeConversationId
+              const isRunning = conv.id === runningConversationId
+              const pendingCount = pendingCountByConversation.get(conv.id) ?? 0
+              const busy = isBusy(conv.id)
+              const label = conv.title || 'New conversation'
+              return (
+                <li
+                  key={conv.id}
+                  className={cn(
+                    'group flex items-start gap-1 rounded-lg transition-colors hover:bg-white/5',
+                    active && 'bg-white/[0.08]'
+                  )}
+                >
+                  <button
+                    type="button"
+                    aria-current={active ? 'true' : undefined}
+                    onClick={() => onSelect(conv.id)}
+                    className="min-w-0 flex-1 p-2.5 text-left"
+                  >
+                    <div className="flex items-center gap-1.5 text-[12.5px] font-medium text-fg">
+                      {isRunning && <LoaderCircle size={12} className="shrink-0 animate-spin text-running" />}
+                      <span className="min-w-0 flex-1 truncate" title={label}>
+                        {label}
+                      </span>
+                      {pendingCount > 0 && (
+                        <span
+                          title={`${pendingCount} pending ${pendingCount === 1 ? 'approval' : 'approvals'}`}
+                          className="shrink-0 rounded-full bg-waiting/20 px-1.5 text-[10px] leading-4 text-waiting"
+                        >
+                          {pendingCount}
+                        </span>
+                      )}
+                    </div>
+                    <p className="mt-1 text-[10.5px] text-muted">
+                      {timeAgo(conv.updatedAt)} · {conv.messageCount} {conv.messageCount === 1 ? 'msg' : 'msgs'}
+                    </p>
+                  </button>
+                  <button
+                    type="button"
+                    aria-label={`Delete ${label}`}
+                    title={busy ? 'Stop the running reply before deleting this conversation' : 'Delete conversation'}
+                    disabled={busy}
+                    onClick={() => onRequestDelete(conv)}
+                    className={cn(
+                      'mt-2 mr-1.5 shrink-0 rounded-md p-1 text-muted transition-opacity hover:bg-white/10 hover:text-failed disabled:pointer-events-none disabled:opacity-35',
+                      active ? 'opacity-70 hover:opacity-100' : 'opacity-0 group-hover:opacity-100 focus-visible:opacity-100'
+                    )}
+                  >
+                    <Trash2 size={12} />
+                  </button>
+                </li>
+              )
+            })}
+          </ul>
+        )}
+      </div>
+    </aside>
+  )
+}
+
+function ComposerStatus({
+  running,
+  stopping,
+  undoing,
+  runningInOtherConversation
+}: {
+  running?: ChatMessage
+  stopping: boolean
+  undoing: boolean
+  runningInOtherConversation?: boolean
+}) {
   if (undoing) {
     return (
       <span role="status" className="inline-flex items-center gap-1.5 text-[11.5px] text-muted">
@@ -591,6 +816,13 @@ function ComposerStatus({ running, stopping, undoing }: { running?: ChatMessage;
             : running.mode === 'agent'
               ? 'Agent turn is running…'
               : 'Assistant is replying…'}
+      </span>
+    )
+  }
+  if (runningInOtherConversation) {
+    return (
+      <span className="text-[11px] text-muted">
+        Wait for the running conversation to finish before sending a new message.
       </span>
     )
   }
@@ -1103,10 +1335,11 @@ export function ClearConfirmDialog({
       open={open}
       onClose={onCancel}
       title="Clear chat conversation?"
-      description="This removes saved chat messages for this project, but keeps your automation state intact."
+      description="This removes saved messages and attachments in this conversation, while keeping other conversations and automation state intact."
     >
       <div className="space-y-3 text-[12.5px] leading-relaxed text-muted">
         <ul className="list-disc space-y-1 pl-4">
+          <li>Other conversations in this project are kept.</li>
           <li>Tasks created from chat are kept on the board.</li>
           <li>
             Saved schedules and upcoming follow-ups are kept
@@ -1123,6 +1356,46 @@ export function ClearConfirmDialog({
           </Button>
           <Button variant="danger" onClick={onConfirm}>
             <Trash2 size={12} /> Clear conversation
+          </Button>
+        </div>
+      </div>
+    </Dialog>
+  )
+}
+
+export function DeleteConversationConfirmDialog({
+  open,
+  conversation,
+  deleting,
+  onCancel,
+  onConfirm
+}: {
+  open: boolean
+  conversation: ChatConversation | null
+  deleting: boolean
+  onCancel: () => void
+  onConfirm: () => void
+}) {
+  const title = conversation?.title || 'New conversation'
+  return (
+    <Dialog
+      open={open}
+      onClose={() => !deleting && onCancel()}
+      title="Delete conversation?"
+      description={`Delete “${title}” and its messages and attachments?`}
+    >
+      <div className="space-y-3 text-[12.5px] leading-relaxed text-muted">
+        <ul className="list-disc space-y-1 pl-4">
+          <li>Messages and attachment files in this conversation will be permanently removed.</li>
+          <li>Other conversations, tasks on the board, and saved schedules remain intact.</li>
+          <li>Approval requests and execution history are kept in the standalone Approvals list.</li>
+        </ul>
+        <div className="flex justify-end gap-2 pt-1">
+          <Button variant="ghost" disabled={deleting} onClick={onCancel}>
+            Cancel
+          </Button>
+          <Button variant="danger" disabled={deleting} onClick={onConfirm}>
+            <Trash2 size={12} /> {deleting ? 'Deleting…' : 'Delete conversation'}
           </Button>
         </div>
       </div>

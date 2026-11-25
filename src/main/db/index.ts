@@ -1,8 +1,24 @@
 import { join } from 'node:path'
 import { mkdirSync } from 'node:fs'
+import { randomBytes } from 'node:crypto'
 import Database from 'better-sqlite3'
 import { drizzle, type BetterSQLite3Database } from 'drizzle-orm/better-sqlite3'
 import * as schema from './schema'
+
+const ID_ALPHABET = '0123456789abcdefghijklmnopqrstuvwxyz'
+function migrationId(size = 16): string {
+  const bytes = randomBytes(size)
+  let id = ''
+  for (let i = 0; i < size; i++) id += ID_ALPHABET[bytes[i] % ID_ALPHABET.length]
+  return id
+}
+
+function collapseMigrationTitle(content: string): string {
+  const collapsed = content.replace(/\s+/g, ' ').trim()
+  if (!collapsed) return ''
+  if (collapsed.length <= 80) return collapsed
+  return `${collapsed.slice(0, 79).trimEnd()}…`
+}
 
 export type DB = BetterSQLite3Database<typeof schema> & { $client: Database.Database }
 
@@ -36,6 +52,7 @@ export function initDb(userDataDir: string): DB {
   if (!cols.some((c) => c.name === 'agent_guard')) sqlite.exec('ALTER TABLE tasks ADD COLUMN agent_guard INTEGER NOT NULL DEFAULT 0')
   const chatCols = sqlite.prepare('PRAGMA table_info(chat_messages)').all() as { name: string }[]
   for (const [name, type] of Object.entries({
+    conversation_id: 'TEXT',
     source: "TEXT NOT NULL DEFAULT 'user'", schedule_id: 'TEXT', approval_id: 'TEXT',
     mode: "TEXT NOT NULL DEFAULT 'consult'", actions: "TEXT NOT NULL DEFAULT '[]'",
     changes: "TEXT NOT NULL DEFAULT '[]'", changes_truncated: 'INTEGER NOT NULL DEFAULT 0',
@@ -43,6 +60,50 @@ export function initDb(userDataDir: string): DB {
   })) {
     if (!chatCols.some((c) => c.name === name)) sqlite.exec(`ALTER TABLE chat_messages ADD COLUMN ${name} ${type}`)
   }
+  const scheduleCols = sqlite.prepare('PRAGMA table_info(chat_schedules)').all() as { name: string }[]
+  if (!scheduleCols.some((c) => c.name === 'conversation_id')) {
+    sqlite.exec('ALTER TABLE chat_schedules ADD COLUMN conversation_id TEXT')
+  }
+  sqlite.transaction(() => {
+    sqlite.exec('DROP INDEX IF EXISTS chat_project_sequence')
+    const legacyProjects = sqlite
+      .prepare("SELECT DISTINCT project_id FROM chat_messages WHERE conversation_id IS NULL OR conversation_id = ''")
+      .all() as { project_id: string }[]
+    if (legacyProjects.length) {
+      const boundsStmt = sqlite.prepare(
+        "SELECT MIN(created_at) AS min_created, MAX(updated_at) AS max_updated FROM chat_messages WHERE project_id = ? AND (conversation_id IS NULL OR conversation_id = '')"
+      )
+      const userMsgsStmt = sqlite.prepare(
+        "SELECT content FROM chat_messages WHERE project_id = ? AND (conversation_id IS NULL OR conversation_id = '') AND role = 'user' ORDER BY sequence ASC"
+      )
+      const insertConv = sqlite.prepare(
+        'INSERT INTO chat_conversations (id, project_id, title, created_at, updated_at, revision) VALUES (?, ?, ?, ?, ?, 0)'
+      )
+      const backfill = sqlite.prepare(
+        "UPDATE chat_messages SET conversation_id = ? WHERE project_id = ? AND (conversation_id IS NULL OR conversation_id = '')"
+      )
+      const now = Date.now()
+      for (const { project_id: projectId } of legacyProjects) {
+        const bounds = boundsStmt.get(projectId) as { min_created: number | null; max_updated: number | null } | undefined
+        const userMsgs = userMsgsStmt.all(projectId) as { content: string }[]
+        let title = ''
+        for (const msg of userMsgs) {
+          const candidate = collapseMigrationTitle(msg.content)
+          if (candidate) {
+            title = candidate
+            break
+          }
+        }
+        const convId = migrationId(16)
+        const createdAt = bounds?.min_created ?? now
+        const updatedAt = bounds?.max_updated ?? createdAt
+        insertConv.run(convId, projectId, title, createdAt, updatedAt)
+        backfill.run(convId, projectId)
+      }
+    }
+    sqlite.exec('CREATE UNIQUE INDEX IF NOT EXISTS chat_conversation_sequence ON chat_messages(conversation_id, sequence)')
+    sqlite.exec('CREATE INDEX IF NOT EXISTS chat_messages_project_conv ON chat_messages(project_id, conversation_id, sequence)')
+  })()
   // One-off: Done is sorted newest first by `order`; renumber existing Done tasks that way.
   if ((sqlite.pragma('user_version', { simple: true }) as number) < 1) {
     sqlite.transaction(() => {

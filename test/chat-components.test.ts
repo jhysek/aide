@@ -1,9 +1,11 @@
 import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it, vi } from 'vitest'
-import { DEFAULT_SETTINGS, type ChatApproval, type ChatMessage, type ChatSchedule, type Project } from '../src/shared/types'
+import type { ChatApproval, ChatConversation, ChatMessage, ChatSchedule, ChatSnapshot, Project } from '../src/shared/types'
+import { DEFAULT_SETTINGS } from '../src/shared/types'
 
 vi.mock('@/lib/cn', async () => await import('../src/renderer/src/lib/cn'))
+vi.mock('@/lib/format', () => ({ timeAgo: () => 'just now' }))
 vi.mock('@/lib/features', async () => await import('../src/renderer/src/lib/features'))
 vi.mock('@/features/chat/state', async () => await import('../src/renderer/src/features/chat/state'))
 vi.mock('@/components/ui', async () => await import('../src/renderer/src/components/ui/index'))
@@ -46,6 +48,8 @@ import {
   ChatModeToggle,
   ChatView,
   ClearConfirmDialog,
+  ConversationsSidebar,
+  DeleteConversationConfirmDialog,
   OrphanApprovalsSection,
   PendingApprovalsBar,
   UndoConfirmDialog
@@ -61,10 +65,24 @@ const PROJECT: Project = {
   createdAt: 1
 }
 
+function makeConversation(overrides: Partial<ChatConversation> = {}): ChatConversation {
+  return {
+    id: 'conv-1',
+    projectId: 'proj-1',
+    title: 'First conversation',
+    createdAt: 1_700_000_000_000,
+    updatedAt: 1_700_000_000_000,
+    messageCount: 2,
+    revision: 0,
+    ...overrides
+  }
+}
+
 function makeApproval(overrides: Partial<ChatApproval> = {}): ChatApproval {
   return {
     id: 'appr-1',
     projectId: 'proj-1',
+    conversationId: 'conv-1',
     messageId: 'msg-1',
     title: 'Push main to origin',
     reason: 'All tests passed; ready to push.',
@@ -87,6 +105,7 @@ function makeMessage(overrides: Partial<ChatMessage> = {}): ChatMessage {
     attachments: [],
     id: 'msg-1',
     projectId: 'proj-1',
+    conversationId: 'conv-1',
     sequence: 1,
     role: 'assistant',
     content: 'Done.',
@@ -116,6 +135,7 @@ function makeSchedule(overrides: Partial<ChatSchedule> = {}): ChatSchedule {
   return {
     id: 'sched-1',
     projectId: 'proj-1',
+    conversationId: null,
     purpose: 'recurring',
     title: 'Morning check',
     prompt: 'Review @package.json and run checks',
@@ -498,19 +518,29 @@ describe('ChatView sections, dialogs, and ProjectSettings controls', () => {
   })
 
   it('keeps Stop available for autonomous running turns and renders orphan approvals in ChatView after clear', () => {
+    const emptySnapshot: ChatSnapshot = {
+      conversationId: null,
+      conversations: [],
+      messages: [],
+      activeMessageId: null,
+      activeConversationId: null
+    }
     const api: ChatStoreApi = {
       chat: {
-        history: vi.fn(async () => ({ messages: [], activeMessageId: null })),
-        send: vi.fn(async () => ({ messages: [], activeMessageId: null })),
+        conversations: vi.fn(async () => []),
+        createConversation: vi.fn(async () => makeConversation()),
+        deleteConversation: vi.fn(async () => emptySnapshot),
+        history: vi.fn(async () => emptySnapshot),
+        send: vi.fn(async () => emptySnapshot),
         attachmentData: vi.fn(async () => ''),
         cancel: vi.fn(async () => {}),
-agentAvailability: vi.fn(async () => ({ available: true })),
-        clear: vi.fn(async () => ({ messages: [], activeMessageId: null })),
+        agentAvailability: vi.fn(async () => ({ available: true })),
+        clear: vi.fn(async () => emptySnapshot),
         schedules: vi.fn(async () => []),
         createSchedule: vi.fn(async () => makeSchedule()),
         updateSchedule: vi.fn(async () => makeSchedule()),
         removeSchedule: vi.fn(async () => {}),
-        runScheduleNow: vi.fn(async () => ({ messages: [], activeMessageId: null })),
+        runScheduleNow: vi.fn(async () => emptySnapshot),
         approvals: vi.fn(async () => []),
         approve: vi.fn(async () => makeApproval({ status: 'approved' })),
         reject: vi.fn(async () => makeApproval({ status: 'rejected' })),
@@ -520,6 +550,8 @@ agentAvailability: vi.fn(async () => ({ available: true })),
       on: {
         chatChanged: () => () => {},
         chatCleared: () => () => {},
+        chatConversationChanged: () => () => {},
+        chatConversationRemoved: () => () => {},
         chatScheduleChanged: () => () => {},
         chatScheduleRemoved: () => () => {},
         chatApprovalChanged: () => () => {},
@@ -527,15 +559,20 @@ agentAvailability: vi.fn(async () => ({ available: true })),
       }
     }
     const chat = createChatStore(api)
+    const conv1 = makeConversation({ id: 'conv-1', title: 'Alpha thread', messageCount: 1 })
+    const conv2 = makeConversation({ id: 'conv-2', title: 'Beta thread', messageCount: 2 })
     chat.store.setState({
       projects: {
         [PROJECT.id]: {
           ...EMPTY_CHAT,
+          conversations: [conv1, conv2],
+          activeConversationId: 'conv-1',
+          runningConversationId: 'conv-1',
           messages: [
-            makeMessage({ id: 'auto-1', status: 'running', source: 'schedule', mode: 'agent', content: '' })
+            makeMessage({ id: 'auto-1', conversationId: 'conv-1', status: 'running', source: 'schedule', mode: 'agent', content: '' })
           ],
           activeMessageId: 'auto-1',
-          approvals: [makeApproval({ id: 'orphan-after-clear', messageId: 'cleared-msg' })],
+          approvals: [makeApproval({ id: 'orphan-after-clear', conversationId: null, messageId: 'cleared-msg' })],
           loading: false,
           loaded: true,
           connectEpoch: 1,
@@ -558,6 +595,38 @@ agentAvailability: vi.fn(async () => ({ available: true })),
     expect(html).toMatch(/aria-label="Chat mode"[^>]*>.*disabled=""/)
     expect(html).toContain('Unanchored approvals')
     expect(html).toContain('Push main to origin')
+    expect(html).toContain('Conversations')
+    expect(html).toContain('Alpha thread')
+    expect(html).toContain('Beta thread')
+
+    // Viewing conv-2 while conv-1 is running shows the running-in-other-conversation banner and disables Send.
+    chat.store.setState({
+      projects: {
+        [PROJECT.id]: {
+          ...EMPTY_CHAT,
+          conversations: [conv1, conv2],
+          activeConversationId: 'conv-2',
+          runningConversationId: 'conv-1',
+          activeMessageId: 'auto-1',
+          messages: [makeMessage({ id: 'msg-2', conversationId: 'conv-2', content: 'Older reply' })],
+          approvals: [],
+          loading: false,
+          loaded: true,
+          connectEpoch: 1,
+          historySyncedEpoch: 1,
+          schedulesLoading: false,
+          schedulesLoaded: true,
+          approvalsLoading: false,
+          approvalsLoaded: true,
+          approvalsSyncedEpoch: 1
+        }
+      },
+      focusApproval: null
+    })
+    const otherConvHtml = renderToStaticMarkup(createElement(ChatView, { project: PROJECT, chatStore: chat }))
+    expect(otherConvHtml).toContain('Another conversation is running: Alpha thread')
+    expect(otherConvHtml).toContain('Switch to running')
+    expect(otherConvHtml).toContain('Wait for the running conversation to finish')
 
     // While history is still loading (approvals arrived first), do not flash anchored approvals as orphans.
     chat.store.setState({
@@ -565,7 +634,7 @@ agentAvailability: vi.fn(async () => ({ available: true })),
         [PROJECT.id]: {
           ...EMPTY_CHAT,
           messages: [],
-          approvals: [makeApproval({ id: 'anchored-pending', messageId: 'msg-not-loaded-yet' })],
+          approvals: [makeApproval({ id: 'anchored-pending', conversationId: 'conv-1', messageId: 'msg-not-loaded-yet' })],
           loading: true,
           loaded: false,
           connectEpoch: 2,
@@ -580,6 +649,48 @@ agentAvailability: vi.fn(async () => ({ available: true })),
     const loadingHtml = renderToStaticMarkup(createElement(ChatView, { project: PROJECT, chatStore: chat }))
     expect(loadingHtml).not.toContain('Unanchored approvals')
     expect(loadingHtml).not.toContain('From cleared chat')
+  })
+
+  it('renders ConversationsSidebar badges/busy state and DeleteConversationConfirmDialog copy', () => {
+    const sidebarHtml = renderToStaticMarkup(
+      createElement(ConversationsSidebar, {
+        conversations: [
+          makeConversation({ id: 'c1', title: 'Running work', messageCount: 4 }),
+          makeConversation({ id: 'c2', title: '', messageCount: 0 })
+        ],
+        activeConversationId: 'c1',
+        runningConversationId: 'c1',
+        pendingCountByConversation: new Map([['c1', 2]]),
+        loading: false,
+        creating: false,
+        isBusy: (id) => id === 'c1',
+        onSelect: () => {},
+        onCreate: () => {},
+        onRequestDelete: () => {}
+      })
+    )
+    expect(sidebarHtml).toContain('Conversations')
+    expect(sidebarHtml).toContain('New')
+    expect(sidebarHtml).toContain('Running work')
+    expect(sidebarHtml).toContain('New conversation')
+    expect(sidebarHtml).toContain('4 msgs')
+    expect(sidebarHtml).toContain('2 pending approvals')
+    expect(sidebarHtml).toMatch(/aria-label="Delete Running work"[^>]*disabled=""/)
+    expect(sidebarHtml).not.toMatch(/aria-label="Delete New conversation"[^>]*disabled=""/)
+
+    const deleteDialogHtml = renderToStaticMarkup(
+      createElement(DeleteConversationConfirmDialog, {
+        open: true,
+        conversation: makeConversation({ title: 'Release notes' }),
+        deleting: false,
+        onCancel: () => {},
+        onConfirm: () => {}
+      })
+    )
+    expect(deleteDialogHtml).toContain('Delete conversation?')
+    expect(deleteDialogHtml).toContain('Release notes')
+    expect(deleteDialogHtml).toContain('Other conversations, tasks on the board, and saved schedules remain intact.')
+    expect(deleteDialogHtml).toContain('standalone Approvals list')
   })
 
   it('defaults Watch ON only in Agent mode and disables it in Consult mode in ProjectSettings', () => {

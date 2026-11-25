@@ -3,6 +3,7 @@ import type {
   ApplyResult,
   AttachmentUpload,
   ChatApproval,
+  ChatConversation,
   ChatMessage,
   ChatMode,
   ChatSchedule,
@@ -82,22 +83,25 @@ export interface AideApi {
     setUntilFinished(enabled: boolean): Promise<{ enabled: boolean; supported: boolean; untilFinished: boolean }>
   }
   chat: {
-    history(projectId: string): Promise<ChatSnapshot>
-    send(projectId: string, content: string, images?: AttachmentUpload[]): Promise<ChatSnapshot>
+    conversations(projectId: string): Promise<ChatConversation[]>
+    createConversation(projectId: string, title?: string): Promise<ChatConversation>
+    deleteConversation(projectId: string, conversationId: string): Promise<ChatSnapshot>
+    history(projectId: string, conversationId?: string): Promise<ChatSnapshot>
+    send(projectId: string, content: string, images?: AttachmentUpload[], conversationId?: string): Promise<ChatSnapshot>
     attachmentData(messageId: string, attachmentId: string): Promise<string>
     cancel(projectId: string, messageId: string): Promise<void>
-    clear(projectId: string): Promise<ChatSnapshot>
+    clear(projectId: string, conversationId?: string): Promise<ChatSnapshot>
     schedules(projectId: string): Promise<ChatSchedule[]>
     agentAvailability(projectId: string): Promise<{ available: boolean; reason?: string }>
     createSchedule(input: { projectId: string; title: string; prompt: string; spec: PublicChatScheduleSpec; mode: ChatMode }): Promise<ChatSchedule>
     updateSchedule(id: string, patch: { title?: string; prompt?: string; spec?: PublicChatScheduleSpec; mode?: ChatMode; status?: 'active' | 'paused' }): Promise<ChatSchedule>
     removeSchedule(id: string): Promise<void>
-    runScheduleNow(id: string): Promise<ChatSnapshot>
+    runScheduleNow(id: string, conversationId?: string): Promise<ChatSnapshot>
     approvals(projectId: string): Promise<ChatApproval[]>
     approve(id: string): Promise<ChatApproval>
     reject(id: string, note?: string): Promise<ChatApproval>
     undoTurn(messageId: string): Promise<ChatMessage>
-    setViewState(projectId: string | null): Promise<void>
+    setViewState(projectId: string | null, conversationId?: string | null): Promise<void>
   }
   tasks: {
     list(projectId: string): Promise<Task[]>
@@ -137,11 +141,13 @@ export interface AideApi {
   }
   on: {
     chatChanged(cb: (message: ChatMessage) => void): () => void
+    chatConversationChanged(cb: (conversation: ChatConversation) => void): () => void
+    chatConversationRemoved(cb: (payload: { projectId: string; conversationId: string }) => void): () => void
     chatScheduleChanged(cb: (schedule: ChatSchedule) => void): () => void
     chatScheduleRemoved(cb: (payload: { id: string; projectId: string }) => void): () => void
     chatApprovalChanged(cb: (approval: ChatApproval) => void): () => void
-    openChat(cb: (payload: { projectId: string; approvalId?: string }) => void): () => void
-    chatCleared(cb: (payload: { projectId: string }) => void): () => void
+    openChat(cb: (payload: { projectId: string; conversationId?: string; approvalId?: string }) => void): () => void
+    chatCleared(cb: (payload: { projectId: string; conversationId?: string | null }) => void): () => void
     taskChanged(cb: (task: Task) => void): () => void
     taskRemoved(cb: (payload: { id: string; projectId: string }) => void): () => void
     runEvent(cb: (payload: RunEvent & { taskId: string }) => void): () => void
@@ -219,6 +225,9 @@ export const IPC = {
   keepAwakeGet: 'keepAwake:get',
   keepAwakeSet: 'keepAwake:set',
   keepAwakeSetUntilFinished: 'keepAwake:setUntilFinished',
+  chatConversations: 'chat:conversations',
+  chatCreateConversation: 'chat:createConversation',
+  chatDeleteConversation: 'chat:deleteConversation',
   chatHistory: 'chat:history',
   chatSend: 'chat:send',
   chatAttachmentData: 'chat:attachmentData',
@@ -236,6 +245,8 @@ export const IPC = {
   chatUndoTurn: 'chat:undoTurn',
   chatSetViewState: 'chat:setViewState',
   evChatChanged: 'ev:chatChanged',
+  evChatConversationChanged: 'ev:chatConversationChanged',
+  evChatConversationRemoved: 'ev:chatConversationRemoved',
   evChatScheduleChanged: 'ev:chatScheduleChanged',
   evChatScheduleRemoved: 'ev:chatScheduleRemoved',
   evChatApprovalChanged: 'ev:chatApprovalChanged',

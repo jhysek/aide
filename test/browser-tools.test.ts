@@ -8,7 +8,10 @@ import type { AgentResult, AgentRunOptions } from '../src/main/agents/types'
 import { BROWSER_TOOLS_EXECUTABLE_ENV, BROWSER_TOOLS_OUTPUT_DIR_ENV, BROWSER_TOOLS_SERVER } from '../src/shared/browserTools'
 
 vi.mock('../src/main/events', () => ({
-  emit: { taskChanged: vi.fn(), taskRemoved: vi.fn(), runChanged: vi.fn(), runEvent: vi.fn(), chatChanged: vi.fn(), chatCleared: vi.fn() }
+  emit: {
+    taskChanged: vi.fn(), taskRemoved: vi.fn(), runChanged: vi.fn(), runEvent: vi.fn(),
+    chatChanged: vi.fn(), chatCleared: vi.fn(), chatConversationChanged: vi.fn(), chatConversationRemoved: vi.fn()
+  }
 }))
 vi.mock('../src/main/agents/registry', () => ({ getAdapter: vi.fn() }))
 vi.mock('../src/main/terminal/ptyManager', () => ({ killTerminal: vi.fn() }))

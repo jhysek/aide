@@ -197,7 +197,10 @@ export const operations: Readonly<Record<string, Operation>> = Object.freeze({
   'tasks.attachmentData': operation('query', v.object({ ...task, attachmentId: v.id }), (p) => tasks.attachmentData(p.taskId, p.attachmentId), (p) => {
     if (!repo.getTask(p.taskId).attachments.some((a) => a.id === p.attachmentId)) throw new ServiceError('not_found', 'Attachment not found in this task.')
   }),
-  'chat.history': operation('query', v.object(project), (p) => chat.history(p.projectId)),
+  'chat.history': operation('query', v.object({ ...project, conversationId: v.optional(v.id) }), (p) => chat.history(p.projectId, p.conversationId)),
+  'chat.conversations': operation('query', v.object(project), (p) => chat.conversations(p.projectId)),
+  'chat.createConversation': operation('mutation', v.object({ ...project, title: v.optional(v.string(120)) }), (p) => chat.createConversation(p.projectId, p.title)),
+  'chat.deleteConversation': operation('mutation', v.object({ ...project, conversationId: v.id }), (p) => chat.deleteConversation(p.projectId, p.conversationId)),
   'documents.list': operation('query', v.object(project), (p) => listDocuments(repo.getProject(p.projectId), repo.listTasks(p.projectId))),
   'documents.read': operation('query', v.object({ ...project, path: v.string(4096, true) }), (p) => {
     const project = repo.getProject(p.projectId)
@@ -251,9 +254,10 @@ export const operations: Readonly<Record<string, Operation>> = Object.freeze({
   'tasks.steer': operation('mutation', v.object({ ...task, comment: v.string(100_000), images: v.optional(v.images) }), (p) => tasks.steer(p.taskId, p.comment, p.images)),
   'tasks.apply': operation('mutation', v.object({ ...task, opts: stash }), (p) => tasks.apply(p.taskId, p.opts)),
   'tasks.resolveConflicts': operation('mutation', v.object({ ...task, mode: v.enumeration(['agent', 'manual'] as const) }), (p) => tasks.resolveConflicts(p.taskId, p.mode)),
-  'chat.send': operation('mutation', v.object({ ...project, content: v.string(32_000), images: v.optional(v.images) }), (p) => chat.send(p.projectId, p.content, p.images)),
+  'chat.send': operation('mutation', v.object({ ...project, content: v.string(32_000), images: v.optional(v.images), conversationId: v.optional(v.id) }), (p) => chat.send(p.projectId, p.content, p.images, p.conversationId)),
   'chat.cancel': operation('mutation', v.object({ ...project, messageId: v.id }), (p) => chat.cancel(p.projectId, p.messageId), (p) => {
-    if (!repo.listChatMessages(p.projectId).some((m) => m.id === p.messageId)) throw new ServiceError('not_found', 'Message not found in this project.')
+    const msg = repo.getChatMessage(p.messageId)
+    if (!msg || msg.projectId !== p.projectId) throw new ServiceError('not_found', 'Message not found in this project.')
   }),
-  'chat.clear': operation('mutation', v.object(project), (p) => chat.clear(p.projectId))
+  'chat.clear': operation('mutation', v.object({ ...project, conversationId: v.optional(v.id) }), (p) => chat.clear(p.projectId, p.conversationId))
 })

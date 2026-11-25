@@ -1,4 +1,5 @@
 import { useEffect, useRef } from 'react'
+import { useStore as useZustandStore } from 'zustand'
 import { Toaster } from 'sonner'
 import { FileText, FolderPlus, GitBranch, KanbanSquare, MessageSquare } from 'lucide-react'
 import { cn } from '@/lib/cn'
@@ -87,6 +88,10 @@ export function App() {
   const settingsOpen = useStore((s) => s.settingsOpen)
   const globalSettingsOpen = useStore((s) => s.globalSettingsOpen)
   const visibleChatProjectId = ready && project && tab === 'chat' && !settingsOpen && !globalSettingsOpen ? project.id : null
+  const activeConversationId = useZustandStore(
+    getChatStore().store,
+    (s) => (visibleChatProjectId ? s.projects[visibleChatProjectId]?.activeConversationId ?? null : null)
+  )
   useShortcuts()
 
   useEffect(() => {
@@ -107,7 +112,7 @@ export function App() {
   useEffect(() => {
     const chat = getChatStore()
     const tracker = bindChatViewState(
-      (projectId) => chat.setViewState(projectId),
+      (projectId) => chat.setViewState(projectId, projectId ? activeConversationId : null),
       () => visibleChatProjectId,
       {
         hasFocus: () => document.hasFocus(),
@@ -118,7 +123,7 @@ export function App() {
       }
     )
     return () => tracker.dispose()
-  }, [visibleChatProjectId])
+  }, [visibleChatProjectId, activeConversationId])
 
   useEffect(() => () => { void getChatStore().setViewState(null) }, [])
 

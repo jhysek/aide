@@ -245,7 +245,9 @@ async function createRequest(projectId: string, messageId: string, input: unknow
         expiresAt: now + APPROVAL_TTL_MS, revision: 0
       }).returning().get()!
       const { fingerprint: _fingerprint, ...created } = row
-      return created
+      const parentMessage = tx.select({ conversationId: schema.chatMessages.conversationId }).from(schema.chatMessages)
+        .where(eq(schema.chatMessages.id, messageId)).get()
+      return { ...created, conversationId: parentMessage?.conversationId || null }
     }
     return repo.createChatApproval({ projectId, messageId, ...value, ...currentDescription, expiresAt: Date.now() + APPROVAL_TTL_MS })
   })
@@ -279,14 +281,18 @@ function finishApproval(id: string, from: ChatApprovalStatus, status: 'succeeded
     const row = tx.update(schema.chatApprovals).set({ status, result: outputTail(result), finishedAt: Date.now(), revision: sql`${schema.chatApprovals.revision} + 1` })
       .where(and(eq(schema.chatApprovals.id, id), eq(schema.chatApprovals.status, from))).returning().get()
     if (!row) return
-    const { fingerprint: _fingerprint, ...approval } = row
+    const { fingerprint: _fingerprint, ...rest } = row
+    const parentMessage = tx.select({ conversationId: schema.chatMessages.conversationId }).from(schema.chatMessages)
+      .where(eq(schema.chatMessages.id, row.messageId)).get()
+    const conversationId = parentMessage?.conversationId || null
+    const approval: ChatApproval = { ...rest, conversationId }
     const existingFollowUp = tx.select().from(schema.chatSchedules).where(and(
       eq(schema.chatSchedules.approvalId, id), eq(schema.chatSchedules.purpose, 'follow_up')
     )).all().some((schedule) => schedule.spec.kind === 'once')
     if (!operationsStopping() && approval.continueAfter && !existingFollowUp) {
       const now = Date.now()
       followUp = tx.insert(schema.chatSchedules).values({
-        id: randomUUID(), projectId: approval.projectId, purpose: 'follow_up', title: 'Follow-up',
+        id: randomUUID(), projectId: approval.projectId, conversationId, purpose: 'follow_up', title: 'Follow-up',
         prompt: `Action "${approval.title}" (${approval.action.kind}) ended as ${status}.\nResult:\n${approval.result?.slice(-4000) ?? ''}\nContinue from this result. Do not execute the approved action again.`,
         spec: { kind: 'once', at: now }, mode: 'agent', createdBy: 'system', depth: 0, approvalId: id,
         status: repo.getProject(approval.projectId).settings.chatMode === 'agent' ? 'active' : 'paused',

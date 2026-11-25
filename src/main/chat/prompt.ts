@@ -126,7 +126,12 @@ export function buildChatPrompt(project: Project, tasks: Task[], messages: ChatM
     remaining -= JSON.stringify(item).length
     return remaining >= 0 ? [item] : []
   })
-  const selected = chatHistoryForPrompt(messages.filter((m) => m.projectId === project.id))
+  const projectMessages = messages.filter((m) => m.projectId === project.id)
+  const latestConversationId = projectMessages.findLast((m) => m.role === 'user')?.conversationId
+  const scopedMessages = latestConversationId
+    ? projectMessages.filter((m) => m.conversationId === latestConversationId)
+    : projectMessages
+  const selected = chatHistoryForPrompt(scopedMessages)
   const latestUser = selected.findLast((m) => m.role === 'user')
   const history = selected.map((m) => ({
     role: m.role, content: m.content,

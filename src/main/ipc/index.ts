@@ -150,6 +150,9 @@ export function registerIpc(): void {
   handle(IPC.keepAwakeGet, () => getKeepAwake())
   handle(IPC.keepAwakeSet, (enabled: boolean) => setKeepAwakeService(enabled))
   handle(IPC.keepAwakeSetUntilFinished, (enabled: boolean) => setKeepAwakeUntilFinished(enabled))
+  handle(IPC.chatConversations, chat.conversations)
+  handle(IPC.chatCreateConversation, chat.createConversation)
+  handle(IPC.chatDeleteConversation, chat.deleteConversation)
   handle(IPC.chatHistory, chat.history)
   handle(IPC.chatSend, chat.send)
   handle(IPC.chatAttachmentData, chat.attachmentData)
@@ -165,9 +168,9 @@ export function registerIpc(): void {
   handle(IPC.chatApprove, chat.approve)
   handle(IPC.chatReject, chat.reject)
   handle(IPC.chatUndoTurn, chat.undoTurn)
-  ipcMain.handle(IPC.chatSetViewState, (event, projectId: string | null) => {
+  ipcMain.handle(IPC.chatSetViewState, (event, projectId: string | null, conversationId?: string | null) => {
     authorizeOperation()
-    setChatViewState(event.sender, projectId)
+    setChatViewState(event.sender, projectId, conversationId)
   })
   handle(IPC.tasksList, tasks.list)
   handle(IPC.tasksCreate, tasks.create)

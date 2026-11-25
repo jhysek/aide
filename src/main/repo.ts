@@ -1,4 +1,4 @@
-import { and, asc, desc, eq, sql } from 'drizzle-orm'
+import { and, asc, desc, eq, inArray, sql } from 'drizzle-orm'
 import { randomBytes } from 'node:crypto'
 import { getGlobalRoleDefaults } from './agents/workers'
 import { MAX_AUTONOMOUS_TURNS_PER_DAY, WATCH_TURNS_PER_HOUR, WATCH_MAX_PER_TASK_PER_DAY, APPROVAL_TTL_MS } from '@shared/agentTools'
@@ -10,6 +10,7 @@ import {
   type AgentEvent,
   type ChatAction,
   type ChatChange,
+  type ChatConversation,
   type ChatMode,
   type ChatSource,
   type ChatSchedule,
@@ -29,7 +30,7 @@ import {
   type TaskMode
 } from '@shared/types'
 
-const { projects, tasks, runs, runEvents, chatMessages, chatSchedules, chatApprovals, chatAutonomousRuns } = schema
+const { projects, tasks, runs, runEvents, chatConversations, chatMessages, chatSchedules, chatApprovals, chatAutonomousRuns } = schema
 
 const ALPHABET = '0123456789abcdefghijklmnopqrstuvwxyz'
 function nanoid(size: number): string {
@@ -380,6 +381,7 @@ export function latestSessionAttempt(
 
 export interface StartChatTurnMeta {
   source: ChatSource
+  conversationId?: string
   scheduleId?: string
   approvalId?: string
   mode?: ChatMode
@@ -390,6 +392,81 @@ export interface StartChatTurnMeta {
 }
 
 type ChatRow = typeof chatMessages.$inferSelect
+type ChatConversationRow = typeof chatConversations.$inferSelect
+
+function truncateTitle(raw: string, max = 80): string {
+  const collapsed = raw.replace(/\s+/g, ' ').trim()
+  if (!collapsed) return ''
+  return collapsed.length <= max ? collapsed : `${collapsed.slice(0, max - 1).trimEnd()}…`
+}
+
+export function deriveConversationTitle(content: string, attachments?: TaskAttachment[]): string {
+  const fromContent = truncateTitle(content, 80)
+  if (fromContent) return fromContent
+  if (attachments?.length === 1) {
+    return truncateTitle(attachments[0].name, 80) || '1 attachment'
+  }
+  if (attachments && attachments.length > 1) return `${attachments.length} attachments`
+  return ''
+}
+
+function mapChatConversation(row: ChatConversationRow, messageCount: number): ChatConversation {
+  return {
+    id: row.id,
+    projectId: row.projectId,
+    title: row.title,
+    createdAt: row.createdAt,
+    updatedAt: row.updatedAt,
+    messageCount,
+    revision: row.revision
+  }
+}
+
+function touchConversation(db: Pick<DbOrTx, 'update'>, conversationId: string | null | undefined, now: number): void {
+  if (!conversationId) return
+  db.update(chatConversations)
+    .set({ updatedAt: now, revision: sql`${chatConversations.revision} + 1` })
+    .where(eq(chatConversations.id, conversationId))
+    .run()
+}
+
+export function listChatConversations(projectId: string): ChatConversation[] {
+  const rows = getDb()
+    .select()
+    .from(chatConversations)
+    .where(eq(chatConversations.projectId, projectId))
+    .orderBy(desc(chatConversations.updatedAt), desc(chatConversations.createdAt), asc(chatConversations.id))
+    .all()
+  if (!rows.length) return []
+  const countRows = getDb().$client
+    .prepare('SELECT conversation_id, COUNT(*) AS cnt FROM chat_messages WHERE project_id = ? GROUP BY conversation_id')
+    .all(projectId) as { conversation_id: string; cnt: number }[]
+  const counts = new Map(countRows.map((r) => [r.conversation_id, r.cnt]))
+  return rows.map((row) => mapChatConversation(row, counts.get(row.id) ?? 0))
+}
+
+export function getChatConversation(id: string): ChatConversation | undefined {
+  const row = getDb().select().from(chatConversations).where(eq(chatConversations.id, id)).get()
+  if (!row) return undefined
+  const cnt = (getDb().$client
+    .prepare('SELECT COUNT(*) AS cnt FROM chat_messages WHERE conversation_id = ?')
+    .get(id) as { cnt: number } | undefined)?.cnt ?? 0
+  return mapChatConversation(row, cnt)
+}
+
+export function createChatConversation(projectId: string, title = ''): ChatConversation {
+  const now = Date.now()
+  const cleanTitle = title ? title.replace(/\s+/g, ' ').trim().slice(0, 120) : ''
+  const row = getDb().insert(chatConversations).values({
+    id: nanoid(16),
+    projectId,
+    title: cleanTitle,
+    createdAt: now,
+    updatedAt: now,
+    revision: 0
+  }).returning().get()!
+  return mapChatConversation(row, 0)
+}
 
 /** Private failure identities survive history clearing and continuation registration. */
 function failureContext(kind: 'message' | 'schedule', id: string, db: DbOrTx): string[] {
@@ -414,7 +491,7 @@ export function inheritChatFailureContext(messageId: string, scheduleId: string,
 /** Deliberately enumerate public fields: checkpoint metadata never crosses transports. */
 function chatMessage(row: ChatRow): ChatMessage {
   return {
-    id: row.id, projectId: row.projectId, sequence: row.sequence, role: row.role,
+    id: row.id, projectId: row.projectId, conversationId: row.conversationId, sequence: row.sequence, role: row.role,
     content: row.content, attachments: Array.isArray(row.attachments) ? row.attachments : [], status: row.status, provider: row.provider, model: row.model,
     createdAt: row.createdAt, updatedAt: row.updatedAt, activity: row.activity,
     createdTaskIds: row.createdTaskIds, error: row.error, revision: row.revision,
@@ -441,27 +518,114 @@ export function getChatTurnState(id: string): Pick<ChatRow, 'changes' | 'checkpo
     .from(chatMessages).where(eq(chatMessages.id, id)).get()
 }
 
-export function listChatMessages(projectId: string): ChatMessage[] {
+export function listChatMessages(projectId: string, conversationId?: string): ChatMessage[] {
+  if (conversationId !== undefined) {
+    return getDb().select().from(chatMessages)
+      .where(and(eq(chatMessages.projectId, projectId), eq(chatMessages.conversationId, conversationId)))
+      .orderBy(asc(chatMessages.sequence)).all().map(chatMessage)
+  }
   return getDb().select().from(chatMessages).where(eq(chatMessages.projectId, projectId))
-    .orderBy(asc(chatMessages.sequence)).all().map(chatMessage)
+    .orderBy(asc(chatMessages.createdAt), asc(chatMessages.sequence)).all().map(chatMessage)
 }
 
-export function clearChatMessages(projectId: string): void {
-  getDb().delete(chatMessages).where(eq(chatMessages.projectId, projectId)).run()
+export function clearChatMessages(projectId: string, conversationId?: string): { conversation: ChatConversation | null; removedAttachments: TaskAttachment[] } {
+  return getDb().transaction((tx) => {
+    const now = Date.now()
+    const where = conversationId !== undefined
+      ? and(eq(chatMessages.projectId, projectId), eq(chatMessages.conversationId, conversationId))
+      : eq(chatMessages.projectId, projectId)
+    const removedAttachments = tx
+      .select({ attachments: chatMessages.attachments })
+      .from(chatMessages)
+      .where(where)
+      .all()
+      .flatMap((row) => (Array.isArray(row.attachments) ? row.attachments : []))
+    tx.delete(chatMessages).where(where).run()
+    if (conversationId !== undefined) {
+      const updated = tx.update(chatConversations)
+        .set({ title: '', updatedAt: now, revision: sql`${chatConversations.revision} + 1` })
+        .where(and(eq(chatConversations.id, conversationId), eq(chatConversations.projectId, projectId)))
+        .returning()
+        .get()
+      return { conversation: updated ? mapChatConversation(updated, 0) : null, removedAttachments }
+    }
+    const updated = tx.update(chatConversations)
+      .set({ title: '', updatedAt: now, revision: sql`${chatConversations.revision} + 1` })
+      .where(eq(chatConversations.projectId, projectId))
+      .returning()
+      .all()
+    const first = updated[0]
+    return { conversation: first ? mapChatConversation(first, 0) : null, removedAttachments }
+  })
+}
+
+export function deleteChatConversation(projectId: string, conversationId: string): { deleted: boolean; removedAttachments: TaskAttachment[] } {
+  return getDb().transaction((tx) => {
+    const existing = tx.select().from(chatConversations)
+      .where(and(eq(chatConversations.id, conversationId), eq(chatConversations.projectId, projectId)))
+      .get()
+    if (!existing) return { deleted: false, removedAttachments: [] }
+    const where = and(eq(chatMessages.projectId, projectId), eq(chatMessages.conversationId, conversationId))
+    const removedAttachments = tx
+      .select({ attachments: chatMessages.attachments })
+      .from(chatMessages)
+      .where(where)
+      .all()
+      .flatMap((row) => (Array.isArray(row.attachments) ? row.attachments : []))
+    tx.delete(chatMessages).where(where).run()
+    tx.update(chatSchedules).set({ conversationId: null }).where(eq(chatSchedules.conversationId, conversationId)).run()
+    tx.delete(chatConversations).where(and(eq(chatConversations.id, conversationId), eq(chatConversations.projectId, projectId))).run()
+    return { deleted: true, removedAttachments }
+  })
 }
 
 export function recordChatTurn(projectId: string, content: string, agent: AgentConfig, meta?: StartChatTurnMeta, attachments: TaskAttachment[] = []): ChatMessage[] {
   return getDb().transaction((tx) => {
-    const last = tx.select().from(chatMessages).where(eq(chatMessages.projectId, projectId))
-      .orderBy(desc(chatMessages.sequence)).limit(1).get()
     const now = Date.now()
+    const source = meta?.source ?? 'user'
+    let conversation: ChatConversationRow | undefined
+    if (meta?.conversationId) {
+      conversation = tx.select().from(chatConversations)
+        .where(and(eq(chatConversations.id, meta.conversationId), eq(chatConversations.projectId, projectId)))
+        .get()
+      if (!conversation && source === 'user') throw new Error('Conversation not found.')
+    }
+    if (!conversation) {
+      conversation = tx.select().from(chatConversations)
+        .where(eq(chatConversations.projectId, projectId))
+        .orderBy(desc(chatConversations.updatedAt), desc(chatConversations.createdAt), asc(chatConversations.id))
+        .limit(1)
+        .get()
+    }
+    let conversationId: string
+    const derivedTitle = deriveConversationTitle(content, attachments)
+    if (!conversation) {
+      conversationId = nanoid(16)
+      tx.insert(chatConversations).values({
+        id: conversationId,
+        projectId,
+        title: derivedTitle,
+        createdAt: now,
+        updatedAt: now,
+        revision: 0
+      }).run()
+    } else {
+      conversationId = conversation.id
+      tx.update(chatConversations).set({
+        ...(conversation.title === '' && derivedTitle ? { title: derivedTitle } : {}),
+        updatedAt: now,
+        revision: sql`${chatConversations.revision} + 1`
+      }).where(eq(chatConversations.id, conversationId)).run()
+    }
+    const last = tx.select().from(chatMessages).where(eq(chatMessages.conversationId, conversationId))
+      .orderBy(desc(chatMessages.sequence)).limit(1).get()
     const messages: ChatRow[] = (['user', 'assistant'] as const).map((role, i) => ({
-      id: nanoid(16), projectId, sequence: (last?.sequence ?? 0) + i + 1,
+      id: nanoid(16), projectId, conversationId, sequence: (last?.sequence ?? 0) + i + 1,
       role, content: role === 'user' ? content : '', status: role === 'user' ? 'completed' : 'running',
       provider: agent.provider, model: agent.model, createdAt: now, updatedAt: now,
       activity: [], createdTaskIds: [], error: null, revision: 0,
       attachments: role === 'user' ? attachments : [],
-      source: meta?.source ?? 'user', mode: meta?.mode ?? 'consult',
+      source, mode: meta?.mode ?? 'consult',
       scheduleId: meta?.scheduleId ?? null, approvalId: meta?.approvalId ?? null,
       actions: [], changes: [], changesTruncated: false, checkpoints: [], undoneAt: null
     }))
@@ -511,11 +675,14 @@ export function completeChatTurn(id: string, reply: string, requests: { title: s
   const message = getDb().transaction((tx) => {
     const before = tx.select().from(chatMessages).where(eq(chatMessages.id, id)).get()
     if (!before || before.status !== 'running' || before.role !== 'assistant') return
+    const now = Date.now()
     for (const request of requests) created.push(insertTask({ ...request, projectId: before.projectId }, tx))
-    return tx.update(chatMessages).set({
+    const updated = tx.update(chatMessages).set({
       content: reply, status: 'completed', createdTaskIds: created.map((t) => t.id),
-      updatedAt: Date.now(), revision: before.revision + 1
+      updatedAt: now, revision: before.revision + 1
     }).where(eq(chatMessages.id, id)).returning().get()
+    if (updated) touchConversation(tx, before.conversationId, now)
+    return updated
   })
   // Emit only committed tasks, using the board's normal subscription.
   for (let i = 0; i < created.length; i++) {
@@ -536,15 +703,26 @@ export function completeChatTurn(id: string, reply: string, requests: { title: s
 }
 
 export function endChatTurn(id: string, status: Exclude<ChatStatus, 'running' | 'completed'>, error: string): ChatMessage | undefined {
-  return mappedMessage(getDb().update(chatMessages).set({ status, error, updatedAt: Date.now(), revision: sql`${chatMessages.revision} + 1` })
-    .where(and(eq(chatMessages.id, id), eq(chatMessages.status, 'running'))).returning().get())
+  return mappedMessage(getDb().transaction((tx) => {
+    const now = Date.now()
+    const updated = tx.update(chatMessages).set({ status, error, updatedAt: now, revision: sql`${chatMessages.revision} + 1` })
+      .where(and(eq(chatMessages.id, id), eq(chatMessages.status, 'running'))).returning().get()
+    if (updated) touchConversation(tx, updated.conversationId, now)
+    return updated
+  }))
 }
 
 export function recoverStaleChatTurns(): void {
-  getDb().update(chatMessages).set({
-    status: 'interrupted', error: 'Interrupted: the app closed before this reply finished.',
-    updatedAt: Date.now(), revision: sql`${chatMessages.revision} + 1`
-  }).where(eq(chatMessages.status, 'running')).run()
+  getDb().transaction((tx) => {
+    const now = Date.now()
+    const recovered = tx.update(chatMessages).set({
+      status: 'interrupted', error: 'Interrupted: the app closed before this reply finished.',
+      updatedAt: now, revision: sql`${chatMessages.revision} + 1`
+    }).where(eq(chatMessages.status, 'running')).returning({ conversationId: chatMessages.conversationId }).all()
+    for (const conversationId of new Set(recovered.map((r) => r.conversationId))) {
+      touchConversation(tx, conversationId, now)
+    }
+  })
 }
 
 export function addChatAction(messageId: string, action: ChatAction): ChatMessage | undefined {
@@ -608,8 +786,16 @@ export function getChatSchedule(id: string): ChatSchedule | undefined {
 export function createChatSchedule(input: NewChatSchedule): ChatSchedule {
   const now = Date.now()
   const row = getDb().transaction((tx) => {
+    let conversationId: string | null = input.conversationId ?? null
+    if (input.conversationId === undefined && input.parentMessageId) {
+      conversationId = tx
+        .select({ conversationId: chatMessages.conversationId })
+        .from(chatMessages)
+        .where(eq(chatMessages.id, input.parentMessageId))
+        .get()?.conversationId ?? null
+    }
     const schedule = tx.insert(chatSchedules).values({
-      id: nanoid(16), projectId: input.projectId, title: input.title, prompt: input.prompt, spec: input.spec,
+      id: nanoid(16), projectId: input.projectId, conversationId, title: input.title, prompt: input.prompt, spec: input.spec,
       purpose: input.purpose ?? 'recurring', mode: input.mode ?? 'consult', status: input.status ?? 'active',
       createdBy: input.createdBy ?? 'user', depth: input.depth ?? 0, approvalId: input.approvalId ?? null,
       nextRunAt: input.nextRunAt ?? null, lastRunAt: input.lastRunAt ?? null,
@@ -624,8 +810,8 @@ export function createChatSchedule(input: NewChatSchedule): ChatSchedule {
 }
 
 function schedulePatch(patch: ChatSchedulePatch): ChatSchedulePatch {
-  const { purpose, title, prompt, spec, mode, status, createdBy, depth, approvalId, nextRunAt, lastRunAt, lastMessageId, lastStatus } = patch
-  return { purpose, title, prompt, spec, mode, status, createdBy, depth, approvalId, nextRunAt, lastRunAt, lastMessageId, lastStatus }
+  const { conversationId, purpose, title, prompt, spec, mode, status, createdBy, depth, approvalId, nextRunAt, lastRunAt, lastMessageId, lastStatus } = patch
+  return { conversationId, purpose, title, prompt, spec, mode, status, createdBy, depth, approvalId, nextRunAt, lastRunAt, lastMessageId, lastStatus }
 }
 
 export function updateChatSchedule(id: string, patch: ChatSchedulePatch): ChatSchedule | undefined {
@@ -640,21 +826,36 @@ export function removeChatSchedule(id: string): void {
   if (row) emit.chatScheduleRemoved(id, row.projectId)
 }
 
-function chatApproval(row: typeof chatApprovals.$inferSelect): ChatApproval {
+function resolveApprovalConversationId(messageId: string, db: Pick<DbOrTx, 'select'> = getDb()): string | null {
+  const row = db.select({ conversationId: chatMessages.conversationId }).from(chatMessages).where(eq(chatMessages.id, messageId)).get()
+  return row?.conversationId || null
+}
+
+function chatApproval(row: typeof chatApprovals.$inferSelect, conversationId: string | null): ChatApproval {
   return {
-    id: row.id, projectId: row.projectId, messageId: row.messageId, title: row.title, reason: row.reason,
+    id: row.id, projectId: row.projectId, conversationId, messageId: row.messageId, title: row.title, reason: row.reason,
     action: row.action, preview: row.preview, status: row.status, result: row.result, continueAfter: row.continueAfter,
     createdAt: row.createdAt, decidedAt: row.decidedAt, finishedAt: row.finishedAt, expiresAt: row.expiresAt, revision: row.revision
   }
 }
 
 export function listChatApprovals(projectId: string): ChatApproval[] {
-  return getDb().select().from(chatApprovals).where(eq(chatApprovals.projectId, projectId)).orderBy(asc(chatApprovals.createdAt)).all().map(chatApproval)
+  const rows = getDb().select().from(chatApprovals).where(eq(chatApprovals.projectId, projectId)).orderBy(asc(chatApprovals.createdAt)).all()
+  if (!rows.length) return []
+  const messageIds = [...new Set(rows.map((r) => r.messageId))]
+  const convMap = new Map(
+    getDb().select({ id: chatMessages.id, conversationId: chatMessages.conversationId })
+      .from(chatMessages)
+      .where(inArray(chatMessages.id, messageIds))
+      .all()
+      .map((m) => [m.id, m.conversationId])
+  )
+  return rows.map((row) => chatApproval(row, convMap.get(row.messageId) || null))
 }
 
 export function getChatApproval(id: string): ChatApproval | undefined {
   const row = getDb().select().from(chatApprovals).where(eq(chatApprovals.id, id)).get()
-  return row && chatApproval(row)
+  return row && chatApproval(row, resolveApprovalConversationId(row.messageId))
 }
 
 /** Fingerprints are only available to the main-process approval executor. */
@@ -692,7 +893,7 @@ export function createChatApproval(input: NewChatApproval): ChatApproval {
     status: 'pending', result: null, continueAfter: input.continueAfter ?? true,
     createdAt: now, decidedAt: null, finishedAt: null, expiresAt: input.expiresAt ?? now + APPROVAL_TTL_MS, revision: 0
   }).returning().get()!
-  const approval = chatApproval(row)
+  const approval = chatApproval(row, resolveApprovalConversationId(row.messageId))
   emit.chatApprovalChanged(approval)
   return approval
 }
@@ -710,7 +911,7 @@ export function updateChatApproval(id: string, patch: Partial<ChatApproval>): Ch
   const row = getDb().update(chatApprovals).set({ ...approvalPatch(id, patch), revision: sql`${chatApprovals.revision} + 1` })
     .where(eq(chatApprovals.id, id)).returning().get()
   if (!row) return
-  const approval = chatApproval(row)
+  const approval = chatApproval(row, resolveApprovalConversationId(row.messageId))
   emit.chatApprovalChanged(approval)
   return approval
 }
@@ -720,7 +921,7 @@ export function transitionChatApproval(id: string, from: ChatApprovalStatus, to:
   const row = getDb().update(chatApprovals).set({ ...approvalPatch(id, patch), status: to, revision: sql`${chatApprovals.revision} + 1` })
     .where(and(eq(chatApprovals.id, id), eq(chatApprovals.status, from))).returning().get()
   if (!row) return
-  const approval = chatApproval(row)
+  const approval = chatApproval(row, resolveApprovalConversationId(row.messageId))
   emit.chatApprovalChanged(approval)
   return approval
 }

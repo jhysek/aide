@@ -294,4 +294,102 @@ describe('agent chat contracts and persistence', () => {
     expect(repo.getChatApprovalFingerprint(item.id)).toBe('private-fingerprint')
     expect(getDb().select().from(schema.chatApprovals).where(eq(schema.chatApprovals.id, item.id)).get()?.fingerprint).toBe('private-fingerprint')
   })
+
+  it('migrates legacy multi-project chat_messages idempotently into chat_conversations and replaces chat_project_sequence', () => {
+    getDb().$client.close()
+    rmSync(join(dir, 'aide.db'))
+    const legacy = new Database(join(dir, 'aide.db'))
+    legacy.exec(`
+      CREATE TABLE projects (id TEXT PRIMARY KEY, name TEXT NOT NULL, path TEXT NOT NULL, settings TEXT NOT NULL, created_at INTEGER NOT NULL);
+      CREATE TABLE chat_messages (
+        id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+        sequence INTEGER NOT NULL, role TEXT NOT NULL, content TEXT NOT NULL, status TEXT NOT NULL,
+        provider TEXT NOT NULL, model TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
+        activity TEXT NOT NULL, created_task_ids TEXT NOT NULL, error TEXT, revision INTEGER NOT NULL DEFAULT 0
+      );
+      CREATE UNIQUE INDEX chat_project_sequence ON chat_messages(project_id, sequence);
+    `)
+    legacy.prepare('INSERT INTO projects VALUES (?, ?, ?, ?, ?)').run('p1', 'One', dir, JSON.stringify(project.settings), 1)
+    legacy.prepare('INSERT INTO projects VALUES (?, ?, ?, ?, ?)').run('p2', 'Two', dir, JSON.stringify(project.settings), 2)
+    const longUserPrompt = '   Plan   a\nmulti-line   architecture   refactor   across   the   entire   backend   and   frontend   layers   soon   '
+    legacy.prepare('INSERT INTO chat_messages VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)').run(
+      'm1', 'p1', 1, 'user', longUserPrompt, 'completed', 'codex', 'test', 100, 100, '[]', '[]', null, 0
+    )
+    legacy.prepare('INSERT INTO chat_messages VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)').run(
+      'm2', 'p1', 2, 'assistant', 'Sounds good', 'completed', 'codex', 'test', 101, 250, '[]', '[]', null, 3
+    )
+    legacy.prepare('INSERT INTO chat_messages VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)').run(
+      'm3', 'p2', 1, 'assistant', 'Only assistant', 'completed', 'codex', 'test', 50, 60, '[]', '[]', null, 1
+    )
+    legacy.close()
+
+    let firstRunConvs: ReturnType<typeof repo.listChatConversations> = []
+    for (let i = 0; i < 2; i++) {
+      initDb(dir)
+      const p1Convs = repo.listChatConversations('p1')
+      const p2Convs = repo.listChatConversations('p2')
+      expect(p1Convs).toHaveLength(1)
+      expect(p2Convs).toHaveLength(1)
+      expect(p1Convs[0]).toMatchObject({
+        projectId: 'p1',
+        createdAt: 100,
+        updatedAt: 250,
+        messageCount: 2,
+        revision: 0
+      })
+      expect(p1Convs[0].title.length).toBeLessThanOrEqual(80)
+      expect(p1Convs[0].title.endsWith('…')).toBe(true)
+      expect(p1Convs[0].title).not.toMatch(/\s{2,}|\n/)
+      expect(p2Convs[0]).toMatchObject({ projectId: 'p2', title: '', createdAt: 50, updatedAt: 60, messageCount: 1 })
+      expect(repo.listChatMessages('p1', p1Convs[0].id).map((m) => [m.id, m.sequence, m.revision])).toEqual([
+        ['m1', 1, 0], ['m2', 2, 3]
+      ])
+      const indexes = (getDb().$client.prepare("SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='chat_messages'").all() as { name: string }[]).map((r) => r.name)
+      expect(indexes).not.toContain('chat_project_sequence')
+      expect(indexes).toContain('chat_conversation_sequence')
+      expect(indexes).toContain('chat_messages_project_conv')
+      if (i === 0) {
+        firstRunConvs = [...p1Convs, ...p2Convs]
+        getDb().$client.close()
+      } else {
+        expect([...p1Convs, ...p2Convs]).toEqual(firstRunConvs)
+      }
+    }
+
+    // Independent sequences (1, 2) are allowed in a new conversation of the same project.
+    const second = repo.createChatConversation('p1', 'Second')
+    const msgs = repo.recordChatTurn('p1', 'Hello second', agent, { source: 'user', conversationId: second.id })
+    expect(msgs.map((m) => [m.conversationId, m.sequence])).toEqual([[second.id, 1], [second.id, 2]])
+  })
+
+  it('derives conversation titles, resolves dynamic approval.conversationId, and nullifies schedule conversationId on delete', () => {
+    expect(repo.deriveConversationTitle('  Hello\n\tworld  ')).toBe('Hello world')
+    expect(repo.deriveConversationTitle('x'.repeat(100))).toBe(`${'x'.repeat(79)}…`)
+    expect(repo.deriveConversationTitle('   ', [{ id: '1', name: 'design.png', path: '/a', mimeType: 'image/png', size: 1, createdAt: 1 }])).toBe('design.png')
+    expect(repo.deriveConversationTitle('', [
+      { id: '1', name: 'a.png', path: '/a', mimeType: 'image/png', size: 1, createdAt: 1 },
+      { id: '2', name: 'b.pdf', path: '/b', mimeType: 'application/pdf', size: 1, createdAt: 1 }
+    ])).toBe('2 attachments')
+    expect(repo.deriveConversationTitle('   ')).toBe('')
+
+    const msgs = turn()
+    const convId = msgs[1].conversationId
+    const item = approval(msgs[1].id)
+    expect(item.conversationId).toBe(convId)
+    expect(repo.listChatApprovals(project.id)[0].conversationId).toBe(convId)
+
+    const sched = repo.createChatSchedule({
+      projectId: project.id,
+      title: 'Bound',
+      prompt: 'Check',
+      spec: { kind: 'once', at: 999 },
+      parentMessageId: msgs[1].id
+    })
+    expect(sched.conversationId).toBe(convId)
+
+    expect(repo.deleteChatConversation(project.id, convId).deleted).toBe(true)
+    expect(repo.getChatSchedule(sched.id)?.conversationId).toBeNull()
+    expect(repo.getChatApproval(item.id)?.conversationId).toBeNull()
+    expect(repo.listChatApprovals(project.id)[0].conversationId).toBeNull()
+  })
 })

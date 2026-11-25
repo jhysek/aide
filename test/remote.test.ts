@@ -592,15 +592,79 @@ describe('persistent commands and shared services', () => {
     chatContext.resolve(emptyContext)
     await tick()
 
+    const convId = chatHistory(project.id).conversationId!
     const cleared = await call('chat.clear', { projectId: project.id }, 'clear-1')
-    expect(cleared).toEqual({ ok: true, result: { messages: [], activeMessageId: null } })
-    expect(chatHistory(project.id)).toEqual({ messages: [], activeMessageId: null })
+    expect(cleared).toMatchObject({
+      ok: true,
+      result: { conversationId: convId, messages: [], activeMessageId: null, activeConversationId: null }
+    })
+    expect(chatHistory(project.id)).toMatchObject({
+      conversationId: convId,
+      messages: [],
+      activeMessageId: null,
+      activeConversationId: null
+    })
     expect(repo.listTasks(project.id).map((t) => t.id)).toEqual([keptTask.id])
 
     await call('chat.send', { projectId: project.id, content: 'New turn after clear' }, 'send-after-clear')
     expect(chatHistory(project.id).messages).toHaveLength(2)
     expect(await call('chat.clear', { projectId: project.id }, 'clear-1')).toEqual(cleared)
     expect(chatHistory(project.id).messages).toHaveLength(2)
+  })
+
+  it('supports multi-conversation remote operations with permission, scope, ownership, and busy guards', async () => {
+    expect(operations['chat.conversations']).toMatchObject({ kind: 'query', permission: 'read' })
+    expect(operations['chat.createConversation']).toMatchObject({ kind: 'mutation', permission: 'control' })
+    expect(operations['chat.deleteConversation']).toMatchObject({ kind: 'mutation', permission: 'control' })
+
+    // Read-only device cannot create or delete conversations; project scope enforced.
+    expect(await call('chat.createConversation', { projectId: project.id }, 'ro-create', 'reader')).toMatchObject({ ok: false, error: { code: 'forbidden' } })
+    expect(await call('chat.conversations', { projectId: other.id })).toMatchObject({ ok: false, error: { code: 'forbidden' } })
+
+    const created1 = await call('chat.createConversation', { projectId: project.id, title: 'First topic' }, 'conv-1')
+    expect(created1).toMatchObject({ ok: true, result: { projectId: project.id, title: 'First topic', messageCount: 0 } })
+    const c1 = (created1 as { ok: true; result: { id: string } }).result.id
+
+    const created2 = await call('chat.createConversation', { projectId: project.id }, 'conv-2')
+    expect(created2).toMatchObject({ ok: true, result: { projectId: project.id, title: '', messageCount: 0 } })
+    const c2 = (created2 as { ok: true; result: { id: string } }).result.id
+
+    const listRes = await call('chat.conversations', { projectId: project.id }, undefined, 'reader')
+    expect(listRes).toMatchObject({ ok: true })
+    expect(((listRes as { ok: true; result: { id: string }[] }).result).map((c) => c.id).sort()).toEqual([c1, c2].sort())
+
+    // Send to c1 while c2 stays empty; fetch history for each conversation explicitly.
+    const send1 = await call('chat.send', { projectId: project.id, content: 'Hello c1', conversationId: c1 }, 'send-c1')
+    expect(send1).toMatchObject({
+      ok: true,
+      result: { conversationId: c1, activeConversationId: c1, messages: [{ content: 'Hello c1', conversationId: c1 }, { conversationId: c1 }] }
+    })
+
+    const hist2 = await call('chat.history', { projectId: project.id, conversationId: c2 })
+    expect(hist2).toMatchObject({ ok: true, result: { conversationId: c2, messages: [], activeConversationId: c1 } })
+
+    // Deleting the running conversation c1 is refused ('busy'), while deleting idle c2 succeeds.
+    expect(await call('chat.deleteConversation', { projectId: project.id, conversationId: c1 }, 'del-busy')).toMatchObject({ ok: false, error: { code: 'busy' } })
+    expect(await call('chat.deleteConversation', { projectId: project.id, conversationId: c2 }, 'del-c2')).toMatchObject({
+      ok: true,
+      result: { conversationId: c1, activeConversationId: c1 }
+    })
+    expect(await call('chat.history', { projectId: project.id, conversationId: c2 })).toMatchObject({ ok: false, error: { code: 'not_found' } })
+
+    // Stop c1, then clear c1 explicitly and delete c1.
+    const activeMsgId = chatHistory(project.id).activeMessageId!
+    await call('chat.cancel', { projectId: project.id, messageId: activeMsgId }, 'cancel-c1')
+    chatContext.resolve(emptyContext)
+    await tick()
+
+    expect(await call('chat.clear', { projectId: project.id, conversationId: c1 }, 'clear-c1')).toMatchObject({
+      ok: true,
+      result: { conversationId: c1, messages: [] }
+    })
+    expect(await call('chat.deleteConversation', { projectId: project.id, conversationId: c1 }, 'del-c1')).toMatchObject({
+      ok: true,
+      result: { conversationId: null, conversations: [], messages: [] }
+    })
   })
 
   it('keeps autonomous chat controls out of the remote allowlist and rejects remote chatMode/agentWatch changes', async () => {

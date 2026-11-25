@@ -115,6 +115,7 @@ export class ChatScheduler {
     const start = this.runtime.start ?? startChatTurn
     start(project.id, plan.prompt, {
       source: plan.purpose === 'follow_up' ? 'follow_up' : 'schedule', mode: plan.mode,
+      ...(plan.conversationId ? { conversationId: plan.conversationId } : {}),
       scheduleId: plan.id, approvalId: plan.approvalId ?? undefined, depth: plan.depth,
       triggerKey: `schedule:${plan.id}:${plan.nextRunAt}`,
       triggerTaskIds: plan.spec.kind === 'onTaskSettled' ? [plan.spec.taskId] : []
@@ -126,9 +127,10 @@ export class ChatScheduler {
   }
 }
 
-export function runScheduleNow(projectId: string, scheduleId: string) {
+export function runScheduleNow(projectId: string, scheduleId: string, conversationId?: string) {
   const { prompt, ...meta } = prepareRunNow(projectId, scheduleId)
-  return startChatTurn(projectId, prompt, meta)
+  const targetConversationId = conversationId ?? meta.conversationId
+  return startChatTurn(projectId, prompt, { ...meta, ...(targetConversationId ? { conversationId: targetConversationId } : {}) })
 }
 
 export function settleScheduledTurn(message: ChatMessage): void {

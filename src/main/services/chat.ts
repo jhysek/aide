@@ -4,7 +4,7 @@ import type { AttachmentUpload, ChatMode, ChatSchedule, ChatScheduleSpec } from 
 import type { Service } from './types'
 import { ServiceError } from './errors'
 import * as repo from '../repo'
-import { cancelChat, chatAttachmentData, chatHistory, clearChat, sendChat, undoChatTurn } from '../chat/service'
+import { cancelChat, chatAttachmentData, chatHistory, clearChat, createConversation, deleteConversation, listConversations, sendChat, undoChatTurn } from '../chat/service'
 import { agentModeAvailability } from '../chat/agentAvailability'
 import { createSchedule, listSchedules, pauseSchedule, removeSchedule, resumeSchedule, updateSchedule } from '../chat/schedules'
 import { runScheduleNow } from '../chat/scheduler'
@@ -98,12 +98,32 @@ function requireSchedule(id: string): ChatSchedule {
   return schedule
 }
 
+function optionalId(value: unknown, name: string): string | undefined {
+  return value === undefined ? undefined : requireId(value, name)
+}
+
 export const chat: Service<Omit<AideApi['chat'], 'setViewState'>> = {
-  history: (projectId: string) => chatHistory(projectId),
-  send: (projectId: string, content: string, images?: AttachmentUpload[]) => sendChat(projectId, content, images),
+  conversations: (projectId: string) => listConversations(requireId(projectId, 'projectId')),
+  createConversation: (projectId: string, title?: string) => {
+    const pid = requireId(projectId, 'projectId')
+    if (title !== undefined) {
+      if (typeof title !== 'string' || title.includes('\0') || title.trim().length > 120) {
+        throw new ServiceError('invalid_request', 'Title must contain at most 120 characters.')
+      }
+      return createConversation(pid, title.trim())
+    }
+    return createConversation(pid)
+  },
+  deleteConversation: (projectId: string, conversationId: string) =>
+    deleteConversation(requireId(projectId, 'projectId'), requireId(conversationId, 'conversationId')),
+  history: (projectId: string, conversationId?: string) =>
+    chatHistory(requireId(projectId, 'projectId'), optionalId(conversationId, 'conversationId')),
+  send: (projectId: string, content: string, images?: AttachmentUpload[], conversationId?: string) =>
+    sendChat(requireId(projectId, 'projectId'), content, images, optionalId(conversationId, 'conversationId')),
   attachmentData: (messageId: string, attachmentId: string) => chatAttachmentData(messageId, attachmentId),
   cancel: (projectId: string, messageId: string) => cancelChat(projectId, messageId),
-  clear: (projectId: string) => clearChat(projectId),
+  clear: (projectId: string, conversationId?: string) =>
+    clearChat(requireId(projectId, 'projectId'), optionalId(conversationId, 'conversationId')),
   agentAvailability: (projectId: string) => {
     const result = agentModeAvailability(repo.getProject(requireId(projectId, 'projectId')))
     return result.available ? { available: true } : { available: false, reason: result.reason }
@@ -162,9 +182,9 @@ export const chat: Service<Omit<AideApi['chat'], 'setViewState'>> = {
     const schedule = requireSchedule(id)
     removeSchedule(schedule.projectId, schedule.id, { invalidateApproval: invalidateScheduleApproval })
   },
-  runScheduleNow: (id: string) => {
+  runScheduleNow: (id: string, conversationId?: string) => {
     const schedule = requireSchedule(id)
-    return runScheduleNow(schedule.projectId, schedule.id)
+    return runScheduleNow(schedule.projectId, schedule.id, optionalId(conversationId, 'conversationId'))
   },
   approvals: (projectId: string) => listApprovals(requireId(projectId, 'projectId')),
   approve: (id: string) => approve(requireId(id, 'approval id')),

@@ -54,9 +54,21 @@ export const runEvents = sqliteTable('run_events', {
   event: text('event', { mode: 'json' }).$type<AgentEvent>().notNull()
 })
 
+export const chatConversations = sqliteTable('chat_conversations', {
+  id: text('id').primaryKey(),
+  projectId: text('project_id').notNull().references(() => projects.id, { onDelete: 'cascade' }),
+  title: text('title').notNull().default(''),
+  createdAt: integer('created_at').notNull(),
+  updatedAt: integer('updated_at').notNull(),
+  revision: integer('revision').notNull().default(0)
+}, (table) => [
+  index('chat_conversations_project').on(table.projectId, table.updatedAt)
+])
+
 export const chatMessages = sqliteTable('chat_messages', {
   id: text('id').primaryKey(),
   projectId: text('project_id').notNull().references(() => projects.id, { onDelete: 'cascade' }),
+  conversationId: text('conversation_id').notNull(),
   sequence: integer('sequence').notNull(),
   role: text('role').$type<'user' | 'assistant'>().notNull(),
   content: text('content').notNull(),
@@ -80,7 +92,8 @@ export const chatMessages = sqliteTable('chat_messages', {
   undoneAt: integer('undone_at'),
   revision: integer('revision').notNull().default(0)
 }, (table) => [
-  uniqueIndex('chat_project_sequence').on(table.projectId, table.sequence),
+  uniqueIndex('chat_conversation_sequence').on(table.conversationId, table.sequence),
+  index('chat_messages_project_conv').on(table.projectId, table.conversationId, table.sequence),
   index('chat_status').on(table.status)
 ])
 
@@ -94,6 +107,7 @@ export interface ChatCheckpoint {
 export const chatSchedules = sqliteTable('chat_schedules', {
   id: text('id').primaryKey(),
   projectId: text('project_id').notNull().references(() => projects.id, { onDelete: 'cascade' }),
+  conversationId: text('conversation_id'),
   purpose: text('purpose').$type<ChatSchedule['purpose']>().notNull(),
   title: text('title').notNull(),
   prompt: text('prompt').notNull(),
@@ -186,9 +200,20 @@ export const remoteNotifications = sqliteTable('remote_notifications', {
 })
 
 export const DDL = `
+CREATE TABLE IF NOT EXISTS chat_conversations (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  title TEXT NOT NULL DEFAULT '',
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  revision INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS chat_conversations_project ON chat_conversations(project_id, updated_at);
+
 CREATE TABLE IF NOT EXISTS chat_schedules (
   id TEXT PRIMARY KEY,
   project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  conversation_id TEXT,
   purpose TEXT NOT NULL,
   title TEXT NOT NULL,
   prompt TEXT NOT NULL,
@@ -361,6 +386,7 @@ CREATE INDEX IF NOT EXISTS run_events_run ON run_events(run_id);
 CREATE TABLE IF NOT EXISTS chat_messages (
   id TEXT PRIMARY KEY,
   project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  conversation_id TEXT,
   sequence INTEGER NOT NULL,
   role TEXT NOT NULL,
   content TEXT NOT NULL,
@@ -379,6 +405,5 @@ CREATE TABLE IF NOT EXISTS chat_messages (
   checkpoints TEXT NOT NULL DEFAULT '[]', undone_at INTEGER,
   attachments TEXT NOT NULL DEFAULT '[]'
 );
-CREATE UNIQUE INDEX IF NOT EXISTS chat_project_sequence ON chat_messages(project_id, sequence);
 CREATE INDEX IF NOT EXISTS chat_status ON chat_messages(status);
 `

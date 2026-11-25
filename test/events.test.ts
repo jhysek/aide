@@ -214,7 +214,13 @@ describe('transport-neutral event stream', () => {
     const state = response.result as RemoteSnapshot
     expect(state.projects.map((p) => p.id)).toEqual([project.id])
     expect(state.tasks[project.id][0].title).toBe('Before')
-    expect(state.chat[project.id]).toEqual({ messages: [], activeMessageId: null })
+    expect(state.chat[project.id]).toEqual({
+      conversationId: null,
+      conversations: [],
+      messages: [],
+      activeMessageId: null,
+      activeConversationId: null
+    })
     const flush = buffered.filter((event) => event.seq > state.seq)
     expect(flush).toMatchObject([{ type: 'taskChanged', payload: { title: 'After' } }])
     expect(snapshot(requireDevice('phone', 'read')).tasks[project.id][0].title).toBe('After')
@@ -227,6 +233,22 @@ describe('transport-neutral event stream', () => {
     repo.updateProject(project.id, { name: 'Renamed' })
     repo.removeProject(project.id)
     expect(events.map((e) => e.type)).toEqual(['projectChanged', 'projectRemoved'])
+  })
+  it('replays project-scoped chat conversation events and conversation-scoped chatCleared', () => {
+    const seq = currentSeq()
+    const received: AideEvent[] = []
+    disposers.push(subscribeRemote('phone', (event) => { received.push(event) }))
+    const conv = repo.createChatConversation(project.id, 'Planning')
+    emit.chatConversationChanged(conv)
+    emit.chatCleared(project.id, conv.id)
+    emit.chatConversationRemoved(project.id, conv.id)
+    expect(received.map((e) => e.type)).toEqual(['chatConversationChanged', 'chatCleared', 'chatConversationRemoved'])
+    expect(received[0].payload).toEqual(conv)
+    expect(received[1].payload).toEqual({ projectId: project.id, conversationId: conv.id })
+    expect(received[2].payload).toEqual({ projectId: project.id, conversationId: conv.id })
+    expect(received.every((e) => e.localOnly === false)).toBe(true)
+    const replay = resume(requireDevice('phone', 'read'), snapshot(requireDevice('phone', 'read')).epoch, seq)
+    expect(replay).toMatchObject({ gap: false, events: received })
   })
 
   it('synchronizes additive attempt_metrics, normalized usage, and codexApps via snapshot and resume without credentials', () => {

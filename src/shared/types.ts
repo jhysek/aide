@@ -389,9 +389,20 @@ export type ChatScheduleStatus =
   | 'paused'
   | 'finished'
 
+export interface ChatConversation {
+  id: string
+  projectId: string
+  title: string
+  createdAt: number
+  updatedAt: number
+  messageCount: number
+  revision: number
+}
+
 export interface ChatSchedule {
   id: string
   projectId: string
+  conversationId: string | null
   purpose: 'recurring' | 'follow_up'
   title: string
   prompt: string
@@ -444,6 +455,7 @@ export type ChatApprovalStatus =
 export interface ChatApproval {
   id: string
   projectId: string
+  conversationId: string | null
   messageId: string
   title: string
   reason: string
@@ -467,12 +479,13 @@ export interface ChatActivity {
   text: string
 }
 
-/** One saved conversation per project; assistant messages also identify a turn. */
+/** Saved chat message within a project conversation; assistant messages also identify a turn. */
 export interface ChatMessage extends ChatAgentMessageFields {
   id: string
   /** Files attached to a user message; always empty for assistant messages. */
   attachments: TaskAttachment[]
   projectId: string
+  conversationId: string
   sequence: number
   role: 'user' | 'assistant'
   content: string
@@ -489,8 +502,11 @@ export interface ChatMessage extends ChatAgentMessageFields {
 }
 
 export interface ChatSnapshot {
+  conversationId: string | null
+  conversations: ChatConversation[]
   messages: ChatMessage[]
   activeMessageId: string | null
+  activeConversationId: string | null
 }
 
 export type RunStatus = 'running' | 'succeeded' | 'failed' | 'cancelled'

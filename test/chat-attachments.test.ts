@@ -6,7 +6,16 @@ import { execFileSync } from 'node:child_process'
 import type { AgentEvent, Project } from '../src/shared/types'
 import type { AgentResult, AgentRunOptions } from '../src/main/agents/types'
 
-vi.mock('../src/main/events', () => ({ emit: { taskChanged: vi.fn(), chatChanged: vi.fn(), chatCleared: vi.fn(), chatApprovalChanged: vi.fn() } }))
+vi.mock('../src/main/events', () => ({
+  emit: {
+    taskChanged: vi.fn(),
+    chatChanged: vi.fn(),
+    chatCleared: vi.fn(),
+    chatConversationChanged: vi.fn(),
+    chatConversationRemoved: vi.fn(),
+    chatApprovalChanged: vi.fn()
+  }
+}))
 vi.mock('../src/main/orchestration/context', async (orig) => ({ ...await orig<typeof import('../src/main/orchestration/context')>(), loadProjectContext: vi.fn(), projectInstructions: vi.fn(() => 'Project instructions') }))
 vi.mock('../src/main/orchestration/pipeline', () => ({ startTask: vi.fn(), isRunning: vi.fn(() => false), isGuardedTaskRunning: vi.fn(() => false) }))
 vi.mock('../src/main/chat/checkpoint', () => ({ createCheckpoints: vi.fn(), diffSinceCheckpoint: vi.fn(), restoreCheckpoint: vi.fn() }))
@@ -43,7 +52,7 @@ import { emit } from '../src/main/events'
 import { getAdapter } from '../src/main/agents/registry'
 import { loadProjectContext } from '../src/main/orchestration/context'
 import { writeProjectToolsContext } from '../src/main/projectTools/snapshot'
-import { cancelAllChats, cancelChat, chatBusy, chatHistory, clearChat, configureChatRuntime, isChatTurnActive, sendChat, startChatTurn, undoChatTurn } from '../src/main/chat/service'
+import { cancelAllChats, cancelChat, chatBusy, chatHistory, clearChat, configureChatRuntime, createConversation, deleteConversation, isChatTurnActive, sendChat, startChatTurn, undoChatTurn } from '../src/main/chat/service'
 import { createCheckpoints, diffSinceCheckpoint, restoreCheckpoint, type CheckpointManifest } from '../src/main/chat/checkpoint'
 import { checkRuntimeGuardCompatibility } from '../src/main/agentGuard/compatibility'
 import { agentGuardScript } from '../src/main/agentGuard/script'
@@ -274,5 +283,43 @@ describe('chat attachments', () => {
     await tick()
     expect(spy.mock.calls.every((c) => c[1]?.imageInput === false)).toBe(true)
     expect(calls[1].opts.images).toBeUndefined()
+  })
+
+  it('isolates readable attachments per conversation and only deletes files for the cleared or deleted conversation', async () => {
+    const t1 = sendChat(project.id, '', [png('alpha.png')])
+    const conv1Id = t1.conversationId!
+    expect(t1.conversations[0].title).toBe('alpha.png')
+    const att1 = t1.messages[0].attachments[0]
+    await tick()
+    calls[0].result.resolve(success(reply))
+    await tick()
+
+    const conv2 = createConversation(project.id)
+    const t2 = sendChat(project.id, '', [png('beta.png'), md], conv2.id)
+    expect(t2.conversations.find((c) => c.id === conv2.id)?.title).toBe('2 attachments')
+    const [att2a, att2b] = t2.messages[0].attachments
+    await tick()
+    // conv2 must NOT receive conv1's readable attachments.
+    expect(calls[1].opts.readablePaths).toEqual([att2a.path, att2b.path])
+    expect(calls[1].opts.readablePaths).not.toContain(att1.path)
+    calls[1].result.resolve(success(reply))
+    await tick()
+
+    // Clearing conv2 deletes only conv2's attachment files, preserving conv1's file.
+    clearChat(project.id, conv2.id)
+    expect(existsSync(att2a.path)).toBe(false)
+    expect(existsSync(att2b.path)).toBe(false)
+    expect(existsSync(att1.path)).toBe(true)
+
+    // Re-attach to conv2 and then delete conv1: only conv1's file is removed.
+    const t3 = sendChat(project.id, 'keep me', [md], conv2.id)
+    const att3 = t3.messages[0].attachments[0]
+    await tick()
+    calls[2].result.resolve(success(reply))
+    await tick()
+
+    deleteConversation(project.id, conv1Id)
+    expect(existsSync(att1.path)).toBe(false)
+    expect(existsSync(att3.path)).toBe(true)
   })
 })

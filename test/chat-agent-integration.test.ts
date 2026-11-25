@@ -55,7 +55,7 @@ const MOBILE = {
   providers: ['claude', 'codex', 'gemini', 'openrouter'],
   activity: ['progress', 'tool', 'error'],
   columns: ['backlog', 'in_progress', 'review', 'done'],
-  events: ['projectChanged', 'projectRemoved', 'taskChanged', 'taskRemoved', 'chatChanged', 'chatCleared', 'runChanged', 'runEvent']
+  events: ['projectChanged', 'projectRemoved', 'taskChanged', 'taskRemoved', 'chatChanged', 'chatCleared', 'chatConversationChanged', 'chatConversationRemoved', 'runChanged', 'runEvent']
 } as const
 const mobileMessage = z.object({
   id: z.string(), projectId: z.string(), sequence: z.number(), role: z.enum(MOBILE.roles),

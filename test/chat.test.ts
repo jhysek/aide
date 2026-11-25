@@ -6,7 +6,16 @@ import { execFileSync } from 'node:child_process'
 import type { AgentEvent, Project } from '../src/shared/types'
 import type { AgentResult, AgentRunOptions } from '../src/main/agents/types'
 
-vi.mock('../src/main/events', () => ({ emit: { taskChanged: vi.fn(), chatChanged: vi.fn(), chatCleared: vi.fn(), chatApprovalChanged: vi.fn() } }))
+vi.mock('../src/main/events', () => ({
+  emit: {
+    taskChanged: vi.fn(),
+    chatChanged: vi.fn(),
+    chatCleared: vi.fn(),
+    chatConversationChanged: vi.fn(),
+    chatConversationRemoved: vi.fn(),
+    chatApprovalChanged: vi.fn()
+  }
+}))
 vi.mock('../src/main/orchestration/context', async (orig) => ({ ...await orig<typeof import('../src/main/orchestration/context')>(), loadProjectContext: vi.fn(), projectInstructions: vi.fn(() => 'Project instructions') }))
 vi.mock('../src/main/orchestration/pipeline', () => ({ startTask: vi.fn(), isRunning: vi.fn(() => false), isGuardedTaskRunning: vi.fn(() => false) }))
 vi.mock('../src/main/chat/checkpoint', () => ({ createCheckpoints: vi.fn(), diffSinceCheckpoint: vi.fn(), restoreCheckpoint: vi.fn() }))
@@ -43,7 +52,7 @@ import { emit } from '../src/main/events'
 import { getAdapter } from '../src/main/agents/registry'
 import { loadProjectContext } from '../src/main/orchestration/context'
 import { writeProjectToolsContext } from '../src/main/projectTools/snapshot'
-import { cancelAllChats, cancelChat, chatBusy, chatHistory, clearChat, configureChatRuntime, isChatTurnActive, sendChat, startChatTurn, undoChatTurn } from '../src/main/chat/service'
+import { cancelAllChats, cancelChat, chatBusy, chatHistory, clearChat, configureChatRuntime, createConversation, deleteConversation, isChatTurnActive, listConversations, sendChat, startChatTurn, undoChatTurn } from '../src/main/chat/service'
 import { createCheckpoints, diffSinceCheckpoint, restoreCheckpoint, type CheckpointManifest } from '../src/main/chat/checkpoint'
 import { checkRuntimeGuardCompatibility } from '../src/main/agentGuard/compatibility'
 import { agentGuardScript } from '../src/main/agentGuard/script'
@@ -780,9 +789,20 @@ describe('project chat lifecycle and persistence', () => {
     const other = repo.createProject('Other', join(dir, 'other'))
     repo.recordChatTurn(other.id, 'Other project message', other.settings.agents.orchestrator)
 
-    expect(clearChat(project.id)).toEqual({ messages: [], activeMessageId: null })
-    expect(emit.chatCleared).toHaveBeenCalledExactlyOnceWith(project.id)
-    expect(chatHistory(project.id)).toEqual({ messages: [], activeMessageId: null })
+    const convId = chatHistory(project.id).conversationId!
+    expect(clearChat(project.id)).toMatchObject({
+      conversationId: convId,
+      messages: [],
+      activeMessageId: null,
+      activeConversationId: null
+    })
+    expect(emit.chatCleared).toHaveBeenCalledExactlyOnceWith(project.id, convId)
+    expect(chatHistory(project.id)).toMatchObject({
+      conversationId: convId,
+      messages: [],
+      activeMessageId: null,
+      activeConversationId: null
+    })
     expect(repo.listTasks(project.id)).toHaveLength(1)
     expect(repo.listTasks(project.id)[0].title).toBe('Kept task')
     expect(repo.listChatMessages(other.id)).toHaveLength(2)
@@ -799,10 +819,17 @@ describe('project chat lifecycle and persistence', () => {
 
   it('rejects clearChat while a turn is running, then succeeds after cancel, and handles empty or missing projects', async () => {
     expect(() => clearChat('missing')).toThrow('not found')
-    expect(clearChat(project.id)).toEqual({ messages: [], activeMessageId: null })
-    expect(emit.chatCleared).toHaveBeenCalledExactlyOnceWith(project.id)
+    expect(clearChat(project.id)).toEqual({
+      conversationId: null,
+      conversations: [],
+      messages: [],
+      activeMessageId: null,
+      activeConversationId: null
+    })
+    expect(emit.chatCleared).toHaveBeenCalledExactlyOnceWith(project.id, null)
 
-    sendChat(project.id, 'Still running')
+    const started = sendChat(project.id, 'Still running')
+    const convId = started.conversationId!
     await tick()
     expect(() => clearChat(project.id)).toThrow('Stop the running reply before clearing chat history.')
     expect(repo.listChatMessages(project.id)).toHaveLength(2)
@@ -811,8 +838,96 @@ describe('project chat lifecycle and persistence', () => {
     expect(() => clearChat(project.id)).toThrow('Stop the running reply')
     calls[0].result.resolve({ ...success(null), cancelled: true })
     await tick()
-    expect(clearChat(project.id)).toEqual({ messages: [], activeMessageId: null })
-    expect(chatHistory(project.id)).toEqual({ messages: [], activeMessageId: null })
+    expect(clearChat(project.id)).toMatchObject({
+      conversationId: convId,
+      messages: [],
+      activeMessageId: null,
+      activeConversationId: null
+    })
+    expect(chatHistory(project.id)).toMatchObject({
+      conversationId: convId,
+      messages: [],
+      activeMessageId: null,
+      activeConversationId: null
+    })
+  })
+
+  it('supports creating, listing, switching, continuing, clearing, and deleting multiple isolated conversations', async () => {
+    // First send auto-creates a titled conversation.
+    const turn1 = sendChat(project.id, 'First conversation topic alpha')
+    const conv1Id = turn1.conversationId!
+    expect(conv1Id).toBeTruthy()
+    expect(turn1.conversations[0]).toMatchObject({ id: conv1Id, title: 'First conversation topic alpha', messageCount: 2 })
+    await tick()
+    calls[0].result.resolve(success({ reply: 'Alpha reply', tasks: [] }))
+    await tick()
+
+    // Create a second conversation and send a message to it; prompt must NOT leak conv1.
+    const conv2 = createConversation(project.id)
+    expect(conv2.title).toBe('')
+    expect(conv2.messageCount).toBe(0)
+    const turn2 = sendChat(project.id, 'Second conversation topic beta', [], conv2.id)
+    expect(turn2.conversationId).toBe(conv2.id)
+    expect(turn2.messages.map((m) => m.sequence)).toEqual([1, 2])
+    await tick()
+    expect(calls[1].opts.prompt).toContain('Second conversation topic beta')
+    expect(calls[1].opts.prompt).not.toContain('First conversation topic alpha')
+    expect(calls[1].opts.prompt).not.toContain('Alpha reply')
+    calls[1].result.resolve(success({ reply: 'Beta reply', tasks: [] }))
+    await tick()
+
+    // Switch back to conv1 and continue it; prompt includes conv1 history and NOT conv2.
+    const conv1Snap = chatHistory(project.id, conv1Id)
+    expect(conv1Snap.conversationId).toBe(conv1Id)
+    expect(conv1Snap.messages.map((m) => m.content)).toEqual(['First conversation topic alpha', 'Alpha reply'])
+    const turn3 = sendChat(project.id, 'Continue alpha', [], conv1Id)
+    expect(turn3.messages.map((m) => m.sequence)).toEqual([3, 4])
+    await tick()
+    expect(calls[2].opts.prompt).toContain('First conversation topic alpha')
+    expect(calls[2].opts.prompt).toContain('Alpha reply')
+    expect(calls[2].opts.prompt).toContain('Continue alpha')
+    expect(calls[2].opts.prompt).not.toContain('Second conversation topic beta')
+    expect(calls[2].opts.prompt).not.toContain('Beta reply')
+
+    // While conv1 is running: deleting or clearing conv1 is blocked ('busy'), but clearing/deleting idle conv2 is allowed!
+    expect(() => deleteConversation(project.id, conv1Id)).toThrow(/Stop the running reply/)
+    expect(() => clearChat(project.id, conv1Id)).toThrow(/Stop the running reply/)
+
+    const cleared2 = clearChat(project.id, conv2.id)
+    expect(cleared2.conversationId).toBe(conv2.id)
+    expect(cleared2.messages).toEqual([])
+    expect(cleared2.activeConversationId).toBe(conv1Id)
+    expect(repo.listChatMessages(project.id, conv1Id)).toHaveLength(4)
+
+    const afterDelete2 = deleteConversation(project.id, conv2.id)
+    expect(emit.chatConversationRemoved).toHaveBeenCalledWith(project.id, conv2.id)
+    expect(afterDelete2.conversations.map((c) => c.id)).toEqual([conv1Id])
+    expect(afterDelete2.activeConversationId).toBe(conv1Id)
+
+    calls[2].result.resolve(success({ reply: 'Alpha continued', tasks: [] }))
+    await tick()
+
+    // After finishing, deleting conv1 succeeds and leaves empty snapshot.
+    const approval = repo.createChatApproval({
+      projectId: project.id,
+      messageId: turn3.messages[1].id,
+      title: 'Push',
+      reason: 'Ready',
+      action: { kind: 'repo_push', repo: '.' },
+      preview: 'push',
+      fingerprint: 'fp'
+    })
+    expect(approval.conversationId).toBe(conv1Id)
+    const afterDelete1 = deleteConversation(project.id, conv1Id)
+    expect(afterDelete1).toEqual({
+      conversationId: null,
+      conversations: [],
+      messages: [],
+      activeMessageId: null,
+      activeConversationId: null
+    })
+    expect(listConversations(project.id)).toEqual([])
+    expect(repo.getChatApproval(approval.id)?.conversationId).toBeNull()
   })
 })
 

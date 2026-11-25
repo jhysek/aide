@@ -166,7 +166,7 @@ export function createAgentToolActions(deps: AgentActionDependencies): AgentTool
         case 'list_schedules': return { schedules: listSchedules(session.projectId) }
         case 'create_schedule': {
           const a = inputSchemas.create_schedule.parse(input)
-          const schedule = createSchedule(session.projectId, a, 'agent')
+          const schedule = createSchedule(session.projectId, { ...a, parentMessageId: session.messageId }, 'agent')
           ids.scheduleId = schedule.id
           try {
             const approval = await requestScheduleApproval(session.projectId, session.messageId, {

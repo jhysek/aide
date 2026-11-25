@@ -112,6 +112,9 @@ const api: AideApi = {
     setUntilFinished: invoke(IPC.keepAwakeSetUntilFinished) as AideApi['keepAwake']['setUntilFinished']
   },
   chat: {
+    conversations: invoke(IPC.chatConversations) as AideApi['chat']['conversations'],
+    createConversation: invoke(IPC.chatCreateConversation) as AideApi['chat']['createConversation'],
+    deleteConversation: invoke(IPC.chatDeleteConversation) as AideApi['chat']['deleteConversation'],
     history: invoke(IPC.chatHistory) as AideApi['chat']['history'],
     send: invoke(IPC.chatSend) as AideApi['chat']['send'],
     attachmentData: invoke(IPC.chatAttachmentData) as AideApi['chat']['attachmentData'],
@@ -160,6 +163,8 @@ const api: AideApi = {
   },
   on: {
     chatChanged: subscribe(IPC.evChatChanged),
+    chatConversationChanged: subscribe(IPC.evChatConversationChanged),
+    chatConversationRemoved: subscribe(IPC.evChatConversationRemoved),
     chatScheduleChanged: subscribe(IPC.evChatScheduleChanged),
     chatScheduleRemoved: subscribe(IPC.evChatScheduleRemoved),
     chatApprovalChanged: subscribe(IPC.evChatApprovalChanged),

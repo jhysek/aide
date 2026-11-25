@@ -506,4 +506,44 @@ describe('persistent schedules', () => {
     expect(listSchedules(project.id)).toEqual([])
     expect(changes.at(-1)).toMatchObject({ type: 'chatScheduleRemoved', payload: { id: plan.id, projectId: project.id } })
   })
+
+  it('inherits conversationId from parentMessageId and routes scheduled/manual runs with safe fallback on delete', () => {
+    agentMode()
+    const convA = repo.createChatConversation(project.id, 'Conv A')
+    const convB = repo.createChatConversation(project.id, 'Conv B')
+    const msgsA = repo.recordChatTurn(project.id, 'Start A', project.settings.agents.orchestrator, { source: 'user', conversationId: convA.id })
+    const followUp = enqueueFollowUp(project.id, 'Check A later', { depth: 1, at: Date.now() - 1, parentMessageId: msgsA[1].id })
+    expect(followUp.conversationId).toBe(convA.id)
+
+    const started: unknown[] = []
+    const scheduler = new ChatScheduler({
+      busy: () => false,
+      agentAvailability: () => ({ available: true }),
+      start: ((_pid, _prompt, meta) => {
+        started.push(meta)
+        return { conversationId: meta.conversationId ?? null, conversations: [], messages: [], activeMessageId: null, activeConversationId: null }
+      }) as typeof startChatTurn
+    })
+    scheduler.start()
+    scheduler.stop()
+    expect(started[0]).toMatchObject({ source: 'follow_up', conversationId: convA.id })
+
+    // Run now prefers explicit conversationId over schedule's saved conversationId.
+    const manual = createSchedule(project.id, { ...input(), conversationId: convA.id })
+    vi.mocked(startChatTurn).mockClear()
+    runScheduleNow(project.id, manual.id)
+    expect(vi.mocked(startChatTurn).mock.lastCall?.[2]).toMatchObject({ source: 'user', conversationId: convA.id })
+    runScheduleNow(project.id, manual.id, convB.id)
+    expect(vi.mocked(startChatTurn).mock.lastCall?.[2]).toMatchObject({ source: 'user', conversationId: convB.id })
+
+    // Deleting convA clears schedule.conversationId so autonomous fallback targets latest existing conversation (convB).
+    repo.deleteChatConversation(project.id, convA.id)
+    expect(repo.getChatSchedule(manual.id)?.conversationId).toBeNull()
+    const fallbackMsgs = repo.reserveAutonomousChatTurn(project.id, 'After delete', project.settings.agents.orchestrator, {
+      source: 'follow_up',
+      conversationId: convA.id,
+      triggerKey: 'fallback-after-delete'
+    })!
+    expect(fallbackMsgs[0].conversationId).toBe(convB.id)
+  })
 })

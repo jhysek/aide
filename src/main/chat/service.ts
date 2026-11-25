@@ -1,7 +1,7 @@
 import { resolveMcpForRun, mcpRunMessage } from '../mcp/inject'
 import { ServiceError } from '../services/errors'
 import { authorizeOperation, checkpointOperation, operationsStopping } from '../services/operationContext'
-import { isImageAttachment, MAX_ATTACHMENTS_PER_TASK, type AgentEvent, type AttachmentUpload, type ChatActivity, type ChatMessage, type ChatMode, type ChatSnapshot, type Project, type TaskAttachment } from '@shared/types'
+import { isImageAttachment, MAX_ATTACHMENTS_PER_TASK, type AgentEvent, type AttachmentUpload, type ChatActivity, type ChatConversation, type ChatMessage, type ChatMode, type ChatSnapshot, type Project, type TaskAttachment } from '@shared/types'
 import { readAsDataUrl, copyAttachments, removeAttachmentFile, removeTaskAttachments, saveAttachments, validateAttachments } from '../attachments'
 import { AGENT_TOOL_NAMES, AGENT_TOOLS_SERVER, AGENT_TURN_TIMEOUT_MS, MAX_FOLLOW_UP_DEPTH } from '@shared/agentTools'
 import type { AgentProcess, AgentResult } from '../agents/types'
@@ -35,6 +35,7 @@ type StartChatTurnMeta = repo.StartChatTurnMeta
 
 interface ActiveTurn {
   messageId: string
+  conversationId: string
   content: string
   mode: ChatMode
   meta: StartChatTurnMeta
@@ -65,18 +66,90 @@ export function isChatTurnActive(projectId: string, messageId: string): boolean 
   return !!turn && turn.messageId === messageId && !turn.stopping && !turn.finalizing
 }
 
-export function chatHistory(projectId: string): ChatSnapshot {
+export function listConversations(projectId: string): ChatConversation[] {
   repo.getProject(projectId)
-  return { messages: repo.listChatMessages(projectId), activeMessageId: active.get(projectId)?.messageId ?? null }
+  return repo.listChatConversations(projectId)
 }
 
-export function clearChat(projectId: string): ChatSnapshot {
+export function createConversation(projectId: string, title?: string): ChatConversation {
   repo.getProject(projectId)
-  if (chatBusy(projectId)) throw new ServiceError('busy', 'Stop the running reply before clearing chat history.')
-  repo.clearChatMessages(projectId)
-  removeChatAttachments(projectId)
-  emit.chatCleared(projectId)
-  return { messages: [], activeMessageId: null }
+  const conversation = repo.createChatConversation(projectId, title)
+  emit.chatConversationChanged(conversation)
+  return conversation
+}
+
+export function deleteConversation(projectId: string, conversationId: string): ChatSnapshot {
+  repo.getProject(projectId)
+  const conv = repo.getChatConversation(conversationId)
+  if (!conv || conv.projectId !== projectId) throw new ServiceError('not_found', 'Conversation not found.')
+  if (active.get(projectId)?.conversationId === conversationId || undoing.has(projectId)) {
+    throw new ServiceError('busy', 'Stop the running reply before deleting this conversation.')
+  }
+  const { deleted, removedAttachments } = repo.deleteChatConversation(projectId, conversationId)
+  if (!deleted) throw new ServiceError('not_found', 'Conversation not found.')
+  for (const att of removedAttachments) {
+    try { removeAttachmentFile(att.path) } catch { /* best effort */ }
+  }
+  emit.chatConversationRemoved(projectId, conversationId)
+  return chatHistory(projectId)
+}
+
+export function chatHistory(projectId: string, conversationId?: string): ChatSnapshot {
+  repo.getProject(projectId)
+  const conversations = repo.listChatConversations(projectId)
+  const activeTurn = active.get(projectId)
+  const activeMessageId = activeTurn?.messageId || null
+  const activeConversationId = activeTurn?.conversationId || null
+  if (conversationId !== undefined) {
+    if (!conversations.some((c) => c.id === conversationId)) {
+      throw new ServiceError('not_found', 'Conversation not found.')
+    }
+    return {
+      conversationId,
+      conversations,
+      messages: repo.listChatMessages(projectId, conversationId),
+      activeMessageId,
+      activeConversationId
+    }
+  }
+  const targetId = activeConversationId ?? conversations[0]?.id ?? null
+  return {
+    conversationId: targetId,
+    conversations,
+    messages: targetId ? repo.listChatMessages(projectId, targetId) : [],
+    activeMessageId,
+    activeConversationId
+  }
+}
+
+export function clearChat(projectId: string, conversationId?: string): ChatSnapshot {
+  repo.getProject(projectId)
+  const conversations = repo.listChatConversations(projectId)
+  const activeTurn = active.get(projectId)
+  let targetId: string | null
+  if (conversationId !== undefined) {
+    if (!conversations.some((c) => c.id === conversationId)) {
+      throw new ServiceError('not_found', 'Conversation not found.')
+    }
+    if (activeTurn?.conversationId === conversationId || undoing.has(projectId)) {
+      throw new ServiceError('busy', 'Stop the running reply before clearing chat history.')
+    }
+    targetId = conversationId
+  } else {
+    if (chatBusy(projectId)) throw new ServiceError('busy', 'Stop the running reply before clearing chat history.')
+    targetId = activeTurn?.conversationId ?? conversations[0]?.id ?? null
+  }
+  if (!targetId) {
+    emit.chatCleared(projectId, null)
+    return { conversationId: null, conversations: [], messages: [], activeMessageId: null, activeConversationId: null }
+  }
+  const { conversation, removedAttachments } = repo.clearChatMessages(projectId, targetId)
+  for (const att of removedAttachments) {
+    try { removeAttachmentFile(att.path) } catch { /* best effort */ }
+  }
+  emit.chatCleared(projectId, targetId)
+  if (conversation) emit.chatConversationChanged(conversation)
+  return chatHistory(projectId, targetId)
 }
 
 export const chatAttachmentFolder = (projectId: string): string => `chat-${projectId}`
@@ -93,8 +166,8 @@ export function chatAttachmentData(messageId: string, attachmentId: string): str
 }
 
 /** Reserve synchronously; return acceptance before context loading or CLI execution. */
-export function sendChat(projectId: string, content: string, images: AttachmentUpload[] = []): ChatSnapshot {
-  return startChatTurn(projectId, content, { source: 'user', depth: 0 }, undefined, images)
+export function sendChat(projectId: string, content: string, images: AttachmentUpload[] = [], conversationId?: string): ChatSnapshot {
+  return startChatTurn(projectId, content, { source: 'user', depth: 0, ...(conversationId ? { conversationId } : {}) }, undefined, images)
 }
 
 export function startChatTurn(projectId: string, content: string, meta: StartChatTurnMeta,
@@ -116,7 +189,11 @@ export function startChatTurn(projectId: string, content: string, meta: StartCha
   if (mode === 'agent' && project.settings.chatMode !== 'agent') {
     throw new ServiceError('forbidden', 'Agent mode requires project opt-in. The automatic trigger was not run.')
   }
-  const turn: ActiveTurn = { messageId: '', content: content.trim(), mode, meta: { ...meta, mode, triggerTaskIds: meta.triggerTaskIds?.slice() }, finalizing: false, counters: {} }
+  if (meta.source === 'user' && meta.conversationId !== undefined) {
+    const conv = repo.getChatConversation(meta.conversationId)
+    if (!conv || conv.projectId !== projectId) throw new ServiceError('not_found', 'Conversation not found.')
+  }
+  const turn: ActiveTurn = { messageId: '', conversationId: meta.conversationId ?? '', content: content.trim(), mode, meta: { ...meta, mode, triggerTaskIds: meta.triggerTaskIds?.slice() }, finalizing: false, counters: {} }
   active.set(projectId, turn)
   let saved: TaskAttachment[] = []
   try {
@@ -127,7 +204,10 @@ export function startChatTurn(projectId: string, content: string, meta: StartCha
       : repo.reserveAutonomousChatTurn(projectId, content.trim(), agent, { ...turn.meta, source: meta.source }, schedule)
     if (!messages) throw new ServiceError('conflict', 'Autonomous trigger was already reserved or its budget is exhausted.')
     turn.messageId = messages[1].id
+    turn.conversationId = messages[1].conversationId
     checkpointOperation({ projectId, messageId: turn.messageId })
+    const updatedConversation = repo.getChatConversation(turn.conversationId)
+    if (updatedConversation) emit.chatConversationChanged(updatedConversation)
     for (const message of messages) emit.chatChanged(message)
     setImmediate(() => {
       void withChatProjectLock(projectId, () => execute(project, turn)).then(async () => {
@@ -135,7 +215,13 @@ export function startChatTurn(projectId: string, content: string, meta: StartCha
         if (message) await callbacks.settled?.(message)
       }).catch((error) => console.error('Chat finalization or settled callback failed', error))
     })
-    return { messages, activeMessageId: turn.messageId }
+    return {
+      conversationId: turn.conversationId,
+      conversations: repo.listChatConversations(projectId),
+      messages,
+      activeMessageId: turn.messageId,
+      activeConversationId: turn.conversationId
+    }
   } catch (error) {
     active.delete(projectId)
     for (const att of saved) { try { removeAttachmentFile(att.path) } catch { /* best effort */ } }
@@ -184,7 +270,7 @@ async function execute(project: Project, turn: ActiveTurn): Promise<void> {
     // conversation stays readable by path. Missing files are skipped silently.
     const existing = (items: TaskAttachment[]) => items.filter((a) => existsSync(a.path))
     // Deleted files must not leak into the prompt's conversation history either.
-    const allMessages = repo.listChatMessages(project.id).map((m) => m.attachments.length ? { ...m, attachments: existing(m.attachments) } : m)
+    const allMessages = repo.listChatMessages(project.id, turn.conversationId).map((m) => m.attachments.length ? { ...m, attachments: existing(m.attachments) } : m)
     const assistantMessage = allMessages.find((m) => m.id === turn.messageId)
     const triggering = turn.meta.source === 'user' && assistantMessage
       ? allMessages.find((m) => m.role === 'user' && m.sequence === assistantMessage.sequence - 1) : undefined
@@ -373,6 +459,10 @@ async function execute(project: Project, turn: ActiveTurn): Promise<void> {
     } catch (error) {
       publish(repo.endChatTurn(turn.messageId, 'failed', String(error instanceof Error ? error.message : error).slice(0, 4000)))
     } finally {
+      try {
+        const updatedConversation = repo.getChatConversation(turn.conversationId)
+        if (updatedConversation) emit.chatConversationChanged(updatedConversation)
+      } catch { /* best effort */ }
       if (active.get(project.id) === turn) active.delete(project.id)
     }
   }

@@ -4,6 +4,8 @@ import { subscribe } from '../events'
 
 const channels = {
   chatChanged: IPC.evChatChanged,
+  chatConversationChanged: IPC.evChatConversationChanged,
+  chatConversationRemoved: IPC.evChatConversationRemoved,
   chatScheduleChanged: IPC.evChatScheduleChanged,
   chatScheduleRemoved: IPC.evChatScheduleRemoved,
   chatApprovalChanged: IPC.evChatApprovalChanged,
