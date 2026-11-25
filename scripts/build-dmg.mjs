@@ -78,8 +78,20 @@ function requireFile(io, file) {
   throw new Error(`Missing/empty required file: ${file}`)
 }
 
-function defaultResolvePackage(name, from) {
-  return createRequire(join(from, 'package.json')).resolve(`${name}/package.json`)
+export function defaultResolvePackage(name, from) {
+  const req = createRequire(join(from, 'package.json'))
+  try {
+    return req.resolve(`${name}/package.json`)
+  } catch (error) {
+    if (error?.code !== 'ERR_PACKAGE_PATH_NOT_EXPORTED') throw error
+  }
+  for (const dir of req.resolve.paths(name) ?? []) {
+    const candidate = join(dir, ...name.split('/'), 'package.json')
+    try {
+      if (fs.statSync(candidate).isFile()) return candidate
+    } catch { /* try next search path */ }
+  }
+  throw new Error(`Cannot resolve package ${name} from ${from}`)
 }
 
 function defaultRun(command, args, options) {
@@ -182,7 +194,7 @@ export async function buildDmg({
       '--config.side-effects-cache=false', '--config.manage-package-manager-versions=false'
     ])
     // No source, dev dependencies, caches or repository files enter the application.
-    io.rmSync(join(appRoot, 'pnpm-lock.yaml'))
+    // Keep pnpm-lock.yaml until after @electron/rebuild so its project-root search stops at appRoot.
     io.writeFileSync(join(appRoot, 'package.json'), JSON.stringify({
       name: pkg.name, productName: policy.productName, version: pkg.version,
       description: pkg.description, main: pkg.main, dependencies: pkg.dependencies
@@ -202,7 +214,8 @@ export async function buildDmg({
     command(process.execPath, [
       rebuildCli, '--module-dir', appRoot, '--version', electronVersion, '--arch', arch,
       '--force', '--build-from-source', '--only', policy.nativeModules.join(',')
-    ], { cwd: appRoot, extraEnv: { npm_config_arch: arch, npm_config_target_arch: arch } })
+    ], { cwd: appRoot, extraEnv: { npm_config_arch: arch, npm_config_target_arch: arch, npm_config_force_build: '1' } })
+    io.rmSync(join(appRoot, 'pnpm-lock.yaml'))
     const nativeDirs = policy.nativeModules.map(name => dirname(resolvePackage(name, appRoot)))
     const helper = join(nativeDirs[1], 'build', 'Release', 'spawn-helper')
     requireFile(io, helper)

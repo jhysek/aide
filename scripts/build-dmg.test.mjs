@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import * as fs from 'node:fs'
 import { dirname, join, relative, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { assertSafePath, assertSelfContained, buildDmg, parseArgs, policy } from './build-dmg.mjs'
+import { assertSafePath, assertSelfContained, buildDmg, defaultResolvePackage, parseArgs, policy } from './build-dmg.mjs'
 
 const repo = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 
@@ -206,6 +206,7 @@ for (const arch of ['arm64', 'x64']) test(`successful ${arch} host orchestration
   assert.ok(rebuild.args.includes('--force'))
   assert.ok(rebuild.args.includes('--build-from-source'))
   assert.equal(rebuild.env.npm_config_arch, arch)
+  assert.equal(rebuild.env.npm_config_force_build, '1')
   const signatures = h.calls.filter(c => c.exe === '/usr/bin/codesign' && c.args.includes('--sign'))
   assert.equal(signatures.length, 4) // two native modules, helper, entire app
   for (const c of signatures) {
@@ -228,6 +229,9 @@ test('staged contents preserve entire output and real production closure, exclud
   const h = harness()
   const run = h.options.run
   h.options.run = (exe, args, options) => {
+    if (exe === process.execPath && args.includes('--module-dir')) {
+      assert.equal(h.io.existsSync(join(h.appRoot, 'pnpm-lock.yaml')), true)
+    }
     if (exe === '/usr/bin/hdiutil') {
       const packaged = JSON.parse(h.io.readFileSync(join(h.appRoot, 'package.json')))
       assert.deepEqual(packaged.dependencies, manifest.dependencies)
@@ -340,6 +344,15 @@ test('unsafe cleanup paths and concurrent/interrupted staging are refused withou
   await assert.rejects(buildDmg(h.options), /Cannot reserve.*If no build is running/)
   assert.equal(h.io.readFileSync(join(h.stage, 'in-progress')), 'do not erase')
   assert.equal(h.io.readFileSync(h.output), 'stale DMG') // competing invocation must not affect active build
+})
+
+test('defaultResolvePackage resolves installed packages even when exports omits ./package.json', () => {
+  for (const name of ['electron', '@electron/rebuild', ...Object.keys(manifest.dependencies)]) {
+    const pkgPath = defaultResolvePackage(name, repo)
+    assert.equal(fs.statSync(pkgPath).isFile(), true, name)
+    assert.equal(JSON.parse(fs.readFileSync(pkgPath, 'utf8')).name, name)
+  }
+  assert.throws(() => defaultResolvePackage('@nonexistent/pkg-for-dmg-test', repo), /Cannot find module/)
 })
 
 test('real filesystem containment: internal relative links work; escaping/dangling/cleanup links do not', () => {
