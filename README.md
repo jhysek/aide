@@ -168,7 +168,9 @@ data folder.
 
 ## App icon
 
-`resources/icon.svg` is the source of truth. `pnpm icons` regenerates everything else from it:
+`resources/icon-source.png` is the source of truth. It is a copy of the mobile app's
+`mobile-react/assets/icon/icon.png`, so every product shares one icon. `pnpm icons` applies the
+macOS rounded-square mask and regenerates:
 
 - `resources/icon.icns` – macOS
 - `resources/icon.ico` – Windows (16, 32, 48, 256)
