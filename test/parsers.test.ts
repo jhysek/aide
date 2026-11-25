@@ -306,3 +306,67 @@ describe('parseCursorLine', () => {
     expect(out.find((e) => e.type === 'usage')).toMatchObject({ type: 'usage', inputTokens: 10, outputTokens: 5 })
   })
 })
+
+describe('re-sent tool events', () => {
+  const base = () => ({ sessionId: null, finalText: '', structured: null, isError: false })
+  const types = (events: AgentEvent[]) => events.map((e) => e.type)
+
+  it('Claude: emits a repeated tool_use id and tool_use_id once, and keeps id-less blocks', () => {
+    const s: ClaudeParseState = base()
+    const use = (id?: string) => ({ type: 'assistant', message: { content: [{ type: 'tool_use', id, name: 'Read', input: { file_path: 'a.ts' } }] } })
+    const result = (id?: string) => ({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: id, content: 'body' }] } })
+    const events = [use('t1'), use('t1'), result('t1'), result('t1')].flatMap((o) => parseClaudeLine(o, s))
+    expect(types(events)).toEqual(['tool', 'tool_result'])
+    expect(types([use(), use(), result(), result()].flatMap((o) => parseClaudeLine(o, s)))).toEqual(['tool', 'tool', 'tool_result', 'tool_result'])
+  })
+
+  it('Codex: emits one tool row and one result row per item.id', () => {
+    const s: CodexParseState = { sessionId: null, finalText: '', isError: false }
+    const twice = (item: object) =>
+      ['item.started', 'item.started', 'item.completed', 'item.completed'].flatMap((type) => parseCodexLine({ type, item }, s))
+    expect(types(twice({ id: 'i1', type: 'command_execution', command: 'cat a.ts', aggregated_output: 'body', exit_code: 0 }))).toEqual(['tool', 'tool_result'])
+    expect(types(twice({ id: 'i2', type: 'mcp_tool_call', server: 'docs', tool: 'read' }))).toEqual(['tool'])
+    expect(types(twice({ id: 'i3', type: 'file_change', changes: [{ kind: 'update', path: 'a.ts' }] }))).toEqual(['tool'])
+    expect(types(twice({ id: 'i4', type: 'web_search', query: 'q' }))).toEqual(['tool'])
+    expect(types(twice({ id: 'i5', type: 'image_generation', prompt: 'p' }))).toEqual(['tool'])
+  })
+
+  it('Gemini: emits one tool and one tool_result per step_index', () => {
+    const s: GeminiParseState = base()
+    const events = ['ACTIVE', 'ACTIVE', 'ACTIVE', 'DONE', 'DONE', 'ERROR', 'ACTIVE'].flatMap((state) =>
+      parseGeminiLine({ event: 'step_update', step_update: { step_index: 4, state, step_type: 'tool', tool_name: 'read_file', tool_info: { parameters: { Path: 'a.ts' }, output: 'body' } } }, s)
+    )
+    expect(types(events)).toEqual(['tool', 'tool_result'])
+  })
+
+  it('Cursor: emits one tool and one tool_result per call_id', () => {
+    const s: CursorParseState = { ...base(), streamedText: '' }
+    const events = ['started', 'started', 'completed', 'completed', 'started'].flatMap((subtype) =>
+      parseCursorLine({ type: 'tool_call', subtype, call_id: 'c1', tool_call: { readToolCall: { args: { path: 'a.ts' }, result: { success: { content: 'body' } } } } }, s)
+    )
+    expect(types(events)).toEqual(['tool', 'tool_result'])
+  })
+
+  it('keeps two calls with different ids that read the same file', () => {
+    const claude: ClaudeParseState = base()
+    const codex: CodexParseState = { sessionId: null, finalText: '', isError: false }
+    const gemini: GeminiParseState = base()
+    const cursor: CursorParseState = { ...base(), streamedText: '' }
+    const runs: AgentEvent[][] = [
+      ['t1', 't2'].flatMap((id) => [
+        ...parseClaudeLine({ type: 'assistant', message: { content: [{ type: 'tool_use', id, name: 'Read', input: { file_path: 'a.ts' } }] } }, claude),
+        ...parseClaudeLine({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: id, content: 'body' }] } }, claude)
+      ]),
+      ['i1', 'i2'].flatMap((id) =>
+        ['item.started', 'item.completed'].flatMap((type) => parseCodexLine({ type, item: { id, type: 'command_execution', command: 'cat a.ts', aggregated_output: 'body' } }, codex))
+      ),
+      [1, 2].flatMap((step_index) =>
+        ['ACTIVE', 'DONE'].flatMap((state) => parseGeminiLine({ event: 'step_update', step_update: { step_index, state, step_type: 'tool', tool_name: 'read_file', tool_info: { parameters: { Path: 'a.ts' }, output: 'body' } } }, gemini))
+      ),
+      ['c1', 'c2'].flatMap((call_id) =>
+        ['started', 'completed'].flatMap((subtype) => parseCursorLine({ type: 'tool_call', subtype, call_id, tool_call: { readToolCall: { args: { path: 'a.ts' } } } }, cursor))
+      )
+    ]
+    for (const events of runs) expect(types(events)).toEqual(['tool', 'tool_result', 'tool', 'tool_result'])
+  })
+})

@@ -44,12 +44,22 @@ function structuredText(structured: unknown): string {
   return structured != null && typeof structured === 'object' ? JSON.stringify(structured) : ''
 }
 
+/** True when this provider-native call id was already recorded; records it otherwise. Events without an id never count as repeats. */
+function isRepeat(seen: Set<string>, id: unknown): boolean {
+  if (typeof id !== 'string' || !id) return false
+  if (seen.has(id)) return true
+  seen.add(id)
+  return false
+}
+
 export interface ClaudeParseState {
   sessionId: string | null
   finalText: string
   structured: unknown
   isError: boolean
   rateLimited?: boolean
+  seenToolIds?: Set<string>
+  seenResultIds?: Set<string>
 }
 
 /** Maps one line of `claude -p --output-format stream-json --verbose` to normalized events. */
@@ -66,14 +76,14 @@ export function parseClaudeLine(obj: any, state: ClaudeParseState): AgentEvent[]
       for (const block of obj.message?.content ?? []) {
         if (block.type === 'text' && block.text?.trim()) out.push({ type: 'text', text: block.text })
         else if (block.type === 'thinking' && block.thinking?.trim()) out.push({ type: 'thinking', text: block.thinking })
-        else if (block.type === 'tool_use') {
+        else if (block.type === 'tool_use' && !isRepeat((state.seenToolIds ??= new Set()), block.id)) {
           out.push({ type: 'tool', name: String(block.name).replace(/^mcp__(.+?)__(.+)$/, '$1.$2'), input: summarizeToolInput(block.name, block.input) })
         }
       }
       break
     case 'user':
       for (const block of obj.message?.content ?? []) {
-        if (block.type === 'tool_result') {
+        if (block.type === 'tool_result' && !isRepeat((state.seenResultIds ??= new Set()), block.tool_use_id)) {
           out.push({ type: 'tool_result', output: clip(stringifyContent(block.content)), isError: !!block.is_error })
         }
       }
@@ -106,6 +116,8 @@ export interface CodexParseState {
   isError: boolean
   errorMessage?: string
   turnFailed?: boolean
+  startedTools?: Set<string>
+  finishedTools?: Set<string>
 }
 
 /** Maps one line of `codex exec --json` to normalized events. */
@@ -116,6 +128,7 @@ export function parseCodexLine(obj: any, state: CodexParseState): AgentEvent[] {
       ['image_generation', 'image_generation_call', 'image_gen'].includes(item?.type)) {
     // Some CLI versions omit native image tool events entirely. Never expose image/base64 data.
     const input = [item.saved_path, item.output_path, item.path, item.prompt, item.revised_prompt].find((v) => typeof v === 'string') ?? ''
+    if (isRepeat((state.startedTools ??= new Set()), item.id)) return []
     return [{ type: 'tool', name: 'image_gen', input: clip(input, 400) }]
   }
   switch (obj?.type) {
@@ -126,10 +139,12 @@ export function parseCodexLine(obj: any, state: CodexParseState): AgentEvent[] {
       }
       break
     case 'item.started':
+      if (['command_execution', 'mcp_tool_call'].includes(item?.type) && isRepeat((state.startedTools ??= new Set()), item.id)) break
       if (item?.type === 'command_execution') out.push({ type: 'tool', name: 'shell', input: clip(unwrapShell(item.command ?? ''), 400) })
       else if (item?.type === 'mcp_tool_call') out.push({ type: 'tool', name: `${item.server}.${item.tool}`, input: '' })
       break
     case 'item.completed':
+      if (['command_execution', 'file_change', 'web_search'].includes(item?.type) && isRepeat((state.finishedTools ??= new Set()), item.id)) break
       switch (item?.type) {
         case 'agent_message':
           if (item.text?.trim()) {
@@ -199,6 +214,7 @@ export interface GeminiParseState {
   errorMessage?: string
   resultEmitted?: boolean
   startedTools?: Set<number>
+  finishedTools?: Set<number>
 }
 
 /** Maps one line of `agy --output-format stream-json` (verified with agy 1.5.13) to normalized events. */
@@ -227,15 +243,18 @@ export function parseGeminiLine(obj: any, state: GeminiParseState): AgentEvent[]
       } else if (u.step_type === 'tool') {
         const name = String(u.tool_name || u.tool_info?.name || 'tool')
         const idx = typeof u.step_index === 'number' ? u.step_index : -1
+        const done = u.state === 'DONE' || u.state === 'ERROR'
+        if (!done && u.state !== 'ACTIVE') break
         const started = (state.startedTools ??= new Set())
-        if (u.state === 'ACTIVE') {
+        // Without a step_index, updates can't be correlated: every ACTIVE and every final update adds a row.
+        if (idx < 0 || !started.has(idx)) {
           if (idx >= 0) started.add(idx)
           out.push({ type: 'tool', name, input: summarizeToolInput(name, u.tool_info?.parameters) })
-        } else if (u.state === 'DONE' || u.state === 'ERROR') {
-          if (idx < 0 || !started.has(idx)) {
-            if (idx >= 0) started.add(idx)
-            out.push({ type: 'tool', name, input: summarizeToolInput(name, u.tool_info?.parameters) })
-          }
+        }
+        if (done) {
+          const finished = (state.finishedTools ??= new Set())
+          if (finished.has(idx)) break
+          if (idx >= 0) finished.add(idx)
           const isError = u.state === 'ERROR' || !!u.tool_info?.error
           const output =
             typeof u.tool_info?.output === 'string'
@@ -296,6 +315,7 @@ export interface CursorParseState {
   rateLimited?: boolean
   resultEmitted?: boolean
   startedTools?: Set<string>
+  finishedTools?: Set<string>
 }
 
 function cursorToolEntry(toolCall: Record<string, unknown> | null | undefined): { name: string; args: unknown; result?: unknown } | null {
@@ -355,9 +375,11 @@ export function parseCursorLine(obj: any, state: CursorParseState): AgentEvent[]
       const callId = typeof obj.call_id === 'string' ? obj.call_id : ''
       const started = (state.startedTools ??= new Set())
       if (obj.subtype === 'started') {
+        if (callId && started.has(callId)) break
         if (callId) started.add(callId)
         out.push({ type: 'tool', name: entry.name, input: summarizeToolInput(entry.name, entry.args) })
       } else if (obj.subtype === 'completed') {
+        if (isRepeat((state.finishedTools ??= new Set()), callId)) break
         if (callId && !started.has(callId)) {
           started.add(callId)
           out.push({ type: 'tool', name: entry.name, input: summarizeToolInput(entry.name, entry.args) })
