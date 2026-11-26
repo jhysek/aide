@@ -110,8 +110,8 @@ describe('agent MCP schemas and stdio dispatch', () => {
       ['request_approval', { title: 'a', reason: 'b', action: { kind: 'schedule_activate', scheduleId: 's' } }]
     ] as const
     for (const [name, args] of bad) expect(inputSchemas[name].safeParse(args).success, name).toBe(false)
-    expect(inputSchemas.start_task.parse({ taskId: 't' }).followUp).toBe(true)
-    expect(inputSchemas.create_task.parse({ title: 't', description: '' }).followUp).toBe(true)
+    expect(inputSchemas.start_task.parse({ taskId: 't' }).followUp).toBe(false)
+    expect(inputSchemas.create_task.parse({ title: 't', description: '' }).followUp).toBe(false)
     expect(inputSchemas.request_approval.parse({ title: 't', reason: 'r', action: { kind: 'command', command: 'echo hi' } })).toMatchObject({
       continueAfter: true, action: { cwd: '', timeoutSec: 600 }
     })
@@ -145,9 +145,12 @@ describe('agent action scope, protection and durable continuation', () => {
     expect(repo.getChatMessage(session.messageId)?.actions).toMatchObject([{ tool: 'create_task', ok: true, taskId: created.taskId }])
   })
 
-  it('uses the protected create service and its exact start timestamp, with default followUp=true', async () => {
+  it('uses the protected create service and its exact start timestamp, defaulting followUp=false unless requested', async () => {
     vi.spyOn(Date, 'now').mockReturnValue(12345)
-    const created = await call('create_task', { title: 'Guarded', description: '', start: true })
+    const quiet = await call('create_task', { title: 'Guarded quiet', description: '', start: true })
+    expect(quiet.followUpScheduleId).toBeUndefined()
+    expect(repo.listChatSchedules(project.id)).toEqual([])
+    const created = await call('create_task', { title: 'Guarded', description: '', start: true, followUp: true })
     const followUp = repo.getChatSchedule(created.followUpScheduleId)!
     expect(followUp.spec).toEqual({ kind: 'onTaskSettled', taskId: created.taskId, startedAt: 12345 })
     expect(followUp.prompt).toBe(DEFAULT_TASK_FOLLOW_UP)
@@ -155,7 +158,7 @@ describe('agent action scope, protection and durable continuation', () => {
     expect(executeGuardedTask).not.toHaveBeenCalled()
     expect(startTask).toHaveBeenCalledWith(created.taskId, undefined)
     expect(steerTask).not.toHaveBeenCalled()
-    expect(session.counters).toMatchObject({ create_task: 1, start_task: 1 })
+    expect(session.counters).toMatchObject({ create_task: 2, start_task: 2 })
   })
 
   it('routes questions through requestChanges and rejects active unguarded tasks', async () => {
@@ -245,6 +248,18 @@ describe('agent action scope, protection and durable continuation', () => {
     const details = await call('get_task', { taskId: t.id })
     expect(details.runs.map((run: any) => run.model)).toEqual(['3', '4', '5', '6', '7'])
     expect(JSON.stringify(details)).not.toContain('PRIVATE')
+
+    vi.restoreAllMocks()
+    const failedRun = repo.createRun({ taskId: t.id, role: 'worker', provider: 'codex', model: 'gpt-5', cliSessionId: 'SECRET-SESSION' })
+    repo.addRunEvent(failedRun.id, t.id, { type: 'stderr', text: `${'x'.repeat(2500)}ROOT-CAUSE-TAIL` })
+    repo.addRunEvent(failedRun.id, t.id, { type: 'result', isError: true, text: 'Build exited 1' })
+    repo.updateRun(failedRun.id, { status: 'failed', exitCode: 1, endedAt: Date.now() })
+    const failedDetails = await call('get_task', { taskId: t.id })
+    expect(failedDetails.runs.at(-1)).toMatchObject({ role: 'worker', provider: 'codex', status: 'failed', exitCode: 1 })
+    expect(failedDetails.runs.at(-1).errors).toContain('ROOT-CAUSE-TAIL')
+    expect(failedDetails.runs.at(-1).errors).toContain('Build exited 1')
+    expect(failedDetails.runs.at(-1).errors.length).toBeLessThanOrEqual(2000)
+    expect(JSON.stringify(failedDetails)).not.toContain('SECRET-SESSION')
   })
 
   it('creates pending recurring plans with linked internal approval and durable follow-ups', async () => {
@@ -321,7 +336,7 @@ describe('agent action scope, protection and durable continuation', () => {
   it('rejects excess depth before task insertion/start and rate limits notification across turns', async () => {
     session.depth = 5
     await expect(call('schedule_follow_up', { prompt: 'Later', inMinutes: 1 })).rejects.toMatchObject({ code: 'limit' })
-    await expect(call('create_task', { title: 't', description: '', start: true })).rejects.toMatchObject({ code: 'limit' })
+    await expect(call('create_task', { title: 't', description: '', start: true, followUp: true })).rejects.toMatchObject({ code: 'limit' })
     expect(repo.listTasks(project.id)).toEqual([])
     await call('notify_user', { message: 'Done' })
     session.counters = {}

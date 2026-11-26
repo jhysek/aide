@@ -457,6 +457,8 @@ describe('ChatView sections, dialogs, and ProjectSettings controls', () => {
     expect(agentDialogHtml).toContain('app, web')
     expect(agentDialogHtml).toContain('Real limits of protection')
     expect(agentDialogHtml).toContain('intentionally malicious code')
+    expect(agentDialogHtml).toContain('investigates failed tasks only')
+    expect(agentDialogHtml).toContain('normal board review and needs-input flows are ignored')
 
     const clearDialogHtml = renderToStaticMarkup(
       createElement(ClearConfirmDialog, {
@@ -727,6 +729,8 @@ describe('ChatView sections, dialogs, and ProjectSettings controls', () => {
     expect(agentHtml).toMatch(/type="checkbox"[^>]*checked=""/)
     expect(agentHtml).not.toMatch(/type="checkbox"[^>]*disabled=""/)
     expect(agentHtml).toContain('/workspace/alpha')
+    expect(agentHtml).toContain('Watch for task failures automatically')
+    expect(agentHtml).toContain('Normal review and needs-input flows are ignored.')
 
     const busySwitchHtml = renderToStaticMarkup(
       createElement(ChatSettingsControls, {

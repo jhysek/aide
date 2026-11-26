@@ -680,11 +680,11 @@ export function ChatSettingsControls({
           onChange={(e) => onAgentWatchChange(e.target.checked)}
         />
         <span>
-          Watch board tasks automatically
+          Watch for task failures automatically
           <span className="block text-[11.5px] text-faint">
             {chatMode === 'agent'
-              ? 'Default on in Agent mode. Reviews settled, failed, or needs-input tasks while aIDE is open and awake.'
-              : 'Available only in Agent mode (defaults to on when Agent mode is enabled).'}
+              ? 'Default on in Agent mode. Investigates failed tasks and proposes fixes while aIDE is open and awake. Normal review and needs-input flows are ignored.'
+              : 'Available only in Agent mode (defaults to on when Agent mode is enabled). Investigates failed tasks only; normal task flows are ignored.'}
           </span>
         </span>
       </label>

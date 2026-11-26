@@ -59,14 +59,14 @@ const watch = () => runWatch(project.id, Date.now(), { start: accept, busy: () =
 const agent = () => project.settings.agents.orchestrator
 const reopen = () => { stopTaskTransitions(); getDb().$client.close(); initDb(dir); startTaskTransitions() }
 const task = () => repo.createTask({ projectId: project.id, title: 'Watch task', description: 'Requirements' })
-function settle(id: string, state: Task['runState'] = 'waiting') {
+function settle(id: string, state: Task['runState'] = 'waiting', statusText?: string) {
   advance(1)
   const startedAt = Date.now()
   repo.updateTask(id, { runState: 'running' })
   const run = repo.createRun({ taskId: id, provider: 'codex', model: 'test', role: 'worker' })
   advance(1)
   repo.updateRun(run.id, { status: state === 'failed' ? 'failed' : 'succeeded', endedAt: Date.now() })
-  repo.updateTask(id, { runState: state, statusText: state === 'failed' ? 'Same build failure' : 'Ready' })
+  repo.updateTask(id, { runState: state, statusText: statusText ?? (state === 'failed' ? 'Same build failure' : 'Ready') })
   return { taskId: id, startedAt, runState: 'running' as const }
 }
 
@@ -167,14 +167,14 @@ describe('task transitions and registration races', () => {
 
 describe('Watch with Agent mode unavailable', () => {
   const unavailable = { available: false as const, reason: 'no guarded profile' }
-  const settledTask = () => { startTaskTransitions(); const item = task(); settle(item.id); advance(60_000); return item }
+  const failedTask = () => { startTaskTransitions(); const item = task(); settle(item.id, 'failed'); advance(60_000); return item }
 
   it('skips without consuming the trigger, notifies once per 24h and starts exactly once after recovery', () => {
     const notify = vi.fn()
     let availability: { available: boolean; reason?: string } = unavailable
     const probe = vi.fn(() => availability as never)
     scheduler = new ChatScheduler({ start: accept, busy: () => busy, notifyBudget: budgetLimited, notifyAgentUnavailable: notify, agentAvailability: probe })
-    const item = settledTask()
+    const item = failedTask()
     scheduler.start()
     expect(accept).not.toHaveBeenCalled()
     expect(repo.listChatMessages(project.id)).toHaveLength(0)
@@ -195,11 +195,16 @@ describe('Watch with Agent mode unavailable', () => {
     expect(accept).toHaveBeenCalledOnce()
   })
 
-  it('does not probe availability when nothing would start', () => {
+  it('does not probe availability when nothing would start, including normal settled tasks', () => {
     const probe = vi.fn(() => ({ available: true }) as never)
     runWatch(project.id, Date.now(), { start: accept, busy: () => busy, budgetLimited, agentAvailability: probe })
+    startTaskTransitions()
+    settle(task().id, 'waiting')
+    settle(task().id, 'needs_input')
+    advance(60_000)
+    runWatch(project.id, Date.now(), { start: accept, busy: () => busy, budgetLimited, agentAvailability: probe })
     repo.updateProject(project.id, { settings: { ...project.settings, chatMode: 'consult' } })
-    settledTask()
+    failedTask()
     runWatch(project.id, Date.now(), { start: accept, busy: () => busy, budgetLimited, agentAvailability: probe })
     expect(probe).not.toHaveBeenCalled()
     expect(accept).not.toHaveBeenCalled()
@@ -207,14 +212,14 @@ describe('Watch with Agent mode unavailable', () => {
 })
 
 describe('Watch', () => {
-  it('starts the live debounce at the settled transition after lengthy pipeline verification', () => {
+  it('starts the live debounce at the failed transition after lengthy pipeline verification', () => {
     startTaskTransitions()
     const item = task()
     repo.updateTask(item.id, { runState: 'running' })
     const run = repo.createRun({ taskId: item.id, provider: 'codex', model: 'test', role: 'worker' })
-    repo.updateRun(run.id, { status: 'succeeded', endedAt: Date.now() })
+    repo.updateRun(run.id, { status: 'failed', endedAt: Date.now() })
     advance(5 * 60_000)
-    repo.updateTask(item.id, { runState: 'waiting' })
+    repo.updateTask(item.id, { runState: 'failed', statusText: 'Pipeline error' })
     expect(getTaskTransition(item.id)?.settledAt).toBe(Date.now())
     watch()
     advance(59_999)
@@ -242,7 +247,7 @@ describe('Watch', () => {
       projectId: project.id, messageId, mode: 'agent', depth, counters: {}, authorize: () => {}
     })
     vi.mocked(startTask).mockImplementation((id) => { settle(id, 'failed') })
-    const repair = await actions(session(watchMessage.id, 1), 'start_task', { taskId: item.id }) as { followUpScheduleId: string }
+    const repair = await actions(session(watchMessage.id, 1), 'start_task', { taskId: item.id, followUp: true }) as { followUpScheduleId: string }
     expect(startTask).toHaveBeenCalledOnce()
     expect(taskFailureKey(repo.getTask(item.id))).toBe(key)
     expect(repo.getChatFailureContext(watchMessage.id)).toEqual([key])
@@ -266,10 +271,10 @@ describe('Watch', () => {
     expect(startTask).toHaveBeenCalledTimes(3)
   })
 
-  it.each(['waiting', 'failed', 'needs_input'] as const)('debounces running → %s for 60s, defers busy and deduplicates updates/restarts', (state) => {
+  it('debounces running → failed for 60s, defers busy, investigates failures and deduplicates updates/restarts', () => {
     startTaskTransitions()
     const item = task()
-    settle(item.id, state)
+    settle(item.id, 'failed')
     advance(59_999)
     watch()
     expect(accept).not.toHaveBeenCalled()
@@ -280,6 +285,9 @@ describe('Watch', () => {
     busy = false
     watch()
     expect(accept).toHaveBeenCalledOnce()
+    expect(accept.mock.calls[0][1]).toContain('Investigate why it failed')
+    expect(accept.mock.calls[0][1]).toContain('propose a concrete solution')
+    expect(accept.mock.calls[0][1]).not.toContain('For needs_input, answer only')
     expect(accept.mock.calls[0][2]).toMatchObject({ source: 'watch', depth: 1, triggerTaskIds: [item.id] })
     const key = accept.mock.calls[0][2].triggerKey
     repo.updateTask(item.id, { statusText: 'Unrelated metadata change' })
@@ -291,22 +299,40 @@ describe('Watch', () => {
     expect(accept).toHaveBeenCalledOnce()
   })
 
-  it('initializes settled run evidence at startup without reacting to idle tasks', () => {
+  it.each(['waiting', 'needs_input', 'idle'] as const)('ignores normal %s outcomes even with agentWatch enabled and after restart', (state) => {
+    repo.updateProject(project.id, { settings: { ...project.settings, chatMode: 'agent', agentWatch: true } })
+    startTaskTransitions()
     const item = task()
-    settle(item.id)
+    settle(item.id, state)
+    advance(120_000)
+    watch()
+    reopen()
+    advance(120_000)
+    watch()
+    expect(accept).not.toHaveBeenCalled()
+    expect(repo.getChatAutonomousBudget(project.id, Date.now()).turns).toBe(0)
+  })
+
+  it('initializes failed run evidence at startup while ignoring waiting, needs_input and idle tasks', () => {
+    const failed = task()
+    settle(failed.id, 'failed')
+    const waiting = task()
+    settle(waiting.id, 'waiting')
+    const needsInput = task()
+    settle(needsInput.id, 'needs_input')
     const idle = task()
     advance(60_000)
     startTaskTransitions()
     watch()
     expect(accept).toHaveBeenCalledOnce()
-    expect(accept.mock.calls[0][2].triggerTaskIds).toEqual([item.id])
+    expect(accept.mock.calls[0][2].triggerTaskIds).toEqual([failed.id])
     expect(getTaskTransition(idle.id)?.triggerKey).toBeUndefined()
   })
 
   it('rechecks current task, Agent mode and Watch opt-in before starting', () => {
     startTaskTransitions()
     const item = task()
-    settle(item.id)
+    settle(item.id, 'failed')
     advance(60_000)
     for (const settings of [{ chatMode: 'consult' as const }, { chatMode: 'agent' as const, agentWatch: false }]) {
       repo.updateProject(project.id, { settings: { ...project.settings, ...settings } })
@@ -317,7 +343,7 @@ describe('Watch', () => {
     repo.updateTask(item.id, { runState: 'running' })
     watch()
     expect(accept).not.toHaveBeenCalled()
-    settle(item.id)
+    settle(item.id, 'failed')
     advance(60_000)
     watch()
     expect(accept).toHaveBeenCalledOnce()
@@ -325,7 +351,7 @@ describe('Watch', () => {
 
   it('gives explicit follow-ups ownership, including their accepted task result', () => {
     startTaskTransitions()
-    const start = settle(task().id)
+    const start = settle(task().id, 'failed')
     enqueueTaskFollowUp(project.id, 'Review explicitly', start, { depth: 1 })
     advance(60_000)
     watch()
@@ -338,10 +364,10 @@ describe('Watch', () => {
     expect(accept).toHaveBeenCalledOnce()
   })
 
-  it('runs regular plans before Watch and allows a later, distinct task run', () => {
+  it('runs regular plans before Watch and allows a later, distinct task failure', () => {
     startTaskTransitions()
     const item = task()
-    settle(item.id)
+    settle(item.id, 'failed', 'First failure')
     advance(60_000)
     repo.createChatSchedule({ projectId: project.id, title: 'Regular', prompt: 'Scheduled', mode: 'agent',
       spec: { kind: 'once', at: Date.now() }, nextRunAt: Date.now() })
@@ -351,7 +377,7 @@ describe('Watch', () => {
     scheduler.tick()
     expect(accept.mock.calls.map((call) => call[2].source)).toEqual(['schedule', 'watch'])
     busy = false
-    settle(item.id)
+    settle(item.id, 'failed', 'Second failure')
     advance(60_000)
     scheduler.tick()
     expect(accept.mock.calls.map((call) => call[2].source)).toEqual(['schedule', 'watch', 'watch'])
@@ -361,20 +387,20 @@ describe('Watch', () => {
   it('does not invent a transition when settled task metadata/state changes without a new run', () => {
     startTaskTransitions()
     const item = task()
-    settle(item.id)
+    settle(item.id, 'waiting')
     advance(60_000)
     watch()
-    busy = false
+    expect(accept).not.toHaveBeenCalled()
     repo.updateTask(item.id, { runState: 'failed', statusText: 'Metadata only' })
     advance(60_000)
     watch()
-    expect(accept).toHaveBeenCalledOnce()
+    expect(accept).not.toHaveBeenCalled()
   })
 
   it('limits Watch to 6/hour from the persistent ledger after clearing history and reopening', () => {
     startTaskTransitions()
     const item = task()
-    settle(item.id)
+    settle(item.id, 'failed')
     advance(60_000)
     for (let i = 0; i < 6; i++) repo.reserveAutonomousChatTurn(project.id, 'Seed', agent(), { source: 'watch', triggerKey: `seed:${i}`, triggerTaskIds: [`other:${i}`] })
     repo.clearChatMessages(project.id)
@@ -390,7 +416,7 @@ describe('Watch', () => {
   it('limits a task to 3 Watch reactions/24h even after undo/reset and restart', () => {
     startTaskTransitions()
     const item = task()
-    settle(item.id)
+    settle(item.id, 'failed')
     advance(60_000)
     for (let i = 0; i < 3; i++) {
       const messages = repo.reserveAutonomousChatTurn(project.id, 'Seed', agent(), { source: 'watch', triggerKey: `seed:${i}`, triggerTaskIds: [item.id] })!
@@ -406,7 +432,7 @@ describe('Watch', () => {
 
   it('blocks Watch at the shared 50 autonomous turns/day budget', () => {
     startTaskTransitions()
-    settle(task().id)
+    settle(task().id, 'failed')
     advance(60_000)
     for (let i = 0; i < 50; i++) repo.reserveAutonomousChatTurn(project.id, 'Seed', agent(), { source: 'schedule', triggerKey: `seed:${i}` })
     watch()

@@ -320,7 +320,7 @@ export function ChatView({ project, chatStore }: { project: Project; chatStore?:
                 <button
                   type="button"
                   onClick={() => useStore.getState().set({ settingsOpen: true })}
-                  title="Configure Watch in Project settings"
+                  title="Configure failure Watch in Project settings"
                   className={cn(
                     'inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10.5px] font-medium transition-colors',
                     watchEnabled
@@ -328,7 +328,7 @@ export function ChatView({ project, chatStore }: { project: Project; chatStore?:
                       : 'border-line bg-white/[0.04] text-muted hover:text-fg'
                   )}
                 >
-                  <Eye size={10} /> {watchEnabled ? 'Watch on' : 'Watch off'}
+                  <Eye size={10} /> {watchEnabled ? 'Watch failures on' : 'Watch failures off'}
                 </button>
               )}
             </div>
@@ -1282,7 +1282,7 @@ export function AgentModeConfirmDialog({
               <span className="text-fg">Irreversible actions wait for desktop approval:</span> main-checkout commits, git push, deploy, apply/copy to main, task discard/remove, arbitrary guarded commands, and agent-proposed recurring schedules.
             </li>
             <li>
-              <span className="text-fg">Background Watch defaults to on in Agent mode</span> (configurable in Project settings). Schedules, follow-ups, and Watch run only while aIDE is open and awake.
+              <span className="text-fg">Background Watch defaults to on in Agent mode</span> (configurable in Project settings) and investigates failed tasks only — normal board review and needs-input flows are ignored. Schedules, follow-ups, and Watch run only while aIDE is open and awake.
             </li>
           </ul>
         </div>

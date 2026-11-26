@@ -264,7 +264,7 @@ describe('Agent mode end to end', () => {
     expect(livePayloads.snapshot.chat[project.id].messages.find((m) => m.id === first)?.activity)
       .toEqual(expect.arrayContaining([expect.objectContaining({ kind: 'tool' }), expect.objectContaining({ kind: 'error' })]))
     assertMobileCompatible(livePayloads, activitySecrets)
-    const created = await callBridge(ctx1, 'create_task', { title: 'Guarded README change', description: 'Update README', start: true })
+    const created = await callBridge(ctx1, 'create_task', { title: 'Guarded README change', description: 'Update README', start: true, followUp: true })
     expect(created).toMatchObject({ ok: true })
     const taskId = (created as { result: { taskId: string } }).result.taskId
     expect(repo.getTask(taskId)).toMatchObject({ agentGuard: true })

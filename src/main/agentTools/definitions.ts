@@ -6,7 +6,7 @@ const id = text(200)
 const column = z.enum(['backlog', 'in_progress', 'review', 'done'])
 const mode = z.enum(['consult', 'agent'])
 const followUp = {
-  followUp: z.boolean().default(true), followUpPrompt: text(4000).optional()
+  followUp: z.boolean().default(false), followUpPrompt: text(4000).optional()
 }
 const spec = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('once'), at: z.number().finite() }),
@@ -44,10 +44,10 @@ export const inputSchemas = {
 export const READ_ONLY_TOOLS = new Set<AgentToolName>(['list_tasks', 'get_task', 'get_task_diff', 'list_schedules', 'list_approvals'])
 
 const descriptions: Record<AgentToolName, string> = {
-  list_tasks: 'List tasks in this project.', get_task: 'Read a task and its last five runs.',
+  list_tasks: 'List tasks in this project.', get_task: 'Read a task, its last five runs, and bounded error output from failed runs.',
   get_task_diff: 'Read task diff and summary (at most 60000 characters).',
-  create_task: 'Create a guarded task. Starting defaults to a durable outcome follow-up.',
-  update_task: 'Update task title or description.', start_task: 'Start a guarded task or answer its question; followUp defaults to true.',
+  create_task: 'Create a guarded task. Set followUp: true only when you explicitly need to continue after it settles.',
+  update_task: 'Update task title or description.', start_task: 'Start a guarded task or answer its question. Set followUp: true only when you explicitly need to continue after it settles.',
   steer_task: 'Guide a guarded task; an active unguarded task must first be stopped.',
   list_schedules: 'List project schedules.', create_schedule: 'Propose a schedule for human approval.',
   pause_schedule: 'Pause an active project schedule.', schedule_follow_up: 'Schedule a durable continuation in 1–1440 minutes.',

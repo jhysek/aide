@@ -65,9 +65,12 @@ it.each(['user', 'schedule', 'follow_up', 'watch'] as const)('preserves the late
   expect(prompt).not.toContain('TRUNCATABLE')
   expect(prompt).toContain(`Turn source: ${source}`)
   if (source === 'watch') {
+    expect(prompt).toContain('get_task')
     expect(prompt).toContain('get_task_diff')
-    expect(prompt).toContain('For needs_input, answer only from the existing assignment')
-    expect(prompt).toContain('question and recommendation')
+    expect(prompt).toContain('investigate why it failed')
+    expect(prompt).toContain('Ignore normal task review, apply, and needs_input flows')
+    expect(prompt).not.toContain('For needs_input, answer only')
+    expect(prompt).not.toContain('before requesting approval to apply it')
   }
   if (source === 'follow_up') expect(prompt).toContain('Never execute an already-approved action again')
 })

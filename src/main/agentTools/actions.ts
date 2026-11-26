@@ -14,7 +14,20 @@ import { listApprovals, requestApproval, requestScheduleApproval } from '../chat
 import { inputSchemas, READ_ONLY_TOOLS } from './definitions'
 import { AgentToolError, type AgentToolHandler, type BridgeSession } from './types'
 
-export const DEFAULT_TASK_FOLLOW_UP = 'Review the task outcome using get_task and get_task_diff. Verify relevant\nbehavior in the task worktree. If it is ready, request approval to apply it;\notherwise request changes. Do not apply it directly.'
+export const DEFAULT_TASK_FOLLOW_UP = 'Inspect the task outcome using get_task (and get_task_diff if relevant). If the task failed, investigate why and propose a solution. Leave normal board review, needs_input, and apply flows to the board UI unless the user explicitly asked otherwise.'
+
+const MAX_RUN_ERROR_EXCERPT = 2000
+
+function runFailureExcerpt(runId: string): string | undefined {
+  const parts = repo.listRunEvents(runId).flatMap(({ event }) =>
+    (event.type === 'result' && event.isError) || event.type === 'stderr' || event.type === 'system'
+      ? [event.text.trim()]
+      : []
+  ).filter(Boolean)
+  if (!parts.length) return undefined
+  const joined = parts.join('\n')
+  return joined.length > MAX_RUN_ERROR_EXCERPT ? joined.slice(-MAX_RUN_ERROR_EXCERPT) : joined
+}
 
 // Shared across turns, leases and fallback attempts, rather than per stdio process.
 const lastNotification = new Map<string, number>()
@@ -123,7 +136,10 @@ export function createAgentToolActions(deps: AgentActionDependencies): AgentTool
           const { taskId } = inputSchemas.get_task.parse(input)
           const { id, title, description, column, runState, statusText, mode, repo: repository, branch } = assertTaskInProject(taskId, session.projectId)
           return { task: { id, title, description: description.slice(0, 8000), column, runState, statusText, mode, repo: repository, branch },
-            runs: repo.listRuns(taskId).slice(-5).map(({ role, status, model, startedAt, endedAt }) => ({ role, status, model, startedAt, endedAt })) }
+            runs: repo.listRuns(taskId).slice(-5).map(({ id: runId, role, provider, status, model, startedAt, endedAt, exitCode }) => {
+              const errors = runId && status === 'failed' ? runFailureExcerpt(runId) : undefined
+              return { role, provider, status, model, startedAt, endedAt, exitCode, ...(errors ? { errors } : {}) }
+            }) }
         }
         case 'get_task_diff': {
           const { taskId } = inputSchemas.get_task_diff.parse(input)
