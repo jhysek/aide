@@ -16,7 +16,8 @@ import { initAttachments } from '../src/main/attachments'
 import { configureMcpStorage, saveServer, setSecret } from '../src/main/mcp/registry'
 import { configureMcpOAuth } from '../src/main/mcp/oauth'
 import { cancelTask, isRunning, startTask } from '../src/main/orchestration/pipeline'
-import { extractQuestion, parseDispatch } from '../src/main/orchestration/prompts'
+import { extractNeedsInput, extractQuestion, parseDispatch } from '../src/main/orchestration/prompts'
+import { isPermissionQuestionText } from '../src/shared/needsInput'
 
 const sh = (cwd: string, ...args: string[]) => execFileSync('git', args, { cwd, encoding: 'utf8' }).trim()
 const ok = (structured: unknown, finalText = ''): AgentResult => ({ exitCode: 0, sessionId: 's', finalText, structured, isError: false, cancelled: false })
@@ -158,12 +159,55 @@ describe('needs input', () => {
     expect(askedBlank.runState).toBe('needs_input')
     expect(askedBlank.statusText).toBe(longQuestion)
     expect(askedBlank.statusText).not.toContain('Follow-up request:')
-  })
+  }, 15_000)
   it('goes to review normally', async () => {
     const t = await run()
-    expect(t).toMatchObject({ column: 'review', runState: 'waiting' })
+    expect(t).toMatchObject({ column: 'review', runState: 'waiting', needsInputKind: null })
     expect(roles).toEqual(['orchestrator', 'worker', 'reviewer'])
   })
+  it('persists needsInputKind permission for worker permission prompts and resets it on completion', async () => {
+    workerText = '<needs_input kind="permission">Can I install zod?</needs_input>'
+    const asked = await run()
+    expect(asked).toMatchObject({
+      column: 'in_progress',
+      runState: 'needs_input',
+      needsInputKind: 'permission',
+      statusText: 'Can I install zod?'
+    })
+
+    workerText = 'done'
+    startTask(asked.id, { feedback: 'Yes, I allow it' })
+    for (let i = 0; i < 200; i++) {
+      await new Promise((r) => setTimeout(r, 25))
+      if (!isRunning(asked.id)) break
+    }
+    expect(repo.getTask(asked.id)).toMatchObject({
+      column: 'review',
+      runState: 'waiting',
+      needsInputKind: null
+    })
+  }, 15_000)
+  it('resets needsInputKind to null when leaving needs_input or updates it on a subsequent normal question', async () => {
+    workerText = '<needs_input kind="permission">Can I install zod?</needs_input>'
+    const asked = await run()
+    expect(asked.needsInputKind).toBe('permission')
+
+    workerText = '<needs_input>Which port should the server listen on?</needs_input>'
+    startTask(asked.id, { feedback: 'Yes, I allow it' })
+    for (let i = 0; i < 200; i++) {
+      await new Promise((r) => setTimeout(r, 25))
+      if (!isRunning(asked.id)) break
+    }
+    expect(repo.getTask(asked.id)).toMatchObject({
+      column: 'in_progress',
+      runState: 'needs_input',
+      needsInputKind: 'question',
+      statusText: 'Which port should the server listen on?'
+    })
+
+    repo.updateTask(asked.id, { runState: 'idle', statusText: null })
+    expect(repo.getTask(asked.id).needsInputKind).toBeNull()
+  }, 15_000)
 })
 
 describe('extractQuestion', () => {
@@ -171,6 +215,44 @@ describe('extractQuestion', () => {
     expect(extractQuestion('nothing')).toBeNull()
     expect(extractQuestion('<needs_input>  </needs_input>')).toBeNull()
     expect(extractQuestion('<needs_input>a</needs_input> x <needs_input>\nb\n</needs_input>')).toBe('b')
+  })
+})
+
+describe('extractNeedsInput and permission detection', () => {
+  it('supports permission tag attribute variants', () => {
+    expect(extractNeedsInput('<needs_input kind="permission">Can I install zod?</needs_input>')).toEqual({
+      question: 'Can I install zod?',
+      kind: 'permission'
+    })
+    expect(extractNeedsInput("<needs_input kind='permission'>Proceed with cleanup?</needs_input>")).toEqual({
+      question: 'Proceed with cleanup?',
+      kind: 'permission'
+    })
+    expect(extractNeedsInput('<needs_input type="permission">Allow step?</needs_input>')).toEqual({
+      question: 'Allow step?',
+      kind: 'permission'
+    })
+    expect(extractNeedsInput('<NEEDS_INPUT KIND=permission permission="true">Proceed?</NEEDS_INPUT>')).toEqual({
+      question: 'Proceed?',
+      kind: 'permission'
+    })
+    expect(extractNeedsInput('<needs_input permission=true>Proceed?</needs_input>')).toEqual({
+      question: 'Proceed?',
+      kind: 'permission'
+    })
+  })
+
+  it('conservatively detects plain-text permission questions without false positives', () => {
+    expect(isPermissionQuestionText('Can I run migrations?')).toBe(true)
+    expect(isPermissionQuestionText('**Can I** delete the unused file?')).toBe(true)
+    expect(isPermissionQuestionText('May I update `package.json`?')).toBe(true)
+    expect(isPermissionQuestionText('Do I have your permission to push?')).toBe(true)
+    expect(isPermissionQuestionText('Is it okay if I install dependencies?')).toBe(true)
+
+    expect(isPermissionQuestionText('Can I use Postgres or SQLite?')).toBe(false)
+    expect(isPermissionQuestionText('Which database?')).toBe(false)
+    expect(isPermissionQuestionText('### Heading\n\nCan I proceed?')).toBe(false)
+    expect(isPermissionQuestionText('Can I do A? And B?')).toBe(false)
   })
 })
 

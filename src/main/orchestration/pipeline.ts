@@ -6,7 +6,8 @@ import { getVerifyCommands } from '@shared/deployCommands'
 import { detectDefaultVerifyCommands, prepareVerifyDependencies, runVerifyCommands, type VerifyCommandResult } from './verification'
 import type { ResolvedRuby } from '../toolchain/ruby'
 import { getRepoDescription } from '@shared/repoDescriptions'
-import { isImageAttachment, MAX_ATTACHMENTS_PER_TASK, normalizeAttachmentMimeType, TIERS, WORKSPACE_TARGET, repoScanDepth, type AgentConfig, type AgentEvent, type AgentRole, type AttemptMetrics, type FileAnchor, type ImageRequest, type ModelOption, type Project, type Provider, type Task, type TaskAttachment, type Tier } from '@shared/types'
+import { isImageAttachment, MAX_ATTACHMENTS_PER_TASK, normalizeAttachmentMimeType, TIERS, WORKSPACE_TARGET, repoScanDepth, type AgentConfig, type AgentEvent, type AgentRole, type AttemptMetrics, type FileAnchor, type ImageRequest, type ModelOption, type NeedsInputKind, type Project, type Provider, type Task, type TaskAttachment, type Tier } from '@shared/types'
+import { isPermissionQuestionText } from '@shared/needsInput'
 import { classifyFallbackFailure, exhaustionKey, failureExhaustionKey, fallbackChain, isExhausted } from '../agents/fallback'
 import { cachedQuotaExhausted } from '../agents/quota'
 import { resolveWorkers } from '../agents/workers'
@@ -76,7 +77,7 @@ import {
   imageGeneratorPrompt,
   parseImageRequests,
   parseDispatch,
-  extractQuestion,
+  extractNeedsInput,
   extractTaskRequests,
   humanFeedbackPrompt,
   ORCHESTRATOR_SCHEMA,
@@ -934,7 +935,7 @@ async function runPipeline(ctl: Control, taskId: string, opts: StartOptions): Pr
         visibleRepos = targets.kind === 'multi' ? targets.repos : [targets.repo]
         const result = await dispatchTask(ctl, task, project, visibleRepos, images, documents, opts, previousFailure, feedbackImages, feedbackDocuments)
         if ('needsInput' in result) {
-          finishNeedsInput(taskId, result.needsInput)
+          finishNeedsInput(taskId, result.needsInput, isPermissionQuestionText(result.needsInput) ? 'permission' : 'question')
           return
         }
         if (result.split) return
@@ -1079,7 +1080,7 @@ async function runPipeline(ctl: Control, taskId: string, opts: StartOptions): Pr
         // Keep the pending follow-up visible: the answer is built from this text and would otherwise lose the request.
         const pendingFeedback = isFollowUp && hasEarlierWork && opts.feedback?.trim() ? opts.feedback.trim().slice(0, 880) : ''
         const pending = pendingFeedback ? `\n\nFollow-up request: ${pendingFeedback}` : ''
-        finishNeedsInput(taskId, `${plan.question}${pending}`)
+        finishNeedsInput(taskId, `${plan.question}${pending}`, isPermissionQuestionText(plan.question) ? 'permission' : 'question')
         return
       }
       // Start direct execution fresh: provider resumes are not verified to drop read-only planning restrictions.
@@ -1210,9 +1211,9 @@ async function runPipeline(ctl: Control, taskId: string, opts: StartOptions): Pr
         continue
       }
 
-      const question = extractQuestion(res.finalText)
-      if (question) {
-        finishNeedsInput(taskId, question)
+      const input = extractNeedsInput(res.finalText)
+      if (input) {
+        finishNeedsInput(taskId, input.question, input.kind)
         return
       }
 
@@ -1524,15 +1525,15 @@ async function runPlanPipeline(
       note: feedback ? `You: ${feedback}` : undefined
     })
     planner = ran.agent
-    const question = extractQuestion(ran.res.finalText)
-    if (question && !ctl.steering.length) {
+    const input = extractNeedsInput(ran.res.finalText)
+    if (input && !ctl.steering.length) {
       const pendingFeedback = feedback?.trim() ? feedback.trim().slice(0, 2000) : ''
       const pending = pendingFeedback ? `\n\nPlan revision request: ${pendingFeedback}` : ''
-      finishNeedsInput(task.id, `${question}${pending}`)
+      finishNeedsInput(task.id, `${input.question}${pending}`, input.kind)
       return
     }
     if (ctl.steering.length) {
-      if (!question) {
+      if (!input) {
         try { existingPlan = planMarkdown(extractTaskRequests(ran.res.finalText).markdown) } catch { /* Keep the previous plan when an intermediate reply is empty. */ }
       }
       continue
@@ -1830,8 +1831,13 @@ function finishWaiting(taskId: string, statusText: string): void {
 
 const MAX_NEEDS_INPUT_CHARS = 20_000
 
-function finishNeedsInput(taskId: string, question: string): void {
-  repo.updateTask(taskId, { column: 'in_progress', runState: 'needs_input', statusText: question.trim().slice(0, MAX_NEEDS_INPUT_CHARS) })
+function finishNeedsInput(taskId: string, question: string, kind: NeedsInputKind = 'question'): void {
+  repo.updateTask(taskId, {
+    column: 'in_progress',
+    runState: 'needs_input',
+    needsInputKind: kind,
+    statusText: question.trim().slice(0, MAX_NEEDS_INPUT_CHARS)
+  })
 }
 
 export function parsePlan(res: Pick<AgentResult, 'structured' | 'finalText'>): OrchestratorPlan {

@@ -1,6 +1,7 @@
 import { existsSync, readdirSync } from 'node:fs'
 import { isAbsolute, join, win32 } from 'node:path'
 import { isImageAttachment, normalizeAttachmentMimeType, TIERS, WORKSPACE_TARGET, type AgentConfig, type DispatchPlan, type FileAnchor, type ImageRequest, type RepoAssignment, type Task, type Tier } from '@shared/types'
+import { extractNeedsInput, NEEDS_INPUT_TAG } from '@shared/needsInput'
 import { getRepoDescription } from '@shared/repoDescriptions'
 import type { RepoOverview } from '../git/repos'
 import { projectPath } from '../git/paths'
@@ -190,23 +191,20 @@ export interface ReviewResult {
   comments: string[]
 }
 
-export const NEEDS_INPUT_TAG = 'needs_input'
+export { extractNeedsInput, NEEDS_INPUT_TAG }
 
 const ORCHESTRATOR_ASK =
   'If blocked on user input you cannot reasonably assume, put questions in "question"; otherwise "".'
 
 const WORKER_ASK =
-  `If blocked on a user decision, stop and wrap questions in <${NEEDS_INPUT_TAG}>…</${NEEDS_INPUT_TAG}>; otherwise never use that tag.`
+  `If blocked on a user decision, stop and wrap questions in <${NEEDS_INPUT_TAG}>…</${NEEDS_INPUT_TAG}>; otherwise never use that tag. For permission requests, use <${NEEDS_INPUT_TAG} kind="permission">Can I …?</${NEEDS_INPUT_TAG}> with one simple "Can I …?" question ("Yes, I allow it" / "No").`
 
 const TOOL_EFFICIENCY =
   'Use targeted search, bounded reads, batch independent reads, and avoid re-reading unchanged context.'
 
 /** The question of the last <needs_input> block in an agent's answer, or null. */
 export function extractQuestion(text: string): string | null {
-  const re = new RegExp(`<${NEEDS_INPUT_TAG}>([\\s\\S]*?)</${NEEDS_INPUT_TAG}>`, 'g')
-  let last: string | null = null
-  for (const m of text.matchAll(re)) last = m[1].trim()
-  return last || null
+  return extractNeedsInput(text)?.question ?? null
 }
 
 export const CREATE_TASKS_TAG = 'create_tasks'

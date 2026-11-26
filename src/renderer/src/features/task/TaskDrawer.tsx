@@ -13,6 +13,7 @@ import {
   Minimize2,
   Play,
   RotateCcw,
+  ShieldQuestion,
   Square,
   TerminalSquare,
   Trash2,
@@ -29,6 +30,7 @@ import { Timeline } from './Timeline'
 import { TaskSummary } from './TaskSummary'
 import { FollowUpComposer, errorText } from './FollowUpComposer'
 import { NeedsInputPanel } from './NeedsInputPanel'
+import { isTaskPermissionRequest } from './needsInput'
 import { DiffView } from './DiffView'
 import { ConflictPanel } from './ConflictPanel'
 import { approveTask, getReviewAction, useTaskDiffSummary } from './useTaskDiffSummary'
@@ -110,6 +112,7 @@ function DrawerContent({ task, expanded }: { task: Task; expanded: boolean }) {
   const descDrop = useAttachmentDropHandlers((files) => !running && void addToTask(files))
   const done = task.column === 'done'
   const needsInput = task.runState === 'needs_input'
+  const isPermission = isTaskPermissionRequest(task)
   const finished = !running && (task.column === 'review' || task.column === 'done' || task.runState === 'failed')
   const [tab, setTab] = useState<DrawerTab>(() => defaultTab(needsInput, finished))
   const prevState = useRef<{ id: string; finished: boolean; needsInput: boolean }>({ id: task.id, finished, needsInput })
@@ -459,8 +462,8 @@ function DrawerContent({ task, expanded }: { task: Task; expanded: boolean }) {
                 >
                   {tab === t && <motion.span layoutId="drawer-tab" className="absolute inset-0 rounded-md bg-white/[0.07]" />}
                   <span className={cn('relative flex items-center gap-1.5', t === 'input' && 'text-waiting')}>
-                    {t === 'input' && <CircleHelp size={12} />}
-                    {t === 'input' ? 'Question' : 'Output'}
+                    {t === 'input' && (isPermission ? <ShieldQuestion size={12} /> : <CircleHelp size={12} />)}
+                    {t === 'input' ? (isPermission ? 'Permission' : 'Question') : 'Output'}
                   </span>
                 </button>
               ))}
@@ -493,8 +496,8 @@ function DrawerContent({ task, expanded }: { task: Task; expanded: boolean }) {
               >
                 {tab === t && <motion.span layoutId="drawer-tab" className="absolute inset-0 rounded-md bg-white/[0.07]" />}
                 <span className={cn('relative flex items-center gap-1.5', t === 'input' && 'text-waiting')}>
-                  {t === 'input' && <CircleHelp size={12} />}
-                  {t === 'input' ? 'Question' : t}
+                  {t === 'input' && (isPermission ? <ShieldQuestion size={12} /> : <CircleHelp size={12} />)}
+                  {t === 'input' ? (isPermission ? 'Permission' : 'Question') : t}
                   {t === 'changes' && summary?.hasChanges && (
                     <span className="ml-1 font-mono text-[10px] text-muted">{summary.files.length}</span>
                   )}

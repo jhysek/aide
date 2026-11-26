@@ -17,6 +17,8 @@ export const COLUMNS: { id: Column; title: string }[] = [
 /** needs_input: an agent asked the user a question; the task stays in In Progress until answered. */
 export type RunState = 'idle' | 'running' | 'waiting' | 'needs_input' | 'failed'
 
+export type NeedsInputKind = 'question' | 'permission'
+
 /** Task complexity tiers, from cheapest to most capable. */
 export type Tier = 'trivial' | 'light' | 'standard' | 'hard'
 export const TIERS: { id: Tier; title: string; hint: string }[] = [
@@ -322,6 +324,7 @@ export interface Task {
   description: string
   column: Column
   runState: RunState
+  needsInputKind?: NeedsInputKind | null
   /** Short human-readable status line, e.g. "Worker: Sonnet 5.5 is editing files". */
   statusText: string | null
   order: number

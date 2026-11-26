@@ -50,6 +50,7 @@ export function initDb(userDataDir: string): DB {
   if (!cols.some((c) => c.name === 'mode')) sqlite.exec("ALTER TABLE tasks ADD COLUMN mode TEXT NOT NULL DEFAULT 'implement'")
   if (!cols.some((c) => c.name === 'document_path')) sqlite.exec('ALTER TABLE tasks ADD COLUMN document_path TEXT')
   if (!cols.some((c) => c.name === 'agent_guard')) sqlite.exec('ALTER TABLE tasks ADD COLUMN agent_guard INTEGER NOT NULL DEFAULT 0')
+  if (!cols.some((c) => c.name === 'needs_input_kind')) sqlite.exec('ALTER TABLE tasks ADD COLUMN needs_input_kind TEXT')
   const chatCols = sqlite.prepare('PRAGMA table_info(chat_messages)').all() as { name: string }[]
   for (const [name, type] of Object.entries({
     conversation_id: 'TEXT',

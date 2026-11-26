@@ -20,6 +20,7 @@ vi.mock('@/store/useStore', () => ({
 }))
 
 import {
+  isTaskPermissionRequest,
   needsInputPreview,
   parseQuestionSystemEvent,
   resolveNeedsInputQuestion,
@@ -116,6 +117,10 @@ describe('needsInput helpers', () => {
       'Intro\n\n### Heading\n\n- **A**'
     )
     expect(stripNeedsInputTags('<needs_input>Streaming question')).toBe('Streaming question')
+    expect(stripNeedsInputTags('<needs_input kind="permission">Can I install zod?</needs_input>')).toBe(
+      'Can I install zod?'
+    )
+    expect(stripNeedsInputTags('<needs_input kind="permission">Can I install')).toBe('Can I install')
   })
 
   it('creates clean bounded plain-text previews without raw markdown or suffixes', () => {
@@ -232,8 +237,65 @@ describe('needsInput helpers', () => {
       question: q2WithInlineExample,
       contextLabel: 'Follow-up request',
       contextText: 'Custom context without You asked prefix',
-      askerRole: 'orchestrator'
+      askerRole: 'orchestrator',
+      kind: 'question'
     })
+  })
+
+  it('resolves permission kind with explicit precedence, Gemini chunked deltas, and conservative fallback', () => {
+    // 1. Explicit needsInputKind wins over text heuristics.
+    expect(
+      resolveNeedsInputQuestion(
+        { runState: 'needs_input', needsInputKind: 'permission', statusText: 'Proceed with deploy?' },
+        [],
+        {}
+      ).kind
+    ).toBe('permission')
+    expect(
+      resolveNeedsInputQuestion(
+        { runState: 'needs_input', needsInputKind: 'question', statusText: 'Can I run migrations?' },
+        [],
+        {}
+      ).kind
+    ).toBe('question')
+
+    // 2. Legacy/null needsInputKind recovers permission from chunked Gemini <needs_input kind="permission"> deltas.
+    const runs = [makeRun({ id: 'r-gem', role: 'worker', provider: 'gemini' })]
+    const events: Record<string, RunEvent[]> = {
+      'r-gem': [
+        makeEvent(1, { type: 'text', text: '<needs_input kind="permission">Can I install ' }, 'r-gem'),
+        makeEvent(2, { type: 'text', text: 'the `zod` package?</needs_input>' }, 'r-gem')
+      ]
+    }
+    const recovered = resolveNeedsInputQuestion(
+      { runState: 'needs_input', needsInputKind: null, statusText: 'Can I install the `zod` package?' },
+      runs,
+      events
+    )
+    expect(recovered.kind).toBe('permission')
+    expect(recovered.question).toBe('Can I install the `zod` package?')
+    expect(recovered.askerRole).toBe('worker')
+
+    // 3. Fallback heuristic on plain statusText: positive vs negative.
+    expect(
+      resolveNeedsInputQuestion(
+        { runState: 'needs_input', needsInputKind: null, statusText: 'Can I run migrations?' },
+        [],
+        {}
+      ).kind
+    ).toBe('permission')
+    expect(
+      resolveNeedsInputQuestion(
+        { runState: 'needs_input', needsInputKind: null, statusText: 'Can I use Postgres or SQLite?' },
+        [],
+        {}
+      ).kind
+    ).toBe('question')
+
+    // Lightweight task-only helper matches for TaskCard/TaskDrawer.
+    expect(isTaskPermissionRequest({ runState: 'needs_input', needsInputKind: 'permission', statusText: 'Proceed?' })).toBe(true)
+    expect(isTaskPermissionRequest({ runState: 'needs_input', needsInputKind: 'question', statusText: 'Can I run?' })).toBe(false)
+    expect(isTaskPermissionRequest({ runState: 'idle', needsInputKind: 'permission', statusText: 'Can I run?' })).toBe(false)
   })
 })
 
@@ -300,6 +362,29 @@ describe('NeedsInputPanel', () => {
     expect(dockedHtml).toContain('min-h-0 overflow-y-auto')
     expect(dockedHtml).not.toContain('max-h-[40vh]')
   })
+
+  it('renders permission heading, Yes/No buttons, and hides custom textarea by default', () => {
+    const html = renderToStaticMarkup(
+      createElement(NeedsInputPanel, {
+        task: makeTask({
+          needsInputKind: 'permission',
+          statusText: 'Can I install `zod`?'
+        }),
+        runs: [makeRun({ role: 'worker' })],
+        events: {}
+      })
+    )
+
+    expect(html).toContain('The worker is asking for permission')
+    expect(html).toContain('Worker')
+    expect(html).toContain('Can I install <code>zod</code>?')
+    expect(html).toContain('Yes, I allow it')
+    expect(html).toContain('>No<')
+    expect(html).toContain('Or reply with a custom message')
+    expect(html).not.toContain('<textarea')
+    expect(html).not.toContain('Send answer')
+    expect(html).not.toContain('The agent needs your answer')
+  })
 })
 
 describe('Timeline question rendering', () => {
@@ -310,7 +395,8 @@ describe('Timeline question rendering', () => {
         r1: [
           makeEvent(1, { type: 'system', text: 'Plan: Inspect files' }, 'r1'),
           makeEvent(2, { type: 'system', text: 'Question for you: ### Choose mode\n\n1. **Fast**\n2. **Safe**' }, 'r1'),
-          makeEvent(3, { type: 'text', text: '<needs_input>\n### Worker follow-up\n\nUse `strict` mode?\n</needs_input>' }, 'r1')
+          makeEvent(3, { type: 'text', text: '<needs_input>\n### Worker follow-up\n\nUse `strict` mode?\n</needs_input>' }, 'r1'),
+          makeEvent(4, { type: 'text', text: '<needs_input kind="permission">Can I run migrations?</needs_input>' }, 'r1')
         ]
       }
     })
@@ -324,6 +410,7 @@ describe('Timeline question rendering', () => {
     expect(html).not.toContain('Question for you: ### Choose mode')
     expect(html).toContain('<h3>Worker follow-up</h3>')
     expect(html).toContain('<code>strict</code>')
-    expect(html).not.toContain('&lt;needs_input&gt;')
+    expect(html).toContain('Can I run migrations?')
+    expect(html).not.toContain('&lt;needs_input')
   })
 })

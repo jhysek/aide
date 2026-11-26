@@ -2,13 +2,13 @@ import { forwardRef, type HTMLAttributes } from 'react'
 import { useSortable } from '@dnd-kit/sortable'
 import { CSS } from '@dnd-kit/utilities'
 import { motion } from 'motion/react'
-import { ArrowUpRight, Check, CircleHelp, FileText, FolderGit2, GitBranch, GitCommitHorizontal, Play, Square } from 'lucide-react'
+import { ArrowUpRight, Check, CircleHelp, FileText, FolderGit2, GitBranch, GitCommitHorizontal, Play, ShieldQuestion, Square } from 'lucide-react'
 import { cn } from '@/lib/cn'
 import { timeAgo } from '@/lib/format'
 import { Button, RunStateBadge } from '@/components/ui'
 import { useStore } from '@/store/useStore'
 import { WORKSPACE_TARGET, type Task } from '@shared/types'
-import { needsInputPreview } from '../task/needsInput'
+import { isTaskPermissionRequest, needsInputPreview } from '../task/needsInput'
 import { approveTask, getReviewAction, useTaskDiffSummary } from '../task/useTaskDiffSummary'
 
 const stop = (e: React.PointerEvent | React.MouseEvent) => e.stopPropagation()
@@ -19,6 +19,7 @@ export const TaskCardView = forwardRef<
 >(function TaskCardView({ task, selected, overlay, dragging, className, ...props }, ref) {
   const set = useStore((s) => s.set)
   const running = task.runState === 'running'
+  const isPermission = isTaskPermissionRequest(task)
   const needsDiff = task.mode !== 'plan' && task.repo !== WORKSPACE_TARGET && !!task.worktreePath && task.column === 'review' && !running
   const diff = useTaskDiffSummary(task, needsDiff)
   const reviewAction = getReviewAction(task, diff)
@@ -47,10 +48,10 @@ export const TaskCardView = forwardRef<
         <h3 className="line-clamp-2 flex-1 text-[13px] leading-snug font-medium text-fg">{task.title}</h3>
         {task.runState === 'needs_input' && (
           <span
-            title="The agent needs your input"
+            title={isPermission ? 'Permission requested' : 'The agent needs your input'}
             className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-waiting/20 text-waiting"
           >
-            <CircleHelp size={13} />
+            {isPermission ? <ShieldQuestion size={13} /> : <CircleHelp size={13} />}
           </span>
         )}
       </div>

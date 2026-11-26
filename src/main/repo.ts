@@ -117,7 +117,14 @@ export function removeProject(id: string): void {
 
 /** The JSON column may be null or garbage in old/damaged rows; always expose an array. */
 function normalizeTask(t: Task): Task {
-  return { ...t, agentGuard: !!t.agentGuard, skipReview: !!t.skipReview, direct: !!t.direct, attachments: Array.isArray(t.attachments) ? t.attachments : [] }
+  return {
+    ...t,
+    needsInputKind: t.needsInputKind === 'permission' || t.needsInputKind === 'question' ? t.needsInputKind : null,
+    agentGuard: !!t.agentGuard,
+    skipReview: !!t.skipReview,
+    direct: !!t.direct,
+    attachments: Array.isArray(t.attachments) ? t.attachments : []
+  }
 }
 
 export function listTasks(projectId: string): Task[] {
@@ -176,6 +183,7 @@ function insertTask(input: NewTask, db: DbOrTx = getDb(), id = nanoid(10)): Task
     documentPath: null,
     column,
     runState: 'idle',
+    needsInputKind: null,
     statusText: null,
     order: topOrder(db, input.projectId, column), // new tasks go to the top
     repo: input.repo ?? null,
@@ -215,7 +223,7 @@ export function splitTask(parentId: string, inputs: NewTask[], statusText: strin
     if (!parent) throw new Error('Parent task not found')
     const children = inputs.map((input) => insertTask({ ...input, parentId, agentGuard: !!(input.agentGuard || parent.agentGuard) }, tx))
     const order = parent && parent.column !== 'done' ? topOrder(tx, parent.projectId, 'done') : parent?.order
-    tx.update(tasks).set({ column: 'done', ...(order === undefined ? {} : { order }), runState: 'idle', statusText, dispatchPlan: null, updatedAt: Date.now() }).where(eq(tasks.id, parentId)).run()
+    tx.update(tasks).set({ column: 'done', ...(order === undefined ? {} : { order }), runState: 'idle', needsInputKind: null, statusText, dispatchPlan: null, updatedAt: Date.now() }).where(eq(tasks.id, parentId)).run()
     return children
   })
   for (const child of children) emit.taskChanged(child)
@@ -226,6 +234,9 @@ export function splitTask(parentId: string, inputs: NewTask[], statusText: strin
 export function updateTask(id: string, patch: Partial<Omit<Task, 'id' | 'projectId' | 'createdAt'>>): Task {
   getDb().transaction((tx) => {
     const next = { ...patch, updatedAt: Date.now() }
+    if (patch.runState !== undefined && patch.runState !== 'needs_input' && patch.needsInputKind === undefined) {
+      next.needsInputKind = null
+    }
     if (patch.column === 'done' && patch.order === undefined) {
       const current = tx.select().from(tasks).where(eq(tasks.id, id)).get()
       // Newly finished tasks go to the top of Done; tasks already there keep their place.
@@ -302,7 +313,7 @@ export function recoverStaleRuns(): void {
   const db = getDb()
   db.update(runs).set({ status: 'failed', endedAt: Date.now() }).where(eq(runs.status, 'running')).run()
   db.update(tasks)
-    .set({ runState: 'failed', statusText: 'Interrupted: the app was closed while agents were running' })
+    .set({ runState: 'failed', needsInputKind: null, statusText: 'Interrupted: the app was closed while agents were running' })
     .where(eq(tasks.runState, 'running'))
     .run()
 }
