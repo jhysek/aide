@@ -26,7 +26,7 @@ export interface PairingResult {
   result: 'paired' | 'expired' | 'cancelled' | 'failed' | 'connection_lost'
   device?: RemotePhone
 }
-export type NotificationKind = 'review_requested' | 'task_completed' | 'task_failed'
+export type NotificationKind = 'review_requested' | 'task_completed' | 'task_failed' | 'input_required'
 export interface RemoteAccessApi {
   getSettings(): Promise<RemoteAccessSettings>
   setSettings(settings: RemoteAccessSettings): Promise<RemoteAccessSettings>

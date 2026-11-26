@@ -8,6 +8,7 @@ import { createCrypto, type CryptoSuite } from './vendor/crypto'
 import { PairingClient } from './pairing'
 import { RemoteBridge } from './bridge'
 import { RemotePush } from './push'
+import { isDesktopUserActive } from './desktopActivity'
 import { desktopStatus } from '../desktopStatus'
 import type { ClientOptions } from './vendor/client'
 import { setRemoteTerminalSender } from '../terminal'
@@ -94,7 +95,7 @@ export class RemoteAccess {
       this.bridge = new RemoteBridge(client, url, this.devicesChanged)
       const bridge = this.bridge
       this.stopTerminalSender = setRemoteTerminalSender({ hasSession: (id) => client.hasSession(id), event: (id, name, data) => bridge.event(id, name, data) })
-      this.push = new RemotePush(client, url, this.bridge, this.pushRate)
+      this.push = new RemotePush(client, url, this.bridge, this.pushRate, isDesktopUserActive)
       client.on('connected', () => {
         try {
           if (this.client !== client) return

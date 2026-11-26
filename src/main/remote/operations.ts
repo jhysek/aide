@@ -2,6 +2,8 @@ import { desktopStatus } from './desktopStatus'
 import { getSubscriptionUsage } from '../usage'
 import { getKeepAwake, setKeepAwake, setKeepAwakeUntilFinished } from '../power/keepAwake'
 import { getNotification } from './notifications'
+import { setPhoneForeground } from './presence'
+import { setChatOrigin, watchTask } from './watches'
 import * as repo from '../repo'
 import { listDocuments, readDocument } from '../documents'
 import { tasks, assertTaskInProject, assertRunInTask } from '../services/tasks'
@@ -15,7 +17,7 @@ import { snapshot, resume } from './sync'
 import { requireProject, type Device, type Permission } from './devices'
 import * as v from './validation'
 import { getDeployCommand } from '@shared/deployCommands'
-import { normalizeDocsDir, type AgentConfig, type ModelOption, type ProjectSettings, type RepoActionResult } from '@shared/types'
+import { normalizeDocsDir, type AgentConfig, type ChatSnapshot, type ModelOption, type ProjectSettings, type RepoActionResult } from '@shared/types'
 import { getGlobalRoleDefaults, getGlobalWorkers, setGlobalRoleDefaults, setGlobalWorkers } from '../agents/workers'
 import { listModels } from '../agents/registry'
 import type { OpenRouterBudget } from '@shared/openrouter'
@@ -42,6 +44,12 @@ function operation<P extends Record<string, unknown>>(kind: Operation['kind'], v
       }
       authorize?.(params, context)
     }, run }
+}
+/** Subscribes the calling phone to the task's notifications once the operation has succeeded. */
+async function watched<T>(result: T | Promise<T>, { device }: Context, taskId: (value: T) => string): Promise<T> {
+  const value = await result
+  watchTask(taskId(value), device.id)
+  return value
 }
 const project = { projectId: v.id }
 const task = { ...project, taskId: v.id }
@@ -210,6 +218,7 @@ export const operations: Readonly<Record<string, Operation>> = Object.freeze({
     }
   }),
   'notifications.get': operation('query', v.object({ hint: v.id }), (p, { device }) => getNotification(device, p.hint)),
+  'notifications.presence': operation('query', v.object({ foreground: v.boolean }), (p, { device }) => setPhoneForeground(device.id, p.foreground)),
   'projects.list': operation('query', v.object({}), (_p, { device }) => snapshot(device).projects),
   'tasks.list': operation('query', v.object(project), (p) => tasks.list(p.projectId)),
   'tasks.get': operation('query', v.object(task), (p) => assertTaskInProject(p.taskId, p.projectId)),
@@ -279,16 +288,21 @@ export const operations: Readonly<Record<string, Operation>> = Object.freeze({
     if (!row) throw new ServiceError('not_found', 'Command not found.')
     if (row.projectId) requireProject(device, row.projectId)
   }),
-  'tasks.create': operation('mutation', v.object({ ...project, title: v.string(200), description: v.string(100_000), images: v.optional(v.images), mode: v.optional(v.enumeration(['implement', 'plan'] as const)), skipReview: v.optional(v.boolean), direct: v.optional(v.boolean) }), (p) => tasks.create(p)),
+  'tasks.create': operation('mutation', v.object({ ...project, title: v.string(200), description: v.string(100_000), images: v.optional(v.images), mode: v.optional(v.enumeration(['implement', 'plan'] as const)), skipReview: v.optional(v.boolean), direct: v.optional(v.boolean) }), (p, context) => watched(tasks.create(p), context, (created) => created.id)),
   'tasks.update': operation('mutation', v.object({ ...task, patch: v.object({ title: v.optional(v.string(200)), description: v.optional(v.string(100_000)) }) }), (p) => tasks.update(p.taskId, p.patch)),
   'tasks.move': operation('mutation', v.object({ ...task, column: columns, orderedIds: v.array(v.id, 10_000) }), (p) => tasks.move(p.taskId, p.column, p.orderedIds)),
-  'tasks.start': operation('mutation', v.object({ ...task, opts: v.optional(v.object({ workerIndex: v.optional(v.integer) })) }), (p) => tasks.start(p.taskId, p.opts)),
+  'tasks.start': operation('mutation', v.object({ ...task, opts: v.optional(v.object({ workerIndex: v.optional(v.integer) })) }), (p, context) => watched(tasks.start(p.taskId, p.opts), context, () => p.taskId)),
   'tasks.cancel': operation('mutation', v.object(task), (p) => tasks.cancel(p.taskId)),
-  'tasks.requestChanges': operation('mutation', v.object({ ...task, comment: v.string(100_000), images: v.optional(v.images) }), (p) => tasks.requestChanges(p.taskId, p.comment, p.images)),
-  'tasks.steer': operation('mutation', v.object({ ...task, comment: v.string(100_000), images: v.optional(v.images) }), (p) => tasks.steer(p.taskId, p.comment, p.images)),
+  'tasks.requestChanges': operation('mutation', v.object({ ...task, comment: v.string(100_000), images: v.optional(v.images) }), (p, context) => watched(tasks.requestChanges(p.taskId, p.comment, p.images), context, () => p.taskId)),
+  'tasks.steer': operation('mutation', v.object({ ...task, comment: v.string(100_000), images: v.optional(v.images) }), (p, context) => watched(tasks.steer(p.taskId, p.comment, p.images), context, () => p.taskId)),
   'tasks.apply': operation('mutation', v.object({ ...task, opts: stash }), (p) => tasks.apply(p.taskId, p.opts)),
-  'tasks.resolveConflicts': operation('mutation', v.object({ ...task, mode: v.enumeration(['agent', 'manual'] as const) }), (p) => tasks.resolveConflicts(p.taskId, p.mode)),
-  'chat.send': operation('mutation', v.object({ ...project, content: v.string(32_000), images: v.optional(v.images), conversationId: v.optional(v.id) }), (p) => chat.send(p.projectId, p.content, p.images, p.conversationId)),
+  'tasks.resolveConflicts': operation('mutation', v.object({ ...task, mode: v.enumeration(['agent', 'manual'] as const) }), (p, context) => watched(tasks.resolveConflicts(p.taskId, p.mode), context, () => p.taskId)),
+  'chat.send': operation('mutation', v.object({ ...project, content: v.string(32_000), images: v.optional(v.images), conversationId: v.optional(v.id) }), (p, { device }) => {
+    const snapshot = chat.send(p.projectId, p.content, p.images, p.conversationId) as ChatSnapshot
+    // Recorded before the turn executes (it is deferred with setImmediate).
+    if (snapshot.activeMessageId) setChatOrigin(snapshot.activeMessageId, device.id)
+    return snapshot
+  }),
   'chat.cancel': operation('mutation', v.object({ ...project, messageId: v.id }), (p) => chat.cancel(p.projectId, p.messageId), (p) => {
     const msg = repo.getChatMessage(p.messageId)
     if (!msg || msg.projectId !== p.projectId) throw new ServiceError('not_found', 'Message not found in this project.')

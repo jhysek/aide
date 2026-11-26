@@ -167,10 +167,30 @@ the next status send detects the loss (normally within twenty seconds).
 
 ## Notifications
 
-Task transitions into review/waiting, done, or failure produce
-`review_requested`, `task_completed`, or `task_failed`. A connected phone receives
-an encrypted `notification` event containing `{ hint, kind, projectId, taskId }`.
-Other phones receive a gateway push with only a fresh random 16-byte base64url
+Task transitions into review/waiting, done, failure, or `needs_input` produce
+`review_requested`, `task_completed`, `task_failed`, or `input_required`. A kind
+is sent only when it newly appears.
+
+Only phones that watch the task are notified. A phone watches a task after its
+successful `tasks.create`, `tasks.start`, `tasks.requestChanges`, `tasks.steer`
+or `tasks.resolveConflicts`, and watches tasks created by the chat turn that its
+`chat.send` started. Subtasks inherit their ancestors' watchers. Later autonomous
+chat turns (schedules and follow-ups) and desktop actions add no watches. Watches
+are removed with the task and on device revocation. Watchers still need current
+read permission and project access.
+
+Nothing is stored or sent for a transition that happens while the user is active
+on the desktop: an aIDE window is focused, visible and not minimized, and the
+system idle state (180-second threshold) is `active`. Suppressed transitions are
+not sent later.
+
+Query `notifications.presence { foreground }` returns `{ foreground }`. The desktop
+keeps it in memory until the phone's session drops, is replaced or the device is
+revoked, so phones report it again after each new session. Unknown means
+foreground. A watching phone with a session that is not known to be backgrounded
+receives an encrypted `notification` event containing
+`{ hint, kind, projectId, taskId }`. Other watching phones (including a connected
+phone that reported `foreground: false`, or when the event cannot be sent) receive a gateway push with only a fresh random 16-byte base64url
 hint. The relay chooses the fixed generic text; no task names or descriptions
 appear in gateway requests. One desktop-wide queue spaces pushes by at least
 5.2 seconds and coalesces a phone's pending notifications to its latest hint.
@@ -208,8 +228,9 @@ sleep behaviour also need the device checks below.
    the status should match. Fully quit or sleep and confirm offline presence.
 7. From a phone, call `tasks.create`, then `tasks.start`. Repeat each with its
    original request ID after reconnect and verify one task and one registration.
-8. Complete a task, enter review, and cause an agent error with phones both
-   connected and backgrounded. Confirm generic pushes, scoped hint lookup, and
+8. With aIDE unfocused or the computer idle, complete phone-submitted tasks, enter
+   review, and cause an agent error with phones both connected and backgrounded.
+   Check that a focused, active desktop and desktop-created tasks notify nobody. Confirm generic pushes, scoped hint lookup, and
    no task text in gateway traffic. Provider credentials are required on relay.
 9. Test a custom relay, then switch back. Old phones must be marked as paired on
    another relay and cannot connect through the selected relay. Test unavailable

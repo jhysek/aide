@@ -1,4 +1,4 @@
-import { index, integer, sqliteTable, text, uniqueIndex } from 'drizzle-orm/sqlite-core'
+import { index, integer, primaryKey, sqliteTable, text, uniqueIndex } from 'drizzle-orm/sqlite-core'
 import type { AgentEvent, AgentRole, ChatAction, ChatChange, ChatMode, ChatSource, ChatSchedule, ChatApproval, ChatActivity, ChatStatus, Column, DispatchPlan, ProjectSettings, Provider, RunState, RunStatus, TaskMode, TaskAttachment } from '@shared/types'
 
 export const projects = sqliteTable('projects', {
@@ -199,6 +199,12 @@ export const remoteNotifications = sqliteTable('remote_notifications', {
   createdAt: integer('created_at').notNull()
 })
 
+export const remoteTaskWatches = sqliteTable('remote_task_watches', {
+  taskId: text('task_id').notNull(),
+  deviceId: text('device_id').notNull(),
+  createdAt: integer('created_at').notNull()
+}, (table) => [primaryKey({ columns: [table.taskId, table.deviceId] }), index('remote_task_watch_device').on(table.deviceId)])
+
 export const DDL = `
 CREATE TABLE IF NOT EXISTS chat_conversations (
   id TEXT PRIMARY KEY,
@@ -300,6 +306,11 @@ CREATE TABLE IF NOT EXISTS remote_notifications (
   project_id TEXT NOT NULL, task_id TEXT NOT NULL, created_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS remote_notification_created ON remote_notifications(created_at);
+CREATE TABLE IF NOT EXISTS remote_task_watches (
+  task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE, device_id TEXT NOT NULL,
+  created_at INTEGER NOT NULL, PRIMARY KEY(task_id, device_id)
+);
+CREATE INDEX IF NOT EXISTS remote_task_watch_device ON remote_task_watches(device_id);
 CREATE TABLE IF NOT EXISTS remote_devices (
   id TEXT PRIMARY KEY,
   name TEXT NOT NULL,

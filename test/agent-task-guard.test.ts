@@ -5,7 +5,9 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { AgentResult, AgentRunOptions } from '../src/main/agents/types'
 import { WORKSPACE_TARGET, type Project, type RepoAssignment } from '../src/shared/types'
-import { initDb, getDb } from '../src/main/db'
+import { initDb, getDb, schema } from '../src/main/db'
+import { registerDevice } from '../src/main/remote/devices'
+import { setChatOrigin, clearChatOrigin } from '../src/main/remote/watches'
 import * as repo from '../src/main/repo'
 import { createAgentToolActions } from '../src/main/agentTools/actions'
 import type { BridgeSession } from '../src/main/agentTools/types'
@@ -171,6 +173,17 @@ describe('production guarded task executor and pipeline', () => {
     expect(launches[0].opts.guard).toBeDefined()
     launches[0].finish()
     await stopped(created.taskId)
+  })
+
+  it('watches create_task results only for the phone that originated the turn', async () => {
+    registerDevice({ id: 'phone', name: 'Phone', canRead: true, canControl: true })
+    const input = { title: 'Created', description: 'Work', start: false, followUp: false }
+    await dispatch(session, 'create_task', input)
+    setChatOrigin(session.messageId, 'phone')
+    try {
+      const created = await dispatch(session, 'create_task', input) as { taskId: string }
+      expect(getDb().select().from(schema.remoteTaskWatches).all()).toMatchObject([{ taskId: created.taskId, deviceId: 'phone' }])
+    } finally { clearChatOrigin(session.messageId) }
   })
 
   it('protects an idle task on agent update before a later public retry', async () => {

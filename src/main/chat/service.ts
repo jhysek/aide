@@ -13,6 +13,7 @@ import { join } from 'node:path'
 import { loadProjectContext, projectInstructions } from '../orchestration/context'
 import { prepareEffectiveContext, resolveLaunchPolicy } from '../orchestration/runContext'
 import * as repo from '../repo'
+import { clearChatOrigin, watchChatTask } from '../remote/watches'
 import { emit } from '../events'
 import { buildChatPrompt, CHAT_RESPONSE_SCHEMA, validateChatResponse, type ChatResponse } from './prompt'
 import { WORKSPACE_RULE, watchWorkspaceGit } from '../orchestration/workspace'
@@ -453,8 +454,12 @@ async function execute(project: Project, turn: ActiveTurn): Promise<void> {
     try {
       if (turn.stopping) publish(repo.endChatTurn(turn.messageId, turn.stopping === 'timeout' ? 'failed' : 'cancelled',
         turn.stopping === 'timeout' ? 'Agent turn timed out after 30 minutes.' : 'Stopped by you.'))
-      else if (response) publish(repo.completeChatTurn(turn.messageId, response.reply, response.tasks,
-        inherited.length ? (task) => copyAttachments(task.id, inherited) : undefined))
+      else if (response) {
+        const completed = repo.completeChatTurn(turn.messageId, response.reply, response.tasks,
+          inherited.length ? (task) => copyAttachments(task.id, inherited) : undefined)
+        for (const taskId of completed?.createdTaskIds ?? []) watchChatTask(turn.messageId, taskId)
+        publish(completed)
+      }
       else publish(repo.endChatTurn(turn.messageId, 'failed', String(failure instanceof Error ? failure.message : failure).slice(0, 4000)))
     } catch (error) {
       publish(repo.endChatTurn(turn.messageId, 'failed', String(error instanceof Error ? error.message : error).slice(0, 4000)))
@@ -463,6 +468,7 @@ async function execute(project: Project, turn: ActiveTurn): Promise<void> {
         const updatedConversation = repo.getChatConversation(turn.conversationId)
         if (updatedConversation) emit.chatConversationChanged(updatedConversation)
       } catch { /* best effort */ }
+      clearChatOrigin(turn.messageId)
       if (active.get(project.id) === turn) active.delete(project.id)
     }
   }

@@ -24,6 +24,10 @@ import { RemoteAccess } from '../src/main/remote/relay/connection'
 import { RemoteBridge } from '../src/main/remote/relay/bridge'
 import { UploadInbox } from '../src/main/remote/relay/uploads'
 import { PushQueue, RemotePush } from '../src/main/remote/relay/push'
+import { setChatOrigin, watchChatTask, clearChatOrigin, watchTask } from '../src/main/remote/watches'
+import { isPhoneBackgrounded, setPhoneForeground } from '../src/main/remote/presence'
+import { tasks } from '../src/main/services/tasks'
+import { chat } from '../src/main/services/chat'
 import { cleanStalePins, completePin, localRevoke, persistPin, nextEventSeq } from '../src/main/remote/relay/store'
 import { createCrypto, parsePairingQr, PairingInitiator, type CryptoSuite, type Identity } from '../src/main/remote/relay/vendor/crypto'
 import { PhoneRelayClient, type ClientOptions } from '../src/main/remote/relay/vendor/client'
@@ -335,8 +339,9 @@ describe('generic push notifications', () => {
     q.enqueue('c', 'gone'); q.stop(); await vi.advanceTimersByTimeAsync(6000); expect(send).toHaveBeenCalledTimes(2)
   })
   it('persists random hints per authorized phone and authorizes notifications.get', async () => {
-    paired(phone, [project.id]); paired(phone2, [other.id]); const c = client(), b = bridge(c), push = new RemotePush(c, URL, b); cleanup.push(() => push.stop())
+    paired(phone, [project.id]); paired(phone2, [other.id]); const c = client(), b = bridge(c), push = new RemotePush(c, URL, b, undefined, () => false); cleanup.push(() => push.stop())
     const task = repo.createTask({ projectId: project.id, title: 'Private task title', description: 'Secret description' })
+    watchTask(task.id, phone.deviceId); watchTask(task.id, phone2.deviceId)
     const reviewed = repo.updateTask(task.id, { column: 'review', runState: 'waiting' }); emit.taskChanged(reviewed); emit.taskChanged(reviewed)
     await tick()
     const records = getDb().select().from(schema.remoteNotifications).all()
@@ -348,6 +353,111 @@ describe('generic push notifications', () => {
     getDb().update(schema.remoteDevices).set({ projectIds: [] }).where(eq(schema.remoteDevices.id, phone.deviceId)).run()
     expect(await query(phone.deviceId)).toMatchObject({ error: { code: 'not_found' } })
     expect(JSON.stringify(c.requests.filter((r) => r.type === 'push_send'))).not.toContain(task.title)
+  })
+})
+
+describe('task watches, desktop activity and phone presence', () => {
+  const setup = (active: () => boolean = () => false) => {
+    paired(phone); paired(phone2)
+    const c = client(), b = bridge(c), push = new RemotePush(c, URL, b, undefined, active); cleanup.push(() => push.stop())
+    const enqueue = vi.spyOn(push.queue, 'enqueue').mockImplementation(() => {})
+    return { c, b, push, enqueue }
+  }
+  const records = () => getDb().select().from(schema.remoteNotifications).all()
+  const watches = () => getDb().select().from(schema.remoteTaskWatches).all()
+  const events = (c: FakeClient) => c.messages.filter((m) => m.message.kind === 'event' && m.message.name === 'notification')
+  const newTask = (parentId?: string) => repo.createTask({ projectId: project.id, title: 'Task', description: '', ...(parentId ? { parentId } : {}) })
+  const review = (id: string) => repo.updateTask(id, { column: 'review', runState: 'waiting' })
+  const remote = (op: string, params: Record<string, unknown>, commandId = crypto.randomId()) => dispatch({ deviceId: phone.deviceId, commandId, op, params })
+
+  it('notifies only the phone that created the task remotely; desktop tasks notify nobody', async () => {
+    const { enqueue } = setup()
+    const commandId = crypto.randomId(), params = { projectId: project.id, title: 'Remote', description: '' }
+    const created = await remote('tasks.create', params, commandId)
+    expect(await remote('tasks.create', params, commandId)).toEqual(created)
+    const task = repo.listTasks(project.id)[0]
+    review(tasks.create({ projectId: project.id, title: 'Desktop', description: '' }).id)
+    expect(records()).toEqual([])
+    review(task.id)
+    expect(records()).toMatchObject([{ deviceId: phone.deviceId, taskId: task.id, kind: 'review_requested' }])
+    expect(enqueue).toHaveBeenCalledOnce()
+  })
+  it.each([
+    ['tasks.start', {}], ['tasks.requestChanges', { comment: 'Fix' }], ['tasks.steer', { comment: 'Fix' }], ['tasks.resolveConflicts', { mode: 'agent' }]
+  ])('watches after a successful remote %s, tolerating an existing watch', async (op, extra) => {
+    setup(); const task = newTask()
+    for (let i = 0; i < 2; i++) expect(await remote(op, { projectId: project.id, taskId: task.id, ...extra })).toMatchObject({ ok: true })
+    expect(watches()).toMatchObject([{ taskId: task.id, deviceId: phone.deviceId }])
+  })
+  it('does not watch after a failed remote operation', async () => {
+    setup(); const task = newTask()
+    vi.mocked(startTask).mockImplementationOnce(() => { throw Error('boom') })
+    expect(await remote('tasks.start', { projectId: project.id, taskId: task.id })).toMatchObject({ ok: false })
+    expect(watches()).toEqual([])
+  })
+  it('lets nested subtasks inherit watchers', () => {
+    setup(); const parent = newTask(); watchTask(parent.id, phone2.deviceId)
+    const grandchild = newTask(newTask(parent.id).id)
+    review(grandchild.id)
+    expect(records()).toMatchObject([{ deviceId: phone2.deviceId, taskId: grandchild.id }])
+  })
+  it('attributes chat tasks only to the turn started by a remote chat.send', () => {
+    setup(); const remoteTask = newTask(), desktopTask = newTask()
+    setChatOrigin('remote-turn', phone.deviceId)
+    watchChatTask('remote-turn', remoteTask.id); watchChatTask('desktop-turn', desktopTask.id)
+    expect(watches()).toMatchObject([{ taskId: remoteTask.id, deviceId: phone.deviceId }])
+    clearChatOrigin('remote-turn'); watchChatTask('remote-turn', desktopTask.id)
+    expect(watches()).toHaveLength(1)
+  })
+  it('records the assistant message of a remote chat.send as the turn origin', async () => {
+    setup()
+    const send = vi.spyOn(chat, 'send').mockReturnValue({ conversationId: 'c', conversations: [], messages: [], activeMessageId: 'turn', activeConversationId: 'c' })
+    cleanup.push(() => { send.mockRestore(); clearChatOrigin('turn') })
+    expect(await remote('chat.send', { projectId: project.id, content: 'Create a task' })).toMatchObject({ ok: true })
+    const task = newTask(); watchChatTask('turn', task.id)
+    expect(watches()).toMatchObject([{ taskId: task.id, deviceId: phone.deviceId }])
+  })
+  it('notifies input_required once on the transition to needs_input', () => {
+    setup(); const task = newTask(); watchTask(task.id, phone.deviceId)
+    repo.updateTask(task.id, { runState: 'needs_input' }); repo.updateTask(task.id, { statusText: 'Question?' })
+    expect(records()).toMatchObject([{ kind: 'input_required' }])
+  })
+  it('drops transitions while the desktop user is active and never sends them later', async () => {
+    let active = true
+    const { c, enqueue } = setup(() => active); c.session(phone.deviceId)
+    const task = newTask(); watchTask(task.id, phone.deviceId); watchTask(task.id, phone2.deviceId)
+    review(task.id); await tick()
+    active = false; repo.updateTask(task.id, { statusText: 'Still waiting' }); await tick()
+    expect(records()).toEqual([]); expect(events(c)).toEqual([]); expect(enqueue).not.toHaveBeenCalled()
+  })
+  it.each([undefined, true, false])('routes by phone presence (foreground: %s) with a live session', async (foreground) => {
+    const { c, enqueue } = setup(); c.session(phone.deviceId)
+    if (foreground !== undefined) {
+      expect(await dispatch({ deviceId: phone.deviceId, op: 'notifications.presence', params: { foreground } })).toEqual({ ok: true, result: { foreground } })
+    }
+    expect(getDb().select().from(schema.remoteCommands).all()).toEqual([])
+    const task = newTask(); watchTask(task.id, phone.deviceId); review(task.id); await tick()
+    expect(events(c)).toHaveLength(foreground === false ? 0 : 1)
+    expect(enqueue).toHaveBeenCalledTimes(foreground === false ? 1 : 0)
+  })
+  it.each(['drop', 'new session', 'disconnect', 'revoke'])('forgets presence on %s', (how) => {
+    const { c, b } = setup(); c.session(phone.deviceId); setPhoneForeground(phone.deviceId, false)
+    if (how === 'drop') b.drop(phone.deviceId)
+    else if (how === 'new session') c.session(phone.deviceId)
+    else if (how === 'disconnect') c.disconnected(1006)
+    else localRevoke(phone.deviceId)
+    expect(isPhoneBackgrounded(phone.deviceId)).toBe(false)
+  })
+  it('removes watches with their task, project or revoked device', () => {
+    setup(); const task = newTask(), kept = newTask()
+    const foreign = repo.createTask({ projectId: other.id, title: 'Other', description: '' })
+    for (const id of [task.id, kept.id, foreign.id]) { watchTask(id, phone.deviceId); watchTask(id, phone2.deviceId) }
+    watchTask(task.id, phone.deviceId); expect(watches()).toHaveLength(6)
+    repo.removeTask(task.id); repo.removeProject(other.id); expect(watches()).toHaveLength(2)
+    localRevoke(phone.deviceId); expect(watches()).toMatchObject([{ taskId: kept.id, deviceId: phone2.deviceId }])
+    watchTask(kept.id, phone.deviceId); watchTask(task.id, phone2.deviceId)
+    expect(watches()).toHaveLength(1)
+    emit.taskRemoved(kept.id, project.id); expect(watches()).toEqual([])
   })
 })
 

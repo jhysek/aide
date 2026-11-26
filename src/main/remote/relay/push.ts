@@ -7,6 +7,9 @@ import { subscribe } from '../../events'
 import { activeDevices } from './store'
 import { allowsProject, lookupDevice } from '../devices'
 import { purgeNotifications } from '../notifications'
+import { taskWatchers, unwatchTask } from '../watches'
+import { isPhoneBackgrounded } from '../presence'
+import { isDesktopUserActive } from './desktopActivity'
 import type { RemoteBridge } from './bridge'
 import type { DesktopRelayClient } from './vendor/client'
 
@@ -46,7 +49,7 @@ export class RemotePush {
   private previous = new Map<string, Set<NotificationKind>>()
   private unsubscribe: () => void
   readonly queue: PushQueue
-  constructor(private client: Pick<DesktopRelayClient, 'push' | 'hasSession'>, private url: string, private bridge: RemoteBridge, rate?: PushRate) {
+  constructor(private client: Pick<DesktopRelayClient, 'push' | 'hasSession'>, private url: string, private bridge: RemoteBridge, rate?: PushRate, private userActive: () => boolean = isDesktopUserActive) {
     this.queue = new PushQueue((id, hint) => client.push(id, hint), (id) => {
       const d = lookupDevice(id)
       return !!d && d.revokedAt === null && d.pairedAt !== null && d.canRead && d.relayUrl === url
@@ -59,10 +62,11 @@ export class RemotePush {
     if (task.column === 'review' && task.runState === 'waiting') kinds.add('review_requested')
     if (task.column === 'done') kinds.add('task_completed')
     if (task.runState === 'failed') kinds.add('task_failed')
+    if (task.runState === 'needs_input') kinds.add('input_required')
     return kinds
   }
   private event(event: AideEvent): void {
-    if (event.type === 'taskRemoved') { this.previous.delete(event.payload.id); return }
+    if (event.type === 'taskRemoved') { this.previous.delete(event.payload.id); unwatchTask(event.payload.id); return }
     if (event.type !== 'taskChanged' && event.type !== 'runChanged') return
     const taskId = event.type === 'taskChanged' ? event.payload.id : event.payload.taskId
     const task = getDb().select().from(schema.tasks).where(eq(schema.tasks.id, taskId)).get()
@@ -75,11 +79,15 @@ export class RemotePush {
   }
   private notify(taskId: string, projectId: string, kind: NotificationKind): void {
     purgeNotifications()
+    // The user sees this transition on the desktop. The caller has already recorded
+    // it, so it is not sent later either.
+    if (this.userActive()) return
+    const watchers = new Set(taskWatchers(taskId))
     for (const device of activeDevices(this.url)) {
-      if (!device.canRead || !allowsProject(device, projectId)) continue
+      if (!watchers.has(device.id) || !device.canRead || !allowsProject(device, projectId)) continue
       const hint = randomBytes(16).toString('base64url')
       getDb().insert(schema.remoteNotifications).values({ hint, deviceId: device.id, kind, taskId, projectId, createdAt: Date.now() }).run()
-      if (this.client.hasSession(device.id)) void this.bridge.event(device.id, 'notification', { hint, kind, projectId, taskId })
+      if (this.client.hasSession(device.id) && !isPhoneBackgrounded(device.id)) void this.bridge.event(device.id, 'notification', { hint, kind, projectId, taskId })
         .then((sent) => { if (!sent) this.queue.enqueue(device.id, hint) }).catch(() => {})
       else this.queue.enqueue(device.id, hint)
     }

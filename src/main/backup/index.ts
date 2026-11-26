@@ -370,6 +370,7 @@ function adjustDatabase(path: string, opts: { clearDevices: boolean; fromUserDat
       if (opts.clearDevices && tableExists(db, 'remote_devices')) {
         removed = db.prepare('DELETE FROM remote_devices').run().changes
         if (tableExists(db, 'remote_notifications')) db.prepare('DELETE FROM remote_notifications').run()
+        if (tableExists(db, 'remote_task_watches')) db.prepare('DELETE FROM remote_task_watches').run()
       }
       if (opts.fromUserData && opts.fromUserData !== opts.toUserData) rewritePaths(db, opts.fromUserData, opts.toUserData)
     })()

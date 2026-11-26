@@ -10,6 +10,7 @@ import type { DesktopRelayClient } from './vendor/client'
 import { discardRemoteTerminalOutput } from '../terminal'
 import { remoteError } from '../errors'
 import { UploadInbox } from './uploads'
+import { clearPhonePresence } from '../presence'
 
 export type BridgeClient = Pick<DesktopRelayClient, 'on' | 'sendApp' | 'sendTransfer' | 'hasSession'>
 export class RemoteBridge {
@@ -76,8 +77,9 @@ export class RemoteBridge {
     } else result = JSON.parse(bytes.toString())
     if (this.allowed(to)) await this.client.sendApp(to, { kind: 'response', requestId, result } as AppMessage)
   }
-  drop(id: string): void { this.subscriptions.get(id)?.(); this.subscriptions.delete(id); discardRemoteTerminalOutput(id); this.uploads.clear(id) }
+  drop(id: string): void { clearPhonePresence(id); this.subscriptions.get(id)?.(); this.subscriptions.delete(id); discardRemoteTerminalOutput(id); this.uploads.clear(id) }
   disconnect(): void {
+    clearPhonePresence()
     discardRemoteTerminalOutput()
     this.uploads.clear()
     for (const id of this.subscriptions.keys()) this.drop(id)

@@ -6,6 +6,7 @@ import { tasks, assertTaskInProject, createGuardedTask, executeGuardedTask, upda
 import { isGuardedTaskRunning, isRunning } from '../orchestration/pipeline'
 import { withTaskLock } from '../services/taskLock'
 import { operationContext } from '../services/operationContext'
+import { watchChatTask } from '../remote/watches'
 import { resolveRepo, assertRepoFile } from '../services/repos'
 import { projectPath } from '../git/paths'
 import { createSchedule, enqueueFollowUp, enqueueTaskFollowUp, listSchedules, pauseSchedule, removeSchedule } from '../chat/schedules'
@@ -144,7 +145,7 @@ export function createAgentToolActions(deps: AgentActionDependencies): AgentTool
           authorize()
           const { task, started } = await createGuardedTask(
             { projectId: session.projectId, title: a.title, description: a.description, mode: a.mode },
-            a.start, authorize, (task) => { ids.taskId = task.id },
+            a.start, authorize, (task) => { ids.taskId = task.id; watchChatTask(session.messageId, task.id) },
             { attachments: deps.inheritedAttachments?.() ?? [], warn: deps.warn }
           )
           const result = started ? followUp(task.id, a, started) : { taskId: task.id, runState: task.runState }
