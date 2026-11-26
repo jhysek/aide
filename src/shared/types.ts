@@ -608,7 +608,7 @@ export interface ProviderUsage {
   weekly: UsageWindow | null
   plan?: string
   message?: string
-  source?: 'api' | 'session-log'
+  source?: 'api' | 'session-log' | 'stream'
   fetchedAt: number
   /** Label of the active added account (Settings → Subscriptions); absent for the default login. */
   accountLabel?: string

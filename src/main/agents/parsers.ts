@@ -58,6 +58,7 @@ export interface ClaudeParseState {
   structured: unknown
   isError: boolean
   rateLimited?: boolean
+  onRateLimit?: (info: unknown) => void
   seenToolIds?: Set<string>
   seenResultIds?: Set<string>
 }
@@ -90,6 +91,7 @@ export function parseClaudeLine(obj: any, state: ClaudeParseState): AgentEvent[]
       break
     case 'rate_limit_event':
       if (obj.rate_limit_info?.status === 'rejected') state.rateLimited = true
+      if (obj.rate_limit_info !== undefined) state.onRateLimit?.(obj.rate_limit_info)
       break
     case 'result': {
       state.finalText = typeof obj.result === 'string' ? obj.result : ''

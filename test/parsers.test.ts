@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { parseClaudeLine, parseCodexLine, parseCursorLine, parseGeminiLine, summarizeToolInput, unwrapShell, type ClaudeParseState, type CodexParseState, type GeminiParseState, type CursorParseState } from '../src/main/agents/parsers'
 import type { AgentEvent } from '../src/shared/types'
 
@@ -140,12 +140,17 @@ describe('unwrapShell', () => {
 })
 
 describe('rate_limit_event', () => {
-  it('flags rejected status only', () => {
-    const s: ClaudeParseState = { sessionId: null, finalText: '', structured: null, isError: false }
-    parseClaudeLine({ type: 'rate_limit_event', rate_limit_info: { status: 'allowed' } }, s)
+  it('flags rejected status only and forwards rate_limit_info', () => {
+    const onRateLimit = vi.fn()
+    const s: ClaudeParseState = { sessionId: null, finalText: '', structured: null, isError: false, onRateLimit }
+    const allowed = { status: 'allowed', rateLimitType: 'five_hour', utilization: 0.25, resetsAt: 1794794400 }
+    const rejected = { status: 'rejected', rateLimitType: 'seven_day', resetsAt: 1795363200 }
+    parseClaudeLine({ type: 'rate_limit_event', rate_limit_info: allowed }, s)
     expect(s.rateLimited).toBeFalsy()
-    parseClaudeLine({ type: 'rate_limit_event', rate_limit_info: { status: 'rejected' } }, s)
+    parseClaudeLine({ type: 'rate_limit_event', rate_limit_info: rejected }, s)
     expect(s.rateLimited).toBe(true)
+    expect(onRateLimit).toHaveBeenNthCalledWith(1, allowed)
+    expect(onRateLimit).toHaveBeenNthCalledWith(2, rejected)
   })
 })
 

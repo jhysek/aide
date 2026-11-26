@@ -7,7 +7,8 @@ import { CLAUDE_DENY_RULES } from '@shared/irreversible'
 import { PROJECT_TOOLS_SERVER } from '@shared/projectTools'
 import { requireRuntimeGuardCompatibility } from '../agentGuard/compatibility'
 import { claudeMcpConfig } from '../mcp/config'
-import { accountEnv } from '../subscriptions/store'
+import { accountEnv, accountExists, activeAccountId } from '../subscriptions/store'
+import { recordClaudeRateLimitEvent } from '../usage'
 import { refineErrorMessage } from './diagnostics'
 import { parseClaudeLine, type ClaudeParseState } from './parsers'
 import { spawnLines } from './process'
@@ -111,6 +112,14 @@ function claudeGuardSettings(guard: AgentGuardSpec): { file: string; cleanup: ()
   }
 }
 
+function launchAccountId(): string | undefined {
+  try {
+    return activeAccountId?.('claude')
+  } catch {
+    return undefined
+  }
+}
+
 /** Runs Claude Code headless. Uses the user's Claude subscription login (no API key). */
 export const claudeAdapter: AgentAdapter = {
   provider: 'claude',
@@ -131,7 +140,15 @@ export const claudeAdapter: AgentAdapter = {
     }
 
     let proc: ReturnType<typeof spawnLines>
-    const state: ClaudeParseState = { sessionId: null, finalText: '', structured: null, isError: false }
+    // Pinned now, like accountEnv below: switching accounts mid-run must not move this run's rate limits.
+    const accountKey = opts.accountId && accountExists(opts.accountId, 'claude') ? opts.accountId : launchAccountId()
+    const state: ClaudeParseState = {
+      sessionId: null,
+      finalText: '',
+      structured: null,
+      isError: false,
+      onRateLimit: (info) => recordClaudeRateLimitEvent(info, accountKey)
+    }
     let stderr = ''
     try {
       const args = ['-p', '--output-format', 'stream-json', '--verbose', '--model', opts.model]

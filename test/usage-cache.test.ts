@@ -8,15 +8,16 @@ vi.mock('node:fs/promises', async (original) => ({
     : JSON.stringify({ tokens: { access_token: 'test' } }))
 }))
 
-import { getSubscriptionUsage } from '../src/main/usage'
+import { getSubscriptionUsage, resetClaudeUsageState } from '../src/main/usage'
 
 afterEach(() => {
+  resetClaudeUsageState()
   vi.restoreAllMocks()
   vi.unstubAllGlobals()
 })
 
 describe('subscription usage cache', () => {
-  it('limits remote forced refreshes while preserving the normal TTL and local force', async () => {
+  it('limits remote forced refreshes while preserving the normal TTL and Claude 60s OAuth gap', async () => {
     let now = 100_000
     vi.spyOn(Date, 'now').mockImplementation(() => now)
     const fetchMock = vi.fn(async (url: string) => ({
@@ -26,22 +27,28 @@ describe('subscription usage cache', () => {
         : { rate_limit: { primary_window: { used_percent: 50 } } }
     }))
     vi.stubGlobal('fetch', fetchMock)
+    const count = (needle: string) => fetchMock.mock.calls.filter(([url]) => String(url).includes(needle)).length
 
     const first = await getSubscriptionUsage()
-    expect(fetchMock).toHaveBeenCalledTimes(2)
+    expect(count('anthropic')).toBe(1)
+    expect(count('chatgpt')).toBe(1)
     now += 29_999
     expect(await getSubscriptionUsage({ force: true, minAge: 30_000 })).toBe(first)
     expect(fetchMock).toHaveBeenCalledTimes(2)
     now += 1
     const refreshed = await getSubscriptionUsage({ force: true, minAge: 30_000 })
     expect(refreshed).not.toBe(first)
-    expect(fetchMock).toHaveBeenCalledTimes(4)
+    // Codex refreshes after 30s minAge, while Claude enforces its 60s per-account OAuth gap.
+    expect(count('chatgpt')).toBe(2)
+    expect(count('anthropic')).toBe(1)
     now += 59_999
     expect(await getSubscriptionUsage()).toBe(refreshed)
     now += 1
     await getSubscriptionUsage()
-    expect(fetchMock).toHaveBeenCalledTimes(6)
+    expect(count('chatgpt')).toBe(3)
+    expect(count('anthropic')).toBe(2)
     await getSubscriptionUsage({ force: true })
-    expect(fetchMock).toHaveBeenCalledTimes(8)
+    expect(count('chatgpt')).toBe(4)
+    expect(count('anthropic')).toBe(2)
   })
 })

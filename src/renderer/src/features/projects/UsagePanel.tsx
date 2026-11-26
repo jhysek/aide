@@ -93,8 +93,10 @@ function Provider({ name, u }: { name: string; u: ProviderUsage }) {
         <span className="font-medium text-fg">{name}</span>
         {u.plan && <span className="truncate text-faint">{u.plan}</span>}
         {u.accountLabel && <span className="truncate text-faint" title="Active account (Settings → Subscriptions)">· {u.accountLabel}</span>}
-        {u.status === 'ok' && u.source === 'session-log' && (
-          <span className="ml-auto shrink-0 text-[9px] text-faint">from last session</span>
+        {u.status === 'ok' && (u.source === 'session-log' || u.source === 'stream') && (
+          <span className="ml-auto shrink-0 text-[9px] text-faint">
+            {u.source === 'stream' ? 'from session' : 'from last session'}
+          </span>
         )}
       </div>
       {u.status === 'ok' ? (

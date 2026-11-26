@@ -1,9 +1,10 @@
 import { execFile } from 'node:child_process'
-import { existsSync } from 'node:fs'
-import { open, readdir, readFile, stat } from 'node:fs/promises'
-import { join } from 'node:path'
+import { existsSync, readFileSync } from 'node:fs'
+import { mkdir, open, readdir, readFile, stat, writeFile } from 'node:fs/promises'
+import { dirname, join } from 'node:path'
 import type { ProviderUsage, SubscriptionUsage, UsageWindow } from '@shared/types'
 import type { SubscriptionProvider } from '@shared/subscriptions'
+import { parseCliVersion } from './agentGuard/compatibility'
 import { agentEnv } from './env'
 import { claudeCredentials, codexHome } from './subscriptions/credentials'
 import { accountConfigDir, activeAccountId, activeAccountLabel } from './subscriptions/store'
@@ -116,7 +117,46 @@ export function claudeTokenState(creds: Record<string, unknown> | null | undefin
 }
 
 const STALE_HINT = 'Usage updates after your next Claude run'
+const CLAUDE_MIN_GAP_MS = 60_000
+const CLAUDE_RETRY_BASE_MS = 60_000
+const CLAUDE_RETRY_MAX_MS = 15 * 60_000
+const CLAUDE_TRANSIENT_BACKOFF_MS = 30_000
+const CLAUDE_CACHE_FILENAME = 'claude-usage-cache.json'
+
+// The OAuth usage endpoint rate-limits clients other than Claude Code much more aggressively.
+const CLAUDE_FALLBACK_VERSION = '2.1.0'
+let claudeUserAgentMemo: Promise<string> | null = null
+
+function claudeUserAgent(): Promise<string> {
+  return (claudeUserAgentMemo ??= new Promise<string>((resolve, reject) =>
+    execFile('claude', ['--version'], { env: agentEnv(), timeout: 3_000 }, (err, stdout) => (err ? reject(err) : resolve(String(stdout))))
+  )
+    .then((out) => parseCliVersion('claude', out))
+    .catch(() => null)
+    .then((version) => `claude-code/${version ?? CLAUDE_FALLBACK_VERSION}`))
+}
+
+/** Seeds the memoised User-Agent (for tests); pass `undefined` to detect it again. */
+export function setClaudeUserAgentForTests(ua: string | undefined): void {
+  claudeUserAgentMemo = ua === undefined ? null : Promise.resolve(ua)
+}
+
+type BackoffState = {
+  nextAllowedAt: number
+  consecutive429: number
+  reason: 'rate-limit' | 'error'
+}
+
 const lastGoodClaude = new Map<string, ProviderUsage>()
+const claudePassive = new Map<string, ProviderUsage>()
+const claudeBackoff = new Map<string, BackoffState>()
+const claudeLastCallAt = new Map<string, number>()
+
+let cacheDirOverride: string | null | undefined = undefined
+let claudeCacheLoaded = false
+let claudeCacheLoading: Promise<void> | null = null
+let claudeSaveTimer: ReturnType<typeof setTimeout> | null = null
+let claudeSaveDirty = false
 
 function claudeAccountKey(): string {
   try {
@@ -126,41 +166,411 @@ function claudeAccountKey(): string {
   }
 }
 
+const refreshWindow = (w: UsageWindow | null, now: number): UsageWindow | null =>
+  w && w.resetsAt !== null && w.resetsAt <= now ? { ...w, usedPercent: 0, resetsAt: null } : w
+
+function formatAge(ageMs: number): string {
+  const mins = Math.floor(Math.max(0, ageMs) / 60_000)
+  if (mins < 1) return '<1 min ago'
+  if (mins < 60) return `${mins} min ago`
+  const hrs = Math.floor(mins / 60)
+  if (hrs < 24) return `${hrs} hr ago`
+  return `${Math.floor(hrs / 24)}d ago`
+}
+
+/** Parses HTTP Retry-After (seconds or HTTP-date); returns null when missing, <= 0, or invalid. */
+export function parseRetryAfter(header: string | null | undefined, now = Date.now()): number | null {
+  if (typeof header !== 'string') return null
+  const trimmed = header.trim()
+  if (!trimmed) return null
+  if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
+    const secs = Number(trimmed)
+    return Number.isFinite(secs) && secs > 0 ? Math.round(secs * 1000) : null
+  }
+  const ts = Date.parse(trimmed)
+  if (!Number.isFinite(ts)) return null
+  const diff = ts - now
+  return diff > 0 ? diff : null
+}
+
+function sanitizeWindow(v: unknown): UsageWindow | null {
+  const o = obj(v)
+  const used = o && num(o.usedPercent)
+  if (!o || used === null) return null
+  const resetsAt = o.resetsAt === null || o.resetsAt === undefined ? null : num(o.resetsAt)
+  return { usedPercent: clamp(used), resetsAt }
+}
+
+function sanitizeUsageForCache(u: ProviderUsage, source: 'api' | 'stream'): ProviderUsage {
+  return {
+    provider: 'claude',
+    status: 'ok',
+    fiveHour: sanitizeWindow(u.fiveHour),
+    weekly: sanitizeWindow(u.weekly),
+    ...(typeof u.plan === 'string' && u.plan ? { plan: u.plan } : {}),
+    source,
+    fetchedAt: u.fetchedAt,
+    ...(typeof u.accountLabel === 'string' && u.accountLabel ? { accountLabel: u.accountLabel } : {})
+  }
+}
+
+function parseCachedUsage(v: unknown, source: 'api' | 'stream'): ProviderUsage | null {
+  const o = obj(v)
+  const fetchedAt = o && num(o.fetchedAt)
+  if (!o || fetchedAt === null) return null
+  const fiveHour = sanitizeWindow(o.fiveHour)
+  const weekly = sanitizeWindow(o.weekly)
+  if (!fiveHour && !weekly) return null
+  return {
+    provider: 'claude',
+    status: 'ok',
+    fiveHour,
+    weekly,
+    ...(typeof o.plan === 'string' && o.plan ? { plan: o.plan } : {}),
+    source,
+    fetchedAt,
+    ...(typeof o.accountLabel === 'string' && o.accountLabel ? { accountLabel: o.accountLabel } : {})
+  }
+}
+
+async function resolveClaudeCacheFile(): Promise<string | null> {
+  if (cacheDirOverride !== undefined) {
+    return cacheDirOverride ? join(cacheDirOverride, CLAUDE_CACHE_FILENAME) : null
+  }
+  try {
+    const mod = await import('electron')
+    const dir = mod?.app?.getPath?.('userData')
+    return typeof dir === 'string' && dir ? join(dir, CLAUDE_CACHE_FILENAME) : null
+  } catch {
+    return null
+  }
+}
+
+async function ensureClaudeCacheLoaded(): Promise<void> {
+  if (claudeCacheLoaded) return
+  if (claudeCacheLoading) return claudeCacheLoading
+  claudeCacheLoading = (async () => {
+    try {
+      const file = await resolveClaudeCacheFile()
+      if (!file || !existsSync(file)) return
+      const parsed = obj(JSON.parse(readFileSync(file, 'utf8')))
+      const accounts = obj(parsed?.accounts)
+      if (!accounts) return
+      for (const [k, raw] of Object.entries(accounts)) {
+        const entry = obj(raw)
+        if (!entry) continue
+        const api = parseCachedUsage(entry.api, 'api')
+        if (api) {
+          const cur = lastGoodClaude.get(k)
+          if (!cur || api.fetchedAt > cur.fetchedAt) lastGoodClaude.set(k, api)
+        }
+        const passive = parseCachedUsage(entry.passive, 'stream')
+        if (passive) {
+          const cur = claudePassive.get(k)
+          if (!cur) claudePassive.set(k, passive)
+          else if (passive.fetchedAt > cur.fetchedAt) {
+            claudePassive.set(k, {
+              ...passive,
+              fiveHour: passive.fiveHour ?? cur.fiveHour,
+              weekly: passive.weekly ?? cur.weekly
+            })
+          } else {
+            claudePassive.set(k, {
+              ...cur,
+              fiveHour: cur.fiveHour ?? passive.fiveHour,
+              weekly: cur.weekly ?? passive.weekly
+            })
+          }
+        }
+      }
+    } catch {
+      /* corrupt or unreadable cache never breaks usage reading */
+    } finally {
+      claudeCacheLoaded = true
+      claudeCacheLoading = null
+    }
+  })()
+  return claudeCacheLoading
+}
+
+/** Persists any pending Claude usage cache updates immediately (used by debounce timer and tests). */
+export async function flushClaudeUsageCache(): Promise<void> {
+  if (claudeSaveTimer) {
+    clearTimeout(claudeSaveTimer)
+    claudeSaveTimer = null
+  }
+  if (!claudeSaveDirty) return
+  claudeSaveDirty = false
+  try {
+    await ensureClaudeCacheLoaded()
+    const file = await resolveClaudeCacheFile()
+    if (!file) return
+    const accounts: Record<string, { api?: ProviderUsage; passive?: ProviderUsage }> = {}
+    for (const [k, v] of lastGoodClaude) {
+      accounts[k] = { ...accounts[k], api: sanitizeUsageForCache(v, 'api') }
+    }
+    for (const [k, v] of claudePassive) {
+      accounts[k] = { ...accounts[k], passive: sanitizeUsageForCache(v, 'stream') }
+    }
+    await mkdir(dirname(file), { recursive: true })
+    await writeFile(file, JSON.stringify({ version: 1, accounts }), 'utf8')
+  } catch {
+    /* ignore cache write errors */
+  }
+}
+
+function scheduleSaveClaudeCache(): void {
+  claudeSaveDirty = true
+  if (claudeSaveTimer) return
+  claudeSaveTimer = setTimeout(() => {
+    claudeSaveTimer = null
+    void flushClaudeUsageCache()
+  }, 250)
+  claudeSaveTimer.unref?.()
+}
+
+/** Overrides the Claude usage cache directory (for tests); pass `undefined` to restore Electron userData lookup. */
+export function configureUsageCache(dir: string | null | undefined): void {
+  cacheDirOverride = dir
+  claudeCacheLoaded = false
+  claudeCacheLoading = null
+}
+
+/** Clears all in-memory Claude backoff, rate-limit, and usage cache state (for tests). */
+export function resetClaudeUsageState(): void {
+  if (claudeSaveTimer) {
+    clearTimeout(claudeSaveTimer)
+    claudeSaveTimer = null
+  }
+  claudeSaveDirty = false
+  claudeCacheLoaded = false
+  claudeCacheLoading = null
+  lastGoodClaude.clear()
+  claudePassive.clear()
+  claudeBackoff.clear()
+  claudeLastCallAt.clear()
+  invalidateUsageCache()
+}
+
+const toPercent = (u: number): number => Math.round(clamp(u <= 1 ? u * 100 : u) * 100) / 100
+
+/**
+ * Records a `rate_limit_event.rate_limit_info` payload emitted by Claude Code `stream-json`
+ * into the per-account passive snapshot.
+ */
+export function recordClaudeRateLimitEvent(info: unknown, accountKey?: string, now = Date.now()): void {
+  const o = obj(info)
+  if (!o) return
+  const key = accountKey || claudeAccountKey()
+
+  type Update = { target: 'fiveHour' | 'weekly'; utilization: number | null; resetsAt: number | null; rejected: boolean }
+  const updates: Update[] = []
+  const parseReset = (v: unknown): number | null => {
+    const s = num(v)
+    return s !== null ? s * 1000 : null
+  }
+
+  const uw = obj(o.unifiedWindows)
+  if (uw) {
+    for (const [src, target] of [['five_hour', 'fiveHour'], ['seven_day', 'weekly']] as const) {
+      const w = obj(uw[src])
+      if (!w) continue
+      updates.push({
+        target,
+        utilization: num(w.utilization),
+        resetsAt: parseReset(w.resetsAt ?? o.resetsAt),
+        rejected: (w.status ?? o.status) === 'rejected'
+      })
+    }
+  }
+
+  const topTarget = o.rateLimitType === 'five_hour' ? 'fiveHour' : o.rateLimitType === 'seven_day' ? 'weekly' : null
+  if (topTarget) {
+    updates.push({
+      target: topTarget,
+      utilization: num(o.utilization),
+      resetsAt: parseReset(o.resetsAt),
+      rejected: o.status === 'rejected'
+    })
+  }
+
+  if (!updates.length) return
+
+  const prev = claudePassive.get(key)
+  // Windows this event omits are carried forward, unless a newer API reading supersedes them. API windows are
+  // not copied here: freshestClaudeSnapshot fills them in at read time, so they still expire.
+  const api = lastGoodClaude.get(key)
+  const newerApi = api && prev && api.fetchedAt > prev.fetchedAt ? api : null
+  let fiveHour = newerApi?.fiveHour ? null : refreshWindow(prev?.fiveHour ?? null, now)
+  let weekly = newerApi?.weekly ? null : refreshWindow(prev?.weekly ?? null, now)
+  let changed = false
+
+  for (const u of updates) {
+    // For a window this event updates, a newer API reading supplies any value the event leaves out.
+    const cur = (u.target === 'fiveHour' ? fiveHour : weekly) ?? refreshWindow(newerApi?.[u.target] ?? null, now)
+    let usedPercent: number | null = null
+    if (u.utilization !== null) usedPercent = toPercent(u.utilization)
+    else if (u.rejected) usedPercent = 100
+    else if (cur) usedPercent = cur.usedPercent
+    if (usedPercent === null) continue
+
+    const nextResetsAt = u.resetsAt !== null ? u.resetsAt : (cur?.resetsAt ?? null)
+    const nextWin: UsageWindow =
+      nextResetsAt !== null && nextResetsAt <= now
+        ? { usedPercent: 0, resetsAt: null }
+        : { usedPercent, resetsAt: nextResetsAt }
+    if (u.target === 'fiveHour') fiveHour = nextWin
+    else weekly = nextWin
+    changed = true
+  }
+
+  if (!changed) return
+
+  claudePassive.set(key, {
+    provider: 'claude',
+    status: 'ok',
+    fiveHour,
+    weekly,
+    source: 'stream',
+    fetchedAt: now
+  })
+  scheduleSaveClaudeCache()
+  patchCachedClaudeUsage(key, now)
+}
+
+/** Shows a stream reading without waiting for the TTL, and without refetching the other providers. */
+function patchCachedClaudeUsage(key: string, now: number): void {
+  if (!cache || key !== claudeAccountKey()) return
+  const cached = cache.value.claude
+  if (cached.status !== 'ok' && cached.status !== 'unavailable') return
+  cache.value = { ...cache.value, claude: claudeFallback(cached, key, cached.plan, now, 'fresh') }
+}
+
+/** The newer of the API and stream snapshots, with a window it lacks filled from the other unless expired. */
+function freshestClaudeSnapshot(key: string, now: number): ProviderUsage | null {
+  const api = lastGoodClaude.get(key)
+  const passive = claudePassive.get(key)
+  if (!api) return passive ?? null
+  if (!passive) return api
+  const [newer, older] = passive.fetchedAt >= api.fetchedAt ? [passive, api] : [api, passive]
+  const unexpired = (w: UsageWindow | null) => (w && (w.resetsAt === null || w.resetsAt > now) ? w : null)
+  return {
+    ...newer,
+    fiveHour: newer.fiveHour ?? unexpired(older.fiveHour),
+    weekly: newer.weekly ?? unexpired(older.weekly)
+  }
+}
+
+function claudeFallback(
+  out: ProviderUsage,
+  key: string,
+  plan: string | undefined,
+  now: number,
+  reason: 'rate-limit' | 'error' | 'fresh' | 'stale',
+  retryAt?: number
+): ProviderUsage {
+  const freshest = freshestClaudeSnapshot(key, now)
+  if (freshest) {
+    const age = now - freshest.fetchedAt
+    const message =
+      reason === 'stale'
+        ? STALE_HINT
+        : reason === 'rate-limit'
+          ? `Rate limited by Anthropic, showing data from ${formatAge(age)}`
+          : reason === 'error' || age >= CLAUDE_MIN_GAP_MS
+            ? `Updated ${formatAge(age)}`
+            : undefined
+    const resolvedPlan = plan ?? freshest.plan
+    return {
+      ...freshest,
+      provider: 'claude',
+      status: 'ok',
+      fiveHour: refreshWindow(freshest.fiveHour, now),
+      weekly: refreshWindow(freshest.weekly, now),
+      ...(resolvedPlan ? { plan: resolvedPlan } : {}),
+      ...(out.accountLabel ? { accountLabel: out.accountLabel } : {}),
+      ...(message ? { message } : {})
+    }
+  }
+  if (reason === 'stale') return { ...out, status: 'unavailable', plan, message: STALE_HINT }
+  const secs = Math.max(1, Math.ceil(((retryAt ?? now + CLAUDE_RETRY_BASE_MS) - now) / 1000))
+  const message =
+    reason === 'rate-limit'
+      ? `Usage temporarily rate-limited by Anthropic, retrying in ${secs}s`
+      : `Usage temporarily unavailable, retrying in ${secs}s`
+  return { ...out, status: 'unavailable', plan, message }
+}
+
 async function fetchClaude(): Promise<ProviderUsage> {
+  await ensureClaudeCacheLoaded()
+  const now = Date.now()
   const out = base('claude')
   const { creds } = await claudeCredentials(activeDir('claude'))
   const plan = creds && typeof creds.subscriptionType === 'string' ? creds.subscriptionType : undefined
   const key = claudeAccountKey()
   // Never renew the token ourselves: that would rotate the refresh token and break the CLI's login.
-  const stale = (): ProviderUsage => {
-    const last = lastGoodClaude.get(key)
-    return last ? { ...last, message: STALE_HINT } : { ...out, status: 'unavailable', plan, message: STALE_HINT }
-  }
-  const state = claudeTokenState(creds)
+  const state = claudeTokenState(creds, now)
   if (state === 'missing') return { ...out, message: `Not logged in — log in in ${LOGIN_HINT}` }
   if (state === 'expired') return { ...out, message: `Login expired — log in again in ${LOGIN_HINT}` }
-  if (state === 'stale') return stale()
+  if (state === 'stale') return claudeFallback(out, key, plan, now, 'stale')
+
+  const backoff = claudeBackoff.get(key)
+  if (backoff && now < backoff.nextAllowedAt) {
+    return claudeFallback(out, key, plan, now, backoff.reason, backoff.nextAllowedAt)
+  }
+
+  const passive = claudePassive.get(key)
+  const lastApi = lastGoodClaude.get(key)
+  if (passive && now - passive.fetchedAt < CLAUDE_MIN_GAP_MS && (!lastApi || passive.fetchedAt >= lastApi.fetchedAt)) {
+    return claudeFallback(out, key, plan, now, 'fresh')
+  }
+
+  const lastCallAt = claudeLastCallAt.get(key)
+  if (lastCallAt !== undefined && now - lastCallAt < CLAUDE_MIN_GAP_MS) {
+    return claudeFallback(out, key, plan, now, 'fresh')
+  }
+
   const refreshable = typeof creds!.refreshToken === 'string' && creds!.refreshToken.length > 0
   try {
+    const userAgent = await claudeUserAgent()
     const res = await fetch('https://api.anthropic.com/api/oauth/usage', {
       headers: {
         Authorization: `Bearer ${creds!.accessToken}`,
         'anthropic-beta': 'oauth-2025-04-20',
         'Content-Type': 'application/json',
-        'User-Agent': 'aide'
+        'User-Agent': userAgent
       },
       signal: AbortSignal.timeout(8000)
     })
     if (res.status === 401 || res.status === 403) {
-      return refreshable ? stale() : { ...out, message: `Login expired — log in again in ${LOGIN_HINT}` }
+      return refreshable ? claudeFallback(out, key, plan, now, 'stale') : { ...out, message: `Login expired — log in again in ${LOGIN_HINT}` }
+    }
+    if (res.status === 429) {
+      const consecutive429 = (backoff?.consecutive429 ?? 0) + 1
+      const retryAfterMs = parseRetryAfter(res.headers?.get?.('retry-after'), now)
+      const delayMs = retryAfterMs ?? Math.min(CLAUDE_RETRY_BASE_MS * 2 ** (consecutive429 - 1), CLAUDE_RETRY_MAX_MS)
+      const nextAllowedAt = now + delayMs
+      claudeLastCallAt.set(key, now)
+      claudeBackoff.set(key, { nextAllowedAt, consecutive429, reason: 'rate-limit' })
+      return claudeFallback(out, key, plan, now, 'rate-limit', nextAllowedAt)
+    }
+    if (res.status >= 500) {
+      const nextAllowedAt = now + CLAUDE_TRANSIENT_BACKOFF_MS
+      claudeBackoff.set(key, { nextAllowedAt, consecutive429: backoff?.consecutive429 ?? 0, reason: 'error' })
+      return claudeFallback(out, key, plan, now, 'error', nextAllowedAt)
     }
     if (!res.ok) return { ...out, status: 'error', message: `HTTP ${res.status}` }
     const w = normalizeClaudeUsage(await res.json())
-    const result: ProviderUsage = { ...out, status: 'ok', ...w, plan, source: 'api' }
+    const result: ProviderUsage = { ...out, status: 'ok', ...w, plan, source: 'api', fetchedAt: now }
+    claudeLastCallAt.set(key, now)
+    claudeBackoff.delete(key)
     lastGoodClaude.set(key, result)
+    scheduleSaveClaudeCache()
     return result
-  } catch (e) {
-    return { ...out, status: 'error', message: e instanceof Error && e.name === 'TimeoutError' ? 'Timed out' : 'Request failed' }
+  } catch {
+    const nextAllowedAt = now + CLAUDE_TRANSIENT_BACKOFF_MS
+    claudeBackoff.set(key, { nextAllowedAt, consecutive429: backoff?.consecutive429 ?? 0, reason: 'error' })
+    return claudeFallback(out, key, plan, now, 'error', nextAllowedAt)
   }
 }
 
