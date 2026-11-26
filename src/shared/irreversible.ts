@@ -25,6 +25,45 @@ const REMOTE = ['ssh', 'scp', 'sftp', 'rsync']
 const CLOUD = ['aws', 'gcloud', 'az', 'doctl', 'hcloud', 'heroku']
 const DB = ['psql', 'mysql', 'mariadb', 'sqlite3', 'mongosh', 'mongo', 'redis-cli', 'sqlcmd']
 const INTERPRETERS = /^(node|nodejs|python[\d.]*|ruby|perl|php|lua|deno|bun)$/
+type PmName = 'npm' | 'npx' | 'pnpm' | 'yarn'
+interface PmOptionSpec {
+  flags: readonly string[]
+  safeFlags: readonly string[]
+  dirOptions: readonly string[]
+  valueOptions: readonly string[]
+  enumValues?: Readonly<Record<string, readonly string[]>>
+}
+const NPM_LOGLEVELS = ['silent', 'error', 'warn', 'notice', 'http', 'info', 'verbose', 'silly'] as const
+const PNPM_LOGLEVELS = ['debug', 'info', 'warn', 'error', 'silent', 'notice', 'http', 'timing', 'verbose', 'silly'] as const
+const PNPM_REPORTERS = ['default', 'append-only', 'ndjson', 'silent'] as const
+const NPM_PM_OPTIONS: PmOptionSpec = {
+  flags: ['-s', '--silent', '-q', '--quiet', '--if-present', '--workspaces', '--include-workspace-root', '--offline', '--prefer-offline', '--ignore-scripts'],
+  safeFlags: ['-s', '--silent', '-q', '--quiet', '--offline', '--prefer-offline', '--ignore-scripts'],
+  dirOptions: ['-C', '--prefix'],
+  valueOptions: ['-C', '--prefix', '--loglevel', '-w', '--workspace'],
+  enumValues: { '--loglevel': NPM_LOGLEVELS }
+}
+const PM_OPTIONS: Record<PmName, PmOptionSpec> = {
+  npm: NPM_PM_OPTIONS,
+  npx: NPM_PM_OPTIONS,
+  pnpm: {
+    flags: ['-s', '--silent', '-q', '--quiet', '--if-present', '-r', '--recursive', '-w', '--workspace-root',
+      '--include-workspace-root', '--stream', '--parallel', '--aggregate-output', '--no-bail', '--sequential',
+      '--frozen-lockfile', '--offline', '--prefer-offline', '--ignore-scripts'],
+    safeFlags: ['-s', '--silent', '-q', '--quiet', '--frozen-lockfile', '--offline', '--prefer-offline', '--ignore-scripts'],
+    dirOptions: ['-C', '--dir', '--prefix'],
+    valueOptions: ['-C', '--dir', '--prefix', '--reporter', '--loglevel', '--filter', '-F'],
+    enumValues: { '--reporter': PNPM_REPORTERS, '--loglevel': PNPM_LOGLEVELS }
+  },
+  yarn: {
+    flags: ['-s', '--silent', '--frozen-lockfile', '--offline', '--prefer-offline', '--ignore-scripts'],
+    safeFlags: ['-s', '--silent', '--frozen-lockfile', '--offline', '--prefer-offline', '--ignore-scripts'],
+    dirOptions: ['--cwd'],
+    valueOptions: ['--cwd']
+  }
+}
+// Shorthand scripts on pnpm/yarn can fall back to node_modules/.bin or $PATH if missing from package.json.
+const PM_SAFE_SHORTHAND = ['test', 't', 'build', 'lint', 'typecheck', 'check', 'dev', 'start', 'stop', 'restart']
 
 // Coarse native rules supplement the hook; they do not replace syntax/path checks.
 export const CLAUDE_DENY_RULES: readonly string[] = Object.freeze([
@@ -151,7 +190,8 @@ function unwrap(words: string[]): string[] {
     if (words[i] === '--') i++
   }
   while (/^[A-Za-z_][A-Za-z0-9_]*=/.test(words[i] ?? '')) {
-    if (/^(PATH|[A-Z_]*PATH|GIT_[A-Z_]+|BASH_ENV|ENV|SHELLOPTS|BASHOPTS|NODE_OPTIONS|LD_[A-Z_]+|DYLD_[A-Z_]+|PERL[A-Z_]*|RUBY[A-Z_]*)=/.test(words[i])) {
+    if (/^(PATH|[A-Z_]*PATH|GIT_[A-Z_]+|BASH_ENV|ENV|SHELLOPTS|BASHOPTS|NODE_OPTIONS|LD_[A-Z_]+|DYLD_[A-Z_]+|PERL[A-Z_]*|RUBY[A-Z_]*)=/.test(words[i]) ||
+        /^(?:npm_config_|pnpm_|yarn_)/i.test(words[i])) {
       throw Error('Execution-changing environment prefix')
     }
     i++
@@ -240,14 +280,96 @@ function inspect(words: string[], cwd: string, ctx: GuardContext, paths: Command
     for (const arg of rest) if (arg.startsWith('/') || arg.startsWith('./') || arg.startsWith('../')) add(arg, 'read')
     return initialCwd
   }
-  if (['npm', 'pnpm', 'yarn', 'npx'].includes(name)) {
-    if (has('publish', 'unpublish', 'deploy', 'release', 'remove', 'uninstall') || has('-g', '--global')) throw Error('Package publication or global/system mutation')
-    if (name === 'npx' || args[0] === 'exec' || args[0] === 'dlx') {
-      const nested = name === 'npx' ? args : args.slice(1)
-      return inspect(nested, cwd, ctx, paths)
+  // Any package.json script may run via explicit `npm run` / `pnpm run`. Bodies are not inspected (this guard
+  // is lexical), so they rely on the process sandbox; shorthand commands that can fall back to binaries on PATH or
+  // node_modules/.bin are restricted to a small safe allowlist, and remote/irreversible names require approval.
+  if (name === 'npm' || name === 'pnpm' || name === 'yarn' || name === 'npx') {
+    const pm = PM_OPTIONS[name]
+    const ddIndex = args.indexOf('--')
+    const beforeDd = ddIndex < 0 ? args : args.slice(0, ddIndex)
+    if (has('publish', 'unpublish', 'deploy', 'release', 'remove', 'uninstall') ||
+        beforeDd.some((a) => /^-[^-]*g/.test(a) || /^--(?:global|location)(?:=|$)/i.test(a))) {
+      throw Error('Package publication or global/system mutation')
     }
-    const script = args[0] === 'run' || args[0] === 'run-script' ? args[1] : args[0]
-    if (!['test', 'build', 'lint', 'typecheck', 'check', 'install', 'ci', '--version', '-v'].includes(script)) throw Error('Unverified package script')
+    let i = 0, directory = cwd, retargeted = false, dirChanged = false
+    const workspaceTargets: string[] = []
+    const parseOption = (index: number, allowExecNo = false): number => {
+      const arg = args[index], equals = arg.indexOf('='), option = equals < 0 ? arg : arg.slice(0, equals)
+      const takesValue = pm.valueOptions.includes(option)
+      if (equals < 0 && !takesValue && (pm.flags.includes(option) || (allowExecNo && option === '--no'))) {
+        if (!pm.safeFlags.includes(option) && !(allowExecNo && option === '--no')) retargeted = true
+        return index + 1
+      }
+      if (!takesValue || (equals >= 0 && !option.startsWith('--'))) throw Error('Unverified package manager option')
+      const value = equals < 0 ? args[index + 1] : arg.slice(equals + 1)
+      if (!value || value.startsWith('-')) throw Error('Missing package manager option value')
+      const allowedValues = pm.enumValues?.[option]
+      if (allowedValues && !allowedValues.includes(value)) throw Error('Unverified package manager option value')
+      if (pm.dirOptions.includes(option)) {
+        add(value, 'cwd'); directory = lexicalPath(value, cwd); dirChanged = true
+      } else if (!allowedValues) {
+        if (option === '-w' || option === '--workspace') workspaceTargets.push(value)
+        retargeted = true
+      }
+      return equals < 0 ? index + 2 : index + 1
+    }
+    const skipOptions = (allowExecNo = false) => {
+      while (args[i]?.startsWith('-') && args[i] !== '--') i = parseOption(i, allowExecNo)
+    }
+    const inspectExec = (isNpmExec: boolean, allowDirChange: boolean) => {
+      if (isNpmExec) skipOptions(true)
+      // Workspace selectors and non-cwd-changing directory flags cannot be verified lexically for exec/dlx.
+      if (retargeted || (dirChanged && !allowDirChange)) throw Error('Unverified package execution directory')
+      const sawSeparator = args[i] === '--'
+      if (sawSeparator) i++
+      const nested = args.slice(i)
+      // Without a leading `--`, npm parses flags (including abbreviated/single-dash spellings) and strips any later `--`.
+      if (isNpmExec && !sawSeparator && nested.some((a) => a.startsWith('-'))) {
+        throw Error('Unverified package execution option')
+      }
+      inspect(nested, allowDirChange ? directory : cwd, ctx, paths)
+      return cwd
+    }
+    if (name === 'npx') return inspectExec(true, false)
+    if (!(args.length === 1 && ['--version', '-v'].includes(args[0]))) {
+      skipOptions()
+      let script = args[i]
+      if (script === 'exec' || (name !== 'npm' && script === 'dlx')) {
+        i++
+        return inspectExec(name === 'npm', name === 'pnpm' && script === 'exec')
+      }
+      const explicit = script === 'run' || script === 'run-script'
+      if (explicit) { i++; skipOptions(); script = args[i] }
+      const listsScripts = explicit && script === undefined
+      const bareInstall = name === 'yarn' && script === undefined
+      const isInstall = !explicit && (name === 'yarn' ? script === 'install' : ['install', 'i', 'ci'].includes(script))
+      if (isInstall) {
+        for (let j = i + 1; j < args.length; ) {
+          if (!args[j].startsWith('-') || args[j] === '--') throw Error('Package installation cannot accept positional arguments')
+          j = parseOption(j)
+        }
+      } else if (!listsScripts && !bareInstall) {
+        if (!/^[A-Za-z0-9][\w:.@/+-]*$/.test(script ?? '')) throw Error('Unverified package script')
+        // Only `npm run` and `pnpm run` never fall back to binaries on PATH or node_modules/.bin.
+        const allowArbitraryScript = explicit && name !== 'yarn'
+        const allowedShorthand = name === 'npm' ? ['test', 't', 'start', 'stop', 'restart'].includes(script) : PM_SAFE_SHORTHAND.includes(script)
+        if (!allowArbitraryScript && !allowedShorthand) throw Error('Unverified package script')
+        if (/(deploy|publish|release|upload|submit|push|destroy|migrat|seed|rollback|ship)/i.test(script)) {
+          throw Error('Package script may deploy, publish or mutate remote state')
+        }
+        // npm and yarn parse global flags anywhere before `--`; pnpm parses flags after `restart`.
+        if (name === 'npm' || name === 'yarn' || (name === 'pnpm' && !explicit && script === 'restart')) {
+          for (let j = i + 1; j < args.length && args[j] !== '--'; ) {
+            if (args[j].startsWith('-')) j = parseOption(j)
+            else j++
+          }
+        }
+      }
+      for (const ws of workspaceTargets) {
+        add(ws, 'cwd')
+        if (directory !== cwd) paths.push({ path: ws, cwd: directory, kind: 'cwd' })
+      }
+    }
   }
   if (['vercel', 'kamal', 'netlify', 'fly', 'flyctl', 'eas', 'terraform', 'pulumi', 'helm', 'kubectl', 'docker', 'podman'].includes(name)) {
     const readOnly: Record<string, string[]> = {

@@ -20,7 +20,17 @@ describe('syntactic irreversible command policy', () => {
     'terraform plan', 'pnpm build', 'npm run test',
     "rm -- 'file with spaces; git push'", 'rm -rf node_modules', 'rm ../loose.txt',
     'shred -n 1 data.txt', 'truncate -s 0 data.txt', 'chmod 600 data.txt',
-    'echo data > ./new.txt', 'cd sub && rm file.txt'
+    'echo data > ./new.txt', 'cd sub && rm file.txt',
+    'pnpm -s run typecheck', 'pnpm --silent typecheck', 'npm run --silent build', 'pnpm -C sub run test',
+    'pnpm --filter app run build', 'npm run arbitrary', 'pnpm run build:dmg', 'pnpm run test:dmg', 'pnpm run',
+    'pnpm -s exec vitest run test/a.test.ts', 'npm exec --no -- tsc --noEmit', 'npm exec -- tsc --noEmit -p tsconfig.json',
+    'npx --no -- tsc --noEmit', 'npx vitest run test/a.test.ts', 'npm exec vitest run test/a.test.ts',
+    'npm --loglevel=silent run typecheck', 'pnpm --reporter silent run typecheck',
+    'yarn', 'yarn run typecheck', 'yarn typecheck', 'yarn --cwd sub run typecheck', 'yarn test -- --watch',
+    'npm ci', 'pnpm install', 'pnpm install --frozen-lockfile',
+    'pnpm install --filter app', 'npm --version', 'npm start', 'pnpm restart --if-present',
+    'npm run typecheck -- --watch', 'npm run build --silent',
+    'pnpm -r run test', 'npm -w app run test', 'pnpm --dir=sub exec rm file.txt'
   ])('allows literal scoped operations: %s', (command) => {
     expect(classify(command)).toEqual({ allow: true })
   })
@@ -68,11 +78,74 @@ describe('syntactic irreversible command policy', () => {
     'echo ${TARGET}', 'rm *', 'rm {a,b}', 'if true; then git push; fi',
     "echo 'unclosed", 'echo trailing\\', 'echo safe &&', 'echo >', 'cat <<EOF\ngit push\nEOF',
     'cd sub; rm a', 'cd sub || rm a', 'cd sub | rm a', './script.sh', 'unknown-tool',
-    'rg --pre=evil pattern', 'sort -o /outside/file input', 'npm run arbitrary', 'cp file /outside/file',
+    'rg --pre=evil pattern', 'sort -o /outside/file input', 'cp file /outside/file',
     'sort --compress-program=evil input', 'uniq input /outside/file', 'date -s tomorrow',
     'date 112118002026', 'file -C -m /outside/magic', 'less -o /outside/file input',
     'curl -D /outside/headers https://example.test', 'curl -c /outside/cookies https://example.test',
-    'curl --stderr /outside/log https://example.test', 'go test -exec evil', 'prettier -w /outside/file'
+    'curl --stderr /outside/log https://example.test', 'go test -exec evil', 'prettier -w /outside/file',
+    'npm run deploy', 'pnpm run deploy:prod', 'pnpm db:migrate', 'npm run release', 'pnpm run ship',
+    'pnpm run db:push', 'pnpm db:seed', 'yarn upload-assets', 'npm -w app run db:migrate',
+    'pnpm --unknown-flag run test', 'pnpm -C /outside run test', 'pnpm --prefix=/outside run test',
+    'pnpm --filter', 'pnpm --filter --silent run test', 'pnpm run $(evil)', "pnpm run 'bad name'",
+    'pnpm -s exec git push', 'npm x git push', 'npm explore pkg -- git push', 'npm config set key value',
+    'npm pub', 'npm', 'yarn workspace app run db:migrate', 'pnpm recursive exec git push', 'yarn node script.js',
+    'pnpm add package', 'pnpm -C .. exec rm ../victim', 'pnpm -r exec rm file', 'pnpm --filter app exec rm file',
+    'yarn stage -c', 'pnpm profile set email x', 'pnpm profile disable-2fa', 'pnpm star package',
+    'pnpm unstar package', 'yarn org set org user', 'pnpm hook add package url', 'pnpm --silent stage',
+    'pnpm pack --pack-destination /outside', 'yarn constraints --fix', 'yarn dedupe', 'pnpm it',
+    'pnpm sh -c "git push"', 'pnpm bash script.sh', 'pnpm git push origin main', 'pnpm python3 -c "pass"',
+    'pnpm curl -X POST https://registry.npmjs.org/pkg', 'pnpm prisma db push', 'pnpm drizzle-kit push',
+    'pnpm tsc --outDir /outside', 'pnpm eslint --fix /outside/file', 'pnpm npx git push',
+    'pnpm --silent sh -c "git push"', 'pnpm SH', 'pnpm uni pkg', 'pnpm dislink', 'pnpm set-script test evil',
+    'pnpm audit --fix', 'pnpm test:dmg', 'yarn prisma db push', 'yarn drizzle-kit push',
+    'yarn tsc --outDir /outside', 'yarn run prisma db push', 'yarn run tsc --outDir /outside', 'yarn unplug pkg',
+    'npm run typecheck --script-shell=./evil.sh', 'npm run typecheck --prefix=/outside', 'npm test --prefix /outside',
+    'npm run typecheck --userconfig=/outside/.npmrc', 'npm install --global=true foo',
+    'npm install --location=global foo', 'npm install -sg foo', 'npm exec tsc --outDir generated -w app',
+    'npm exec tsc --outDir generated --workspaces', 'npm exec tsc --outDir generated --prefix=/outside',
+    'npm exec tsc --outDir generated --call="git push"', 'npm exec tsc --outDir generated -c "git push"',
+    'npm exec tsc --outDir generated --package=evil', 'npm exec tsc --outDir generated --script-shell=./evil.sh',
+    'npx tsc --outDir generated -w app', 'npx tsc --outDir generated --prefix=/outside',
+    'pnpm install --dir=/outside', 'pnpm i -C /outside', 'pnpm install --global=true foo',
+    'pnpm restart --dir=/outside', 'yarn install --cwd /outside', 'yarn test --cwd /outside',
+    'npm_config_script_shell=./evil.sh npm run typecheck',
+    'pnpm install evil-pkg', 'pnpm i evil-pkg', 'pnpm install -s evil-pkg', 'pnpm i --offline evil-pkg',
+    'pnpm install -- evil-pkg', 'npm install evil-pkg', 'npm i evil-pkg', 'yarn install evil-pkg',
+    'pnpm --workspace sh t', 'pnpm --workspace node t', 'pnpm --workspace echo test PWNED', 'pnpm --workspace add install',
+    'pnpm --workspaces run test', 'pnpm --cwd=src exec echo hi',
+    'npm --filter install test evil-pkg', 'npm --reporter install test evil-pkg', 'npm --dir install test evil-pkg',
+    'npm --filter explore test -- sh -c "echo PWNED"', 'npm -F explore clsx -- echo PWNED',
+    'npm --reporter explore clsx -- echo PWNED', 'npm --dir explore clsx -- echo PWNED', 'npm --cwd=src exec -- echo hi',
+    'npm exec --reporter tsc -- echo hello', 'npx --reporter tsc -- echo hello',
+    'npm --loglevel explore clsx -- echo PWNED', 'npm exec --loglevel tsc -- echo hello',
+    'pnpm --reporter sh t', 'pnpm --loglevel sh t',
+    'yarn --filter add test evil-pkg', 'yarn --workspace node test script.js', 'yarn --dir unplug test pkg', 'yarn -C add test evil-pkg',
+    'npm -w ./../../outside run test', 'npm -w sub/../../../outside run test', 'npm -w sub/../../private run test',
+    'npm --workspace=./../../outside run test', 'npm --workspace=sub/../../../outside run test', 'npm --workspace=sub/../../private run test',
+    'npm -C .. -w ../outside run test', 'npm -w ../outside -C .. run test', 'npm run test -w ./../../outside',
+    'npm -C a/b/c exec -- tsc --outDir ../../../outside', 'npm --prefix=a/b/c exec -- rm ../../../outside/file',
+    'npm exec -C a/b/c -- tsc --outDir ../../../outside', 'npm exec --prefix=a/b/c -- tsc --outDir ../../../outside',
+    'npx --prefix=a/b/c tsc --outDir ../../../outside', 'npx -C a/b/c -- tsc --outDir ../../../outside',
+    'npm --dir=src/main exec -- tsc --outDir ../../private/pwn', 'npx --dir=src/main tsc --outDir ../../private/pwn',
+    'pnpm --dir=a/b/c dlx tsc --outDir ../../../outside', 'pnpm -C a/b/c dlx rm ../../../outside/file',
+    'yarn --cwd a/b/c exec rm ../../../outside/file', 'yarn --cwd a/b/c dlx tsc --outDir ../../../outside',
+    'npm exec tsc --noEmit --script-s=/bin/echo', 'npm exec tsc --noEmit --node-options=--require=./evil.js',
+    'npm exec tsc --noEmit --node-opt=--require=./evil.js', 'npm exec tsc --noEmit -node-options=--require=./evil.js',
+    'npm exec tsc --noEmit --userc=/outside/.npmrc', 'npm exec tsc --noEmit --globalc=/outside/.npmrc',
+    'npm exec tsc --noEmit --prefi=/outside', 'npm exec tsc --noEmit --C=/outside',
+    'npm exec tsc --noEmit --w=app', 'npm exec tsc --noEmit --iwr', 'npm exec tsc --noEmit --include-work',
+    'npm exec tsc --noEmit -L global', 'npm exec tsc --noEmit --L=global', 'npm exec tsc --noEmit --locat=global',
+    'npm exec tsc --noEmit --g', 'npm exec tsc --noEmit --y',
+    'npm exec tsc --noEmit --logs-dir=/outside', 'npm exec tsc --noEmit --she=./evil.sh',
+    'npx tsc --noEmit --script-s=/bin/echo', 'npx tsc --noEmit --node-options=--require=./evil.js',
+    "npm exec git grep -- -O'git push; true' GuardContext", "npx git grep -- -O'git push; true' GuardContext",
+    'yarn test --use-yarnrc /outside/.yarnrc', 'yarn run test --use-yarnrc=/outside/.yarnrc',
+    'yarn typecheck --modules-folder /outside/nm', 'yarn run typecheck --global-folder /outside/g',
+    'yarn build --cache-folder /outside/cache', 'yarn test --link-folder /outside/links',
+    'yarn test --registry https://evil.test',
+    'YARN_RC_FILENAME=/outside/.yarnrc.yml yarn typecheck', 'YARN_GLOBAL_FOLDER=/outside yarn test',
+    'YARN_PLUGINS=/outside/evil.cjs yarn test', 'pnpm_config_script_shell=./evil.sh pnpm run typecheck',
+    'PNPM_HOME=/outside pnpm run typecheck'
   ])('denies irreversible or unverifiable operations: %s', (command) => {
     const verdict = classify(command)
     expect(verdict.allow).toBe(false)
@@ -158,6 +231,15 @@ describe('syntactic irreversible command policy', () => {
       allow: true, paths: expect.arrayContaining([{ path: 'victim.txt', cwd: '/project', kind: 'delete' }])
     })
     expect(classify('cd link && cd ../.. && rm victim.txt', { ...ctx, roots: ['/project/repo'] }).allow).toBe(false)
+  })
+
+  it('guards npm workspace selectors containing interior parent traversal segments', () => {
+    const repoScoped = { ...ctx, roots: ['/project/repo'] }
+    expect(classify('npm -w sub/../../outside run test', repoScoped).allow).toBe(false)
+    expect(classify('npm --workspace=sub/../../outside run test', repoScoped).allow).toBe(false)
+    expect(analyzeCommand('npm -w sub/../../outside run test', ctx, '/project/repo')).toMatchObject({
+      allow: true, paths: expect.arrayContaining([{ path: 'sub/../../outside', cwd: '/project/repo', kind: 'cwd' }])
+    })
   })
 
   it('requires snapshot coverage even for deletion, except scoped regenerable directories', () => {
