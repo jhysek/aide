@@ -7,7 +7,8 @@ import { AGENT_TOOL_NAMES, AGENT_TOOLS_SERVER, AGENT_TURN_TIMEOUT_MS, MAX_FOLLOW
 import type { AgentProcess, AgentResult } from '../agents/types'
 import type { AgentConfig } from '@shared/types'
 import { getAdapter } from '../agents/registry'
-import { classifyFallbackFailure, failureExhaustionKey, isExhausted } from '../agents/fallback'
+import { classifyFallbackFailure, createExhaustionTracker, nextFallbackIndex, nextUsableIndex, recordFallbackFailure } from '../agents/fallback'
+import { cachedQuotaExhausted } from '../agents/quota'
 import { existsSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 import { loadProjectContext, projectInstructions } from '../orchestration/context'
@@ -312,9 +313,12 @@ async function execute(project: Project, turn: ActiveTurn): Promise<void> {
     const context = await loadProjectContext(project.path)
     if (!current()) return
     const guidance = [...(context.agentsMd !== null ? ['AGENTS.md'] : []), ...(context.claudeMd !== null ? ['CLAUDE.md'] : []), ...(isDir(join(project.path, 'docs')) ? ['docs/'] : [])]
-    const exhausted = new Set<string>()
+    const exhausted = createExhaustionTracker()
     const label = (a: AgentConfig) => a.label ?? a.model
-    let idx = 0
+    // Models already found unavailable in this app session are skipped unless nothing else is left.
+    let idx = nextUsableIndex(chain, exhausted, 0)
+    if (idx >= chain.length) idx = 0
+    let switches = 0
     let result: AgentResult
     for (;;) {
       if (!current()) return
@@ -410,12 +414,18 @@ async function execute(project: Project, turn: ActiveTurn): Promise<void> {
       if (result.cancelled) { turn.stopping = 'user'; return }
       const fallbackFailure = result.isError ? classifyFallbackFailure(result) : null
       if (!fallbackFailure) break
-      exhausted.add(failureExhaustionKey(fallbackFailure, agent))
-      let n = idx + 1
-      while (n < chain.length && isExhausted(exhausted, chain[n])) n++
-      if (n >= chain.length) break
-      publish(repo.addChatActivity(turn.messageId, { kind: 'progress', text: `${label(agent)} ${fallbackFailure.reason} - switching to ${label(chain[n])}`, ts: Date.now() }))
-      idx = n
+      const quota = await cachedQuotaExhausted()
+      if (!current()) return
+      const now = Date.now()
+      recordFallbackFailure(exhausted, fallbackFailure, agent, result, quota, now)
+      const pick = ++switches > chain.length * 3 ? null : nextFallbackIndex(chain, exhausted, idx, now)
+      if (!pick) break
+      const alt = chain[pick.index]
+      const text = pick.wrapped
+        ? `${label(agent)} ${fallbackFailure.reason} - ${label(alt)} usage limit has reset, switching back`
+        : `${label(agent)} ${fallbackFailure.reason} - switching to ${label(alt)}`
+      publish(repo.addChatActivity(turn.messageId, { kind: 'progress', text, ts: Date.now() }))
+      idx = pick.index
     }
     if (result.isError || result.exitCode !== 0) {
       throw new Error(result.errorMessage || 'The chat agent failed. Check the CLI login and project model settings.')

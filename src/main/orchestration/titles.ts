@@ -1,4 +1,4 @@
-import { classifyFallbackFailure, failureExhaustionKey, fallbackChain, isExhausted } from '../agents/fallback'
+import { classifyFallbackFailure, createExhaustionTracker, fallbackChain, nextFallbackIndex, nextUsableIndex, recordFallbackFailure } from '../agents/fallback'
 import { resolveWorkers } from '../agents/workers'
 import { canUseOpenRouterModel, openRouterFallbacks } from '../openrouter/catalog'
 import { getAdapter } from '../agents/registry'
@@ -67,17 +67,21 @@ async function run(taskId: string): Promise<void> {
       workers,
       canUseOpenRouter: (model) => canUseOpenRouterModel(model, orReq)
     })
-    const exhausted = new Set<string>()
-    let i = 0
+    const exhausted = createExhaustionTracker()
+    let i = nextUsableIndex(chain, exhausted, 0)
+    if (i >= chain.length) i = 0
     let res = await attempt(chain[i])
+    let wrapped = false
     for (;;) {
       const failure = res.isError ? classifyFallbackFailure(res) : null
       if (!failure) break
-      exhausted.add(failureExhaustionKey(failure, chain[i]))
-      let n = i + 1
-      while (n < chain.length && isExhausted(exhausted, chain[n])) n++
-      if (n >= chain.length) break
-      i = n
+      const now = Date.now()
+      recordFallbackFailure(exhausted, failure, chain[i], res, [], now)
+      const pick = nextFallbackIndex(chain, exhausted, i, now)
+      // A title is cheap: wrap back to a provider whose limit has reset at most once.
+      if (!pick || (pick.wrapped && wrapped)) break
+      wrapped ||= pick.wrapped
+      i = pick.index
       res = await attempt(chain[i])
     }
     if (res.isError || res.cancelled) return

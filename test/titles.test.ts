@@ -12,6 +12,7 @@ import { getAdapter } from '../src/main/agents/registry'
 import { awaitTitle, fallbackTitle, generateTitle } from '../src/main/orchestration/titles'
 import { isBlankTitle, sanitizeTitle } from '../src/main/orchestration/titleText'
 import type { AgentRunOptions } from '../src/main/agents/types'
+import { resetSessionUnavailableModels } from '../src/main/agents/fallback'
 
 describe('isBlankTitle', () => {
   it('recognizes empty and whitespace-only titles', () => {
@@ -112,5 +113,41 @@ describe('title launch profile and lifecycle', () => {
     generateTitle(userTask.id)
     await awaitTitle(userTask.id)
     expect(repo.getTask(userTask.id).title).toBe('Custom user title')
+  })
+
+  it('retries a provider whose limit has reset instead of treating it as exhausted', async () => {
+    resetSessionUnavailableModels()
+    dir = mkdtempSync(join(tmpdir(), 'aide-titles-'))
+    initDb(dir)
+    const project = repo.createProject('P', dir)
+    const desc = 'Retry the provider whose limit reset'
+    const task = repo.createTask({ projectId: project.id, title: fallbackTitle(desc), description: desc })
+    let offset = 0
+    const realNow = Date.now.bind(Date)
+    const now = vi.spyOn(Date, 'now').mockImplementation(() => realNow() + offset)
+    const providers: string[] = []
+    const fail = (errorMessage: string) => ({ isError: true, cancelled: false, exitCode: 1, finalText: '', structured: null, sessionId: null, errorMessage })
+    vi.mocked(getAdapter).mockImplementation((provider) => ({
+      provider,
+      run() {
+        providers.push(provider)
+        const n = providers.length
+        // First run hits a limit that resets in 1 minute; the last fallback fails after that minute passed.
+        const res = n === 1 ? fail('usage limit reached, resets in 1m')
+          : n < 4 ? fail('usage limit reached')
+          : n === 4 ? (offset = 2 * 60_000, fail('usage limit reached'))
+          : { isError: false, cancelled: false, exitCode: 0, finalText: '', structured: { title: 'Retried title' }, sessionId: null }
+        return { cancel: vi.fn(), result: Promise.resolve(res) }
+      }
+    }))
+    try {
+      generateTitle(task.id)
+      await awaitTitle(task.id)
+    } finally {
+      now.mockRestore()
+    }
+    expect(providers).toHaveLength(5)
+    expect(providers[4]).toBe(providers[0])
+    expect(repo.getTask(task.id).title).toBe('Retried title')
   })
 })

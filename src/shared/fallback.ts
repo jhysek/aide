@@ -96,13 +96,138 @@ export function modelExhaustionKey(agent: Pick<AgentConfig, 'provider' | 'model'
   return `${agent.provider}:${agent.model}`
 }
 
-/** True when the agent's provider or its specific model is marked exhausted. */
-export function isExhausted(exhausted: ReadonlySet<string>, agent: Pick<AgentConfig, 'provider' | 'model'>): boolean {
-  return (
-    exhausted.has(exhaustionKey(agent)) ||
-    exhausted.has(modelExhaustionKey(agent)) ||
-    (agent.provider === 'openrouter' && exhausted.has('openrouter'))
-  )
+/** Anything that can answer "is this exhaustion key active (at `now`)?": a plain `Set` or an {@link ExhaustionTracker}. */
+export interface ExhaustionLookup {
+  has(key: string, now?: number): boolean
+}
+
+/** Every exhaustion key that blocks the agent: its quota pool, its single model and, for OpenRouter, all of OpenRouter. */
+export function agentExhaustionKeys(agent: Pick<AgentConfig, 'provider' | 'model'>): string[] {
+  const keys = [exhaustionKey(agent), modelExhaustionKey(agent)]
+  if (agent.provider === 'openrouter') keys.push('openrouter')
+  return [...new Set(keys)]
+}
+
+/** True when the agent's provider or its specific model is marked exhausted (and, for a tracker, not yet expired at `now`). */
+export function isExhausted(exhausted: ExhaustionLookup, agent: Pick<AgentConfig, 'provider' | 'model'>, now?: number): boolean {
+  return agentExhaustionKeys(agent).some((key) => exhausted.has(key, now))
+}
+
+interface ExhaustionEntry {
+  /** Epoch ms at which the limit resets; null when unknown (the entry never expires). */
+  until: number | null
+  /** When the entry was (last) marked. */
+  at: number
+}
+
+/**
+ * Exhaustion keys with an expiry. Entries whose reset time has passed count as not exhausted, so a provider whose
+ * usage window reset is usable again. Also remembers which resets were already used to switch back to an earlier
+ * fallback candidate, so each reset causes at most one wrap-around.
+ */
+export class ExhaustionTracker implements ExhaustionLookup {
+  private readonly entries = new Map<string, ExhaustionEntry>()
+  private readonly wrapped = new Set<string>()
+
+  constructor(permanent: Iterable<string> = [], now = Date.now()) {
+    for (const key of permanent) this.mark(key, null, now)
+  }
+
+  /** Marks a key exhausted until `until` (null = unknown). An active entry is only ever extended, never shortened. */
+  mark(key: string, until: number | null, now = Date.now()): void {
+    const prev = this.entries.get(key)
+    if (prev && (prev.until === null || prev.until > now)) {
+      if (prev.until === null || (until !== null && until <= prev.until)) return
+    }
+    this.entries.set(key, { until, at: now })
+  }
+
+  has(key: string, now = Date.now()): boolean {
+    const e = this.entries.get(key)
+    return !!e && (e.until === null || e.until > now)
+  }
+
+  /** Expiry of a key's entry: undefined when never marked, null when it never expires. */
+  expiry(key: string): number | null | undefined {
+    return this.entries.get(key)?.until
+  }
+
+  isExhausted(agent: Pick<AgentConfig, 'provider' | 'model'>, now = Date.now()): boolean {
+    return isExhausted(this, agent, now)
+  }
+
+  activeKeys(now = Date.now()): string[] {
+    return [...this.entries.keys()].filter((key) => this.has(key, now))
+  }
+
+  /**
+   * Identifiers of the agent's exhaustion entries that have reset by `now` and were not yet used for a
+   * wrap-around. Only entries whose known reset time lay in the future when they were marked qualify.
+   */
+  resetTokens(agent: Pick<AgentConfig, 'provider' | 'model'>, now = Date.now()): string[] {
+    const tokens: string[] = []
+    for (const key of agentExhaustionKeys(agent)) {
+      const e = this.entries.get(key)
+      if (!e || e.until === null || e.until <= e.at || e.until > now) continue
+      tokens.push(`${key}@${e.until}`)
+    }
+    return tokens
+  }
+
+  /** True when a reset token was already used to switch back to an earlier candidate. */
+  wrappedFor(token: string): boolean {
+    return this.wrapped.has(token)
+  }
+
+  /** Records that the resets behind these tokens were used for a wrap-around. */
+  useResets(tokens: readonly string[]): void {
+    for (const t of tokens) this.wrapped.add(t)
+  }
+}
+
+/** First chain index at or after `from` whose agent is not exhausted at `now`; `chain.length` when none. */
+export function nextUsableIndex(
+  chain: readonly Pick<AgentConfig, 'provider' | 'model'>[],
+  exhausted: ExhaustionLookup,
+  from: number,
+  now?: number
+): number {
+  let i = Math.max(0, from)
+  while (i < chain.length && isExhausted(exhausted, chain[i], now)) i++
+  return i
+}
+
+/**
+ * Picks the chain entry to continue on after `current` failed (its exhaustion must already be marked).
+ * - The next usable entry after `current`, as long as it is a subscription.
+ * - Otherwise (no forward entry left, or only paid OpenRouter ahead) the first earlier entry whose limit has
+ *   reset since it was marked. With OpenRouter still ahead, only an earlier subscription replaces it.
+ *   Each reset is used for at most one wrap-around; entries with an unknown reset time never wrap.
+ * - Otherwise the forward OpenRouter entry, or null when nothing in the chain is usable.
+ * Entries matching `skip` (e.g. unable to receive this run's input) are never picked.
+ */
+export function nextFallbackIndex<A extends Pick<AgentConfig, 'provider' | 'model'>>(
+  chain: readonly A[],
+  tracker: ExhaustionTracker,
+  current: number,
+  now = Date.now(),
+  skip?: (agent: A) => boolean
+): { index: number; wrapped: boolean } | null {
+  let n = current + 1
+  while (n < chain.length && (tracker.isExhausted(chain[n], now) || skip?.(chain[n]))) n++
+  const forward = n < chain.length ? n : -1
+  if (forward >= 0 && chain[forward].provider !== 'openrouter') return { index: forward, wrapped: false }
+  for (let i = 0; i < Math.min(current, chain.length); i++) {
+    const a = chain[i]
+    if (skip?.(a)) continue
+    if (forward >= 0 && a.provider === 'openrouter') continue
+    if (tracker.isExhausted(a, now)) continue
+    const tokens = tracker.resetTokens(a, now)
+    if (!tokens.length || tokens.some((t) => tracker.wrappedFor(t))) continue
+    tracker.useResets(tokens)
+    return { index: i, wrapped: true }
+  }
+  return forward >= 0 ? { index: forward, wrapped: false } : null
 }
 
 /** Exhaustion key for a classified failure: all of OpenRouter, a single model, or the whole provider. */
@@ -118,20 +243,43 @@ export function failureExhaustionKey(
  * Exhaustion keys of subscription quota pools whose cached 5-hour or weekly window is fully used and has not
  * reset yet. Only providers with a successfully read usage status are considered.
  */
-export function quotaExhaustedProviders(
-  usage: Partial<Record<SubscriptionProvider, Pick<ProviderUsage, 'status' | 'fiveHour' | 'weekly' | 'quotaGroups'>>> | null | undefined,
-  now: number
-): string[] {
+export function quotaExhaustedProviders(usage: UsageMap, now: number): string[] {
+  return quotaExhaustedUntil(usage, now).map((q) => q.key)
+}
+
+type UsageMap = Partial<Record<SubscriptionProvider, Pick<ProviderUsage, 'status' | 'fiveHour' | 'weekly' | 'quotaGroups'>>> | null | undefined
+
+/** A subscription quota pool that is fully used, with the time it becomes usable again (null = unknown). */
+export interface QuotaExhaustion {
+  key: string
+  resetsAt: number | null
+}
+
+/**
+ * Like {@link quotaExhaustedProviders}, with the time each pool becomes usable again: the latest reset among the
+ * full windows that block it (5-hour and/or weekly), or null when any blocking window has no known reset time.
+ */
+export function quotaExhaustedUntil(usage: UsageMap, now: number): QuotaExhaustion[] {
   if (!usage) return []
-  const full = (w: UsageWindow | null | undefined) => !!w && w.usedPercent >= 100 && (w.resetsAt === null || w.resetsAt > now)
+  const full = (w: UsageWindow | null | undefined): w is UsageWindow => !!w && w.usedPercent >= 100 && (w.resetsAt === null || w.resetsAt > now)
+  const until = (windows: Array<UsageWindow | null | undefined>): QuotaExhaustion['resetsAt'] | undefined => {
+    const blocking = windows.filter(full)
+    if (!blocking.length) return undefined
+    if (blocking.some((w) => w.resetsAt === null)) return null
+    return Math.max(...blocking.map((w) => w.resetsAt!))
+  }
   return SUBSCRIPTION_ORDER.flatMap((p) => {
     const u = usage[p]
     if (!u || u.status !== 'ok') return []
-    const keys: string[] = full(u.fiveHour) || full(u.weekly) ? [p] : []
-    if (p === 'gemini' && u.quotaGroups?.some((g) => g.id === 'claude' && (full(g.fiveHour) || full(g.weekly)))) {
-      keys.push(AGY_CLAUDE_QUOTA_KEY)
+    const out: QuotaExhaustion[] = []
+    const own = until([u.fiveHour, u.weekly])
+    if (own !== undefined) out.push({ key: p, resetsAt: own })
+    if (p === 'gemini') {
+      const group = u.quotaGroups?.find((g) => g.id === 'claude' && (full(g.fiveHour) || full(g.weekly)))
+      const agyClaude = group ? until([group.fiveHour, group.weekly]) : undefined
+      if (agyClaude !== undefined) out.push({ key: AGY_CLAUDE_QUOTA_KEY, resetsAt: agyClaude })
     }
-    return keys
+    return out
   })
 }
 

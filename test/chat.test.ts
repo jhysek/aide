@@ -67,6 +67,7 @@ import * as mcp from '../src/main/mcp/inject'
 import { withChatProjectLock } from '../src/main/chat/approvals'
 import { buildChatPrompt, CHAT_REPLY_LIMIT, chatHistoryForPrompt, validateChatResponse } from '../src/main/chat/prompt'
 import { WORKSPACE_GIT_WARNING, WORKSPACE_RULE } from '../src/main/orchestration/workspace'
+import { resetSessionUnavailableModels } from '../src/main/agents/fallback'
 
 function deferred<T>() {
   let resolve!: (value: T) => void
@@ -387,6 +388,35 @@ describe('Agent turn execution and finalization', () => {
     expect(repo.listTasks(project.id)).toHaveLength(20)
     expect(createCheckpoints).toHaveBeenCalledOnce()
     expect(repo.getChatMessage(id)).toMatchObject({ status: 'completed', actions: expect.arrayContaining([expect.objectContaining({ tool: 'create_task', ok: true })]) })
+  })
+
+  it('switches back to a provider whose limit has reset once the rest of the chain is exhausted', async () => {
+    resetSessionUnavailableModels()
+    let offset = 0
+    const realNow = Date.now.bind(Date)
+    vi.spyOn(Date, 'now').mockImplementation(() => realNow() + offset)
+    const limit = (errorMessage: string): AgentResult => ({ ...success(null), exitCode: 1, isError: true, errorMessage })
+    sendChat(project.id, 'Hello')
+    await tick()
+    const id = chatHistory(project.id).activeMessageId!
+    const models = () => calls.map((c) => c.opts.model)
+    expect(models()).toEqual(['claude-opus-5-5'])
+    calls[0].result.resolve(limit('Usage limit reached · resets in 1m'))
+    await tick()
+    calls[1].result.resolve(limit('Usage limit reached'))
+    await tick()
+    calls[2].result.resolve(limit('RESOURCE_EXHAUSTED: Quota exceeded'))
+    await tick()
+    expect(models()).toEqual(['claude-opus-5-5', 'gpt-6.1-sol', 'gemini-4-neon-high', 'composer-2.5'])
+    offset = 2 * 60_000
+    calls[3].result.resolve(limit('Cursor usage limit reached'))
+    await tick()
+    expect(models()).toHaveLength(5)
+    expect(models()[4]).toBe('claude-opus-5-5')
+    calls[4].result.resolve(success({ reply: 'Back on Opus', tasks: [] }))
+    await tick()
+    expect(repo.getChatMessage(id)).toMatchObject({ status: 'completed' })
+    expect(JSON.stringify(repo.getChatMessage(id))).toContain('usage limit has reset, switching back')
   })
 
   it('serializes Undo and rejects active approval or task executors', async () => {

@@ -17,6 +17,7 @@ import { canUseOpenRouterModel, openRouterFallbacks } from '../src/main/openrout
 import { initAttachments } from '../src/main/attachments'
 import { getGlobalWorkers, setGlobalWorkers } from '../src/main/agents/workers'
 import { cancelAll, isRunning, startTask } from '../src/main/orchestration/pipeline'
+import { resetSessionUnavailableModels } from '../src/main/agents/fallback'
 import { prepareEffectiveContext, resolveLaunchPolicy } from '../src/main/orchestration/runContext'
 import { PROJECT_TOOLS_SERVER } from '../src/shared/projectTools'
 
@@ -54,6 +55,7 @@ describe('pipeline fallback', () => {
 
     project = repo.createProject('Fallback Test', repoDir)
     calls = []
+    resetSessionUnavailableModels()
     vi.mocked(openRouterFallbacks).mockReturnValue([
       { provider: 'openrouter', model: 'vendor/or-model', label: 'OR Model', tier: 'standard' } as AgentConfig
     ])
@@ -383,6 +385,124 @@ describe('pipeline fallback', () => {
     expect(orCalls.map((c) => c.model)).toEqual(['vendor/a'])
     expect(calls.some((c) => c.provider === 'claude')).toBe(true)
   }, 15_000)
+
+  describe('limit resets', () => {
+    let offset = 0
+    const realNow = Date.now.bind(Date)
+    const setNow = (iso: string) => { offset = Date.parse(iso) - realNow() }
+    const planOrApprove = (opts: AgentRunOptions) => {
+      if (opts.jsonSchema && 'tier' in ((opts.jsonSchema as any).properties ?? {})) {
+        return result({ structured: { tier: 'standard', summary: 'plan', instructions: 'do it' } })
+      }
+      if (opts.jsonSchema && 'verdict' in ((opts.jsonSchema as any).properties ?? {})) {
+        return result({ structured: { verdict: 'approve', summary: 'ok', comments: [] } })
+      }
+      writeFileSync(join(opts.cwd, 'work.txt'), `done-${calls.length}\n`)
+      return result({ finalText: 'done' })
+    }
+    const freePlan = () => result({ isError: true, exitCode: 1, errorMessage: 'This model is not available on the Free plan. Switch to an included model.' })
+    const ids = () => calls.map((c) => `${c.provider}:${c.model}`)
+
+    beforeEach(() => {
+      offset = 0
+      vi.spyOn(Date, 'now').mockImplementation(() => realNow() + offset)
+      setNow('2026-11-27T09:09:00Z') // 10:09 Europe/Prague
+    })
+    afterEach(() => { vi.mocked(Date.now).mockRestore() })
+
+    it('switches back to a provider whose limit has reset instead of failing the task', async () => {
+      vi.mocked(openRouterFallbacks).mockReturnValue([])
+      let claudeCalls = 0
+      handler = (provider, opts) => {
+        if (provider === 'claude' && ++claudeCalls === 1) return limitErr("You've hit your usage limit · resets 12:20pm (Europe/Prague)")
+        if (provider === 'codex') return limitErr('Usage limit reached')
+        if (provider === 'gemini') {
+          setNow('2026-11-27T12:00:00Z') // Gemini works ~2.8 h, then hits its own limit at 13:00 Prague
+          return limitErr('RESOURCE_EXHAUSTED: Quota exceeded')
+        }
+        if (provider === 'cursor') return freePlan()
+        return planOrApprove(opts)
+      }
+      const task = repo.createTask({ projectId: project.id, title: 'Reset', description: 'Do work' })
+      startTask(task.id)
+      const done = await settle(task.id)
+      expect(done.runState).toBe('waiting')
+      expect(ids().slice(0, 5)).toEqual([
+        'claude:claude-opus-5-5',
+        'codex:gpt-6.1-sol',
+        'gemini:gemini-4-neon-high',
+        'cursor:composer-2.5',
+        'claude:claude-opus-5-5'
+      ])
+      expect(calls[4].opts.resumeSessionId ?? null).toBeNull()
+      // Later roles start on Claude again
+      expect(calls.find((c) => c.opts.profile === 'worker')?.provider).toBe('claude')
+      const notes = systemNotes(task.id)
+      expect(notes).toContain('Opus 5.5 usage limit has reset — switching back from Composer 2.5')
+      expect(notes).toContain('Composer 2.5 model is unavailable — Opus 5.5 usage limit has reset, switching back to Opus 5.5')
+    }, 15_000)
+
+    it('still fails the task when no limit has reset, without looping', async () => {
+      vi.mocked(openRouterFallbacks).mockReturnValue([])
+      handler = (provider, opts) => {
+        if (provider === 'claude') return limitErr('Usage limit reached · resets in 30m')
+        if (provider === 'codex') return limitErr('Usage limit reached')
+        if (provider === 'gemini') return limitErr('RESOURCE_EXHAUSTED: Quota exceeded')
+        if (provider === 'cursor') return limitErr('Cursor usage limit reached')
+        return planOrApprove(opts)
+      }
+      const task = repo.createTask({ projectId: project.id, title: 'No reset', description: 'Do work' })
+      startTask(task.id)
+      const done = await settle(task.id)
+      expect(done.runState).toBe('failed')
+      expect(ids()).toEqual(['claude:claude-opus-5-5', 'codex:gpt-6.1-sol', 'gemini:gemini-4-neon-high', 'cursor:composer-2.5'])
+    }, 15_000)
+
+    it('prefers a subscription whose limit has reset over paid OpenRouter, and wraps once per reset', async () => {
+      let claudeCalls = 0
+      handler = (provider, opts) => {
+        // After switching back, Claude hits a new limit that has not reset yet: no second wrap, OpenRouter takes over.
+        if (provider === 'claude' && ++claudeCalls <= 2) {
+          if (claudeCalls === 2) setNow('2026-11-27T12:30:00Z')
+          return limitErr('Usage limit reached · resets in 30m')
+        }
+        if (provider === 'codex') return limitErr('Usage limit reached')
+        if (provider === 'gemini') {
+          setNow('2026-11-27T10:00:00Z')
+          return limitErr('RESOURCE_EXHAUSTED: Quota exceeded')
+        }
+        if (provider === 'cursor') return freePlan()
+        return planOrApprove(opts)
+      }
+      const task = repo.createTask({ projectId: project.id, title: 'Prefer sub', description: 'Do work' })
+      startTask(task.id)
+      const done = await settle(task.id)
+      expect(done.runState).toBe('waiting')
+      expect(ids().slice(0, 6)).toEqual([
+        'claude:claude-opus-5-5',
+        'codex:gpt-6.1-sol',
+        'gemini:gemini-4-neon-high',
+        'cursor:composer-2.5',
+        'claude:claude-opus-5-5',
+        'openrouter:vendor/or-model'
+      ])
+      expect(calls.filter((c) => c.provider === 'claude')).toHaveLength(2)
+    }, 15_000)
+
+    it('skips a model found unavailable earlier in the app session', async () => {
+      handler = (provider, opts) => provider === 'cursor' ? freePlan() : provider === 'openrouter' ? planOrApprove(opts) : limitErr('Usage limit reached')
+      const first = repo.createTask({ projectId: project.id, title: 'First', description: 'Do work' })
+      startTask(first.id)
+      await settle(first.id)
+      expect(ids()).toContain('cursor:composer-2.5')
+      calls = []
+      const second = repo.createTask({ projectId: project.id, title: 'Second', description: 'Do work' })
+      startTask(second.id)
+      await settle(second.id)
+      expect(ids()).not.toContain('cursor:composer-2.5')
+      expect(ids()[0]).toBe('claude:claude-opus-5-5')
+    }, 15_000)
+  })
 
   it('preserves role-specific prompts on fallback for planner, reviewer, and dispatcher', async () => {
     // 1. Planner fallback: Claude hits limit -> Codex receives planner prompt (not worker bootstrap).

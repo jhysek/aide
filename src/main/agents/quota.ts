@@ -1,12 +1,12 @@
-import { quotaExhaustedProviders, quotaResetAt } from '@shared/fallback'
+import { quotaExhaustedUntil, quotaResetAt, type QuotaExhaustion } from '@shared/fallback'
 import { getSubscriptionUsage } from '../usage'
 
 /**
- * Exhaustion keys of subscription quota pools whose cached usage shows a full, not yet reset window.
- * Never blocks long and never throws: on timeout or error nothing is reported.
+ * Subscription quota pools (exhaustion keys) whose cached usage shows a full, not yet reset window, each with
+ * the time it resets (null = unknown). Never blocks long and never throws: on timeout or error nothing is reported.
  */
-export async function cachedQuotaExhausted(timeoutMs = 1500): Promise<string[]> {
-  return quotaExhaustedProviders(await cachedUsage(timeoutMs), Date.now())
+export async function cachedQuotaExhausted(timeoutMs = 1500): Promise<QuotaExhaustion[]> {
+  return quotaExhaustedUntil(await cachedUsage(timeoutMs), Date.now())
 }
 
 /** Earliest known reset among the given quota pools, or null. Never blocks long and never throws. */

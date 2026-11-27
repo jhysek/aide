@@ -8,7 +8,7 @@ import type { ResolvedRuby } from '../toolchain/ruby'
 import { getRepoDescription } from '@shared/repoDescriptions'
 import { isImageAttachment, MAX_ATTACHMENTS_PER_TASK, normalizeAttachmentMimeType, TIERS, WORKSPACE_TARGET, repoScanDepth, type AgentConfig, type AgentEvent, type AgentRole, type AttemptMetrics, type FileAnchor, type ImageRequest, type ModelOption, type NeedsInputKind, type Project, type Provider, type Task, type TaskAttachment, type Tier } from '@shared/types'
 import { isPermissionQuestionText } from '@shared/needsInput'
-import { classifyFallbackFailure, exhaustionKey, failureExhaustionKey, fallbackChain, isExhausted } from '../agents/fallback'
+import { classifyFallbackFailure, createExhaustionTracker, exhaustionKey, fallbackChain, isExhausted, nextFallbackIndex, recordFallbackFailure, type ExhaustionTracker } from '../agents/fallback'
 import { cachedQuotaExhausted, cachedQuotaResetAt } from '../agents/quota'
 import { resolveWorkers } from '../agents/workers'
 import { canUseOpenRouterModel, openRouterFallbacks } from '../openrouter/catalog'
@@ -135,8 +135,11 @@ interface Control {
   agentGuard: boolean
   current: AgentProcess | null
   verification?: AbortController
-  /** Providers (`claude`, `codex`, `gemini`, `cursor`) or OpenRouter models (`openrouter:model`) that hit limits or were unavailable during this pipeline run. */
-  exhausted: Set<string>
+  /**
+   * Providers (`claude`, `codex`, `gemini`, `cursor`), models (`provider:model`) or OpenRouter that hit limits or were
+   * unavailable during this pipeline run, each until its limit resets (when known).
+   */
+  exhausted: ExhaustionTracker
   /** Steering messages from the user, waiting to be delivered to the worker. */
   steering: SteeringMessage[]
   /** The running worker was killed on purpose to deliver steering; not a cancellation. */
@@ -409,12 +412,14 @@ async function runAgent(
   const nextIndex = (from: number) => { let i = from; while (i < chain.length && (isExhausted(ctl.exhausted, chain[i]) || undeliverable.has(chain[i].provider))) i++; return i }
   // Skip providers whose cached usage already shows a full window; if that leaves nothing, run the original anyway.
   const quotaFull = await cachedQuotaExhausted()
-  const proactive = quotaFull.filter((p) => !ctl.exhausted.has(p))
-  const blocked = (a: AgentConfig) => isExhausted(ctl.exhausted, a) || proactive.includes(exhaustionKey(a))
+  const startedAt = Date.now()
+  const proactive = quotaFull.filter((q) => !ctl.exhausted.has(q.key, startedAt))
+  const proactiveKeys = new Set(proactive.map((q) => q.key))
+  const blocked = (a: AgentConfig) => ctl.exhausted.isExhausted(a, startedAt) || proactiveKeys.has(exhaustionKey(a))
   let start = 0
   while (start < chain.length && blocked(chain[start])) start++
   if (start >= chain.length) start = 0
-  else for (const p of proactive) ctl.exhausted.add(p)
+  else for (const q of proactive) ctl.exhausted.mark(q.key, q.resetsAt, startedAt)
   idx = start
   if (chain[idx] !== original) {
     const guardExcluded = !!task.agentGuard && !admitted(original.provider)
@@ -429,6 +434,9 @@ async function runAgent(
           : `${label(original)} is out of usage — using ${describe(chain[idx])} instead`
     agent = switchTo(chain[idx], note)
   }
+  // Hard bound on fallback switches; each wrap-around also needs a fresh, not yet used limit reset.
+  let switches = 0
+  const maxSwitches = chain.length * 3
   for (;;) {
     let r: Awaited<ReturnType<typeof runOnce>>
     try {
@@ -455,23 +463,30 @@ async function runAgent(
       const done = finish(r, role, agent, agent === original ? undefined : original)
       return { ...done, resumed: r.resumed }
     }
-    ctl.exhausted.add(failureExhaustionKey(failure, agent))
     const usageFailure = failure.scope === 'openrouter' || failure.reason === 'hit its usage limit'
     hitUsageLimit ||= usageFailure
-    const n = nextIndex(idx + 1)
-    if (n >= chain.length) {
+    // Refresh cached usage: it dates the failed pool's reset and shows which windows reset meanwhile.
+    const quota = await cachedQuotaExhausted()
+    const now = Date.now()
+    recordFallbackFailure(ctl.exhausted, failure, agent, r.res, quota, now)
+    const pick = ++switches > maxSwitches ? null : nextFallbackIndex(chain, ctl.exhausted, idx, now, (c) => undeliverable.has(c.provider))
+    if (!pick) {
       if (largeReview && usageFailure) throw await reviewersOutOfUsageError(chain.filter((c) => !undeliverable.has(c.provider)))
       const done = finish(r, role, agent, agent === original ? undefined : original)
       return { ...done, resumed: r.resumed }
     }
-    const alt = chain[n]
+    const alt = chain[pick.index]
     const reason = failure.reason
-    const msg = `${label(agent)} ${reason} — switching to ${describe(alt)}`
+    const prev = agent
+    const msg = pick.wrapped
+      ? `${label(prev)} ${reason} — ${label(alt)} usage limit has reset, switching back to ${describe(alt)}`
+      : `${label(prev)} ${reason} — switching to ${describe(alt)}`
     repo.addRunEvent(r.runId, task.id, { type: 'system', text: msg })
     setStatus(task.id, `${roleTitle(role)} · ${msg}`.slice(0, 160))
-    const prev = agent
-    agent = switchTo(alt, `Continuing on ${describe(alt)} after ${label(prev)} ${reason}`)
-    idx = n
+    agent = switchTo(alt, pick.wrapped
+      ? `${label(alt)} usage limit has reset — switching back from ${label(prev)}`
+      : `Continuing on ${describe(alt)} after ${label(prev)} ${reason}`)
+    idx = pick.index
   }
 }
 
@@ -922,7 +937,7 @@ export interface StartOptions {
 
 export function startTask(taskId: string, opts: StartOptions = {}): void {
   if (active.has(taskId)) return
-  const ctl: Control = { cancelled: false, agentGuard: repo.getTask(taskId).agentGuard, current: null, exhausted: new Set(), steering: [], interrupted: false, currentRole: null }
+  const ctl: Control = { cancelled: false, agentGuard: repo.getTask(taskId).agentGuard, current: null, exhausted: createExhaustionTracker(), steering: [], interrupted: false, currentRole: null }
   active.set(taskId, ctl)
   syncKeepAwake()
   void runPipeline(ctl, taskId, opts).finally(() => {
