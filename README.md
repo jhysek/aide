@@ -55,8 +55,8 @@ pnpm test:dmg                  # isolated mock tests; no install, build, signing
 # equivalent test command: node --test scripts/build-dmg.test.mjs
 ```
 
-The script runs `pnpm build`, then copies **all of `out/`**, including the five main
-entries (`index`, `projectTools`, `browserTools`, `agentTools`, `agentGuard`), shared
+The script runs `pnpm build`, then copies **all of `out/`**, including the six main
+entries (`index`, `projectTools`, `browserTools`, `testTools`, `agentTools`, `agentGuard`), shared
 chunks, preload, renderer and assets. `Contents/Resources/app/` is intentionally
 unpacked: existing resource paths, dynamic Playwright resolution, and tool scripts run
 with `ELECTRON_RUN_AS_NODE=1` keep working. Electron's RunAsNode fuse is left enabled.
@@ -238,6 +238,16 @@ per run, independent of `projectTools` and MCP UI visibility). `agy` workers rec
 screenshot fallback command over the same bundled Playwright runtime. Read-only roles, chat,
 title generation and image generation do not receive browser access.
 
+**Quiet test runner for workers.** Unguarded worker runs also receive the built-in `aide_tests`
+MCP server (`out/main/testTools.js`, tool `run_tests`) for Claude Code and OpenRouter, and a
+CLI fallback over the same entry for Codex, `agy` and `cursor`. Codex invokes the CLI through its
+sandboxed shell so test code retains the workspace-write restrictions. Passing commands return only a short
+`PASSED` line; failing commands return only extracted test/compiler error details and a path to the
+full log in a private temporary directory removed when the run ends. Read-only roles, chat, title
+generation, image generation and guarded (`agentGuard`) tasks never receive `aide_tests`.
+Every command must pass the irreversible-command and path rules before execution. Calls share one
+timeout budget across commands; cancellation kills test processes and removes temporary dependency links.
+
 **MCP connections.** (The MCP settings UI is temporarily hidden behind `SHOW_MCP_SETTINGS` in `src/renderer/src/lib/features.ts`.) Add servers from **Settings → MCP servers** (menu button at the top right of the title bar, or the command palette) using OAuth,
 a bearer token, a custom authentication header, or a local stdio command. Choose
 connections per project in Project settings. Credentials use system-encrypted
@@ -303,6 +313,7 @@ src/main/agents     claude / codex CLI adapters and stream parsers
 src/main/orchestration  pipeline, prompts, worker routing, CLAUDE.md/AGENTS.md context
 src/main/projectTools   built-in aide_project MCP server (stdio, out/main/projectTools.js)
 src/main/browserTools   built-in aide_browser Playwright MCP & agy CLI (out/main/browserTools.js)
+src/main/testTools      built-in aide_tests quiet test runner MCP & CLI (out/main/testTools.js)
 src/preload         typed window.aide bridge
 src/renderer        React UI (board, task drawer, terminal, settings)
 src/shared          types shared by both sides

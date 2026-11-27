@@ -3,6 +3,7 @@ import { StringDecoder } from 'node:string_decoder'
 import { AGENT_TOOLS_SERVER } from '@shared/agentTools'
 import { BROWSER_TOOLS_SERVER } from '@shared/browserTools'
 import { PROJECT_TOOLS_SERVER } from '@shared/projectTools'
+import { TEST_TOOLS_CALL_TIMEOUT_MS, TEST_TOOLS_SERVER } from '@shared/testTools'
 import type { ResolvedMcp } from '../mcp/inject'
 import { agentEnv } from '../env'
 import { flatToolName } from './bounds'
@@ -90,7 +91,7 @@ function formatMcpCallResult(raw: any, allowImages: boolean): McpToolResult {
   return { output, isError, ...(images.length ? { images } : {}) }
 }
 
-const RESERVED_MCP_NAMES = new Set([PROJECT_TOOLS_SERVER, AGENT_TOOLS_SERVER, BROWSER_TOOLS_SERVER])
+const RESERVED_MCP_NAMES = new Set([PROJECT_TOOLS_SERVER, AGENT_TOOLS_SERVER, BROWSER_TOOLS_SERVER, TEST_TOOLS_SERVER])
 
 /** Filters MCP servers in guarded runs to built-ins (aide_project, aide_agent) plus explicitly allowed user servers. */
 export function filterPermittedMcpServers(
@@ -262,7 +263,8 @@ class StdioMcpConnection implements McpConnection {
   }
 
   callTool(name: string, args: Record<string, unknown>, signal?: AbortSignal): Promise<any> {
-    return this.request('tools/call', { name, arguments: args }, CALL_TIMEOUT_MS, signal)
+    const timeoutMs = this.serverName === TEST_TOOLS_SERVER ? TEST_TOOLS_CALL_TIMEOUT_MS : CALL_TIMEOUT_MS
+    return this.request('tools/call', { name, arguments: args }, timeoutMs, signal)
   }
 
   async close(): Promise<void> {

@@ -7,6 +7,9 @@ import { git } from '../git/worktrees'
 import { canonicalPath } from '../git/paths'
 import { projectShellCommand } from '../chat/shell'
 import { withProjectRuby, type ResolvedRuby } from '../toolchain/ruby'
+import { clipExcerpt, summarizeFailure } from '../testTools/runner'
+
+export { summarizeFailure }
 
 export interface VerifyCommandResult {
   command: string
@@ -225,32 +228,6 @@ export function detectDefaultVerifyCommands(worktree: string, changedFiles: stri
     }
   }
   return commands
-}
-
-function clipExcerpt(text: string, limit: number): string {
-  if (text.length <= limit) return text
-  const marker = '\n…[truncated]…\n'
-  const head = Math.floor((limit - marker.length) / 2)
-  return `${text.slice(0, head)}${marker}${text.slice(-(limit - marker.length - head))}`
-}
-
-/** Relevant error lines with context, followed by the tail, retaining chronological order. */
-export function summarizeFailure(output: string): string {
-  const lines = output.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '').split(/\r?\n/)
-  const selected = new Set<number>()
-  for (let i = 0; i < lines.length; i++) {
-    if (/error|fail|panic|exception|✗|×|TS\d{4}|^\s*at /i.test(lines[i])) {
-      for (let j = Math.max(0, i - 1); j <= Math.min(lines.length - 1, i + 1); j++) selected.add(j)
-    }
-  }
-  for (let i = Math.max(0, lines.length - 40); i < lines.length; i++) selected.add(i)
-  const seen = new Set<string>()
-  const excerpt = [...selected].sort((a, b) => a - b).map((i) => lines[i]).filter((line) => {
-    if (seen.has(line)) return false
-    seen.add(line)
-    return true
-  }).join('\n').trim()
-  return clipExcerpt(excerpt, 3000)
 }
 
 /** Porcelain -z avoids quoting ambiguities (including spaces, renames and newlines). */

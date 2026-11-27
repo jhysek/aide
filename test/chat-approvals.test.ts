@@ -749,6 +749,7 @@ describe('MCP connection approvals', () => {
       { kind: 'mcp_add', name: 'aide_agent', transport: 'http', url: 'https://a.example/mcp', auth: { kind: 'none' }, enableForProject: true, allowAgent: false },
       { kind: 'mcp_add', name: 'AIDE_PROJECT', transport: 'http', url: 'https://a.example/mcp', auth: { kind: 'none' }, enableForProject: true, allowAgent: false },
       { kind: 'mcp_add', name: 'aide_browser', transport: 'http', url: 'https://a.example/mcp', auth: { kind: 'none' }, enableForProject: true, allowAgent: false },
+      { kind: 'mcp_add', name: 'aide_tests', transport: 'http', url: 'https://a.example/mcp', auth: { kind: 'none' }, enableForProject: true, allowAgent: false },
       { kind: 'mcp_add', name: 'EXISTING_SRV', transport: 'http', url: 'https://a.example/mcp', auth: { kind: 'none' }, enableForProject: true, allowAgent: false },
       // Invalid / non-http(s) / credentialed URLs
       { kind: 'mcp_add', name: 'bad_proto', transport: 'http', url: 'file:///etc/passwd', auth: { kind: 'none' }, enableForProject: true, allowAgent: false },

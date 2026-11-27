@@ -4,6 +4,7 @@ import { join } from 'node:path'
 import { AGENT_TOOLS_SERVER } from '@shared/agentTools'
 import { BROWSER_TOOLS_SERVER } from '@shared/browserTools'
 import { PROJECT_TOOLS_SERVER } from '@shared/projectTools'
+import { TEST_TOOLS_SERVER } from '@shared/testTools'
 import type { AgentEvent } from '@shared/types'
 import { requireRuntimeGuardCompatibility } from '../agentGuard/compatibility'
 import { codexMcpConfig } from '../mcp/config'
@@ -22,12 +23,13 @@ function permittedCodexMcpServers(
   opts: Pick<AgentRunOptions, 'mcpServers' | 'profile' | 'readOnly' | 'agentAllowedMcp'>,
   guarded: boolean
 ) {
-  const servers = opts.mcpServers ?? []
+  // Test code must run through Codex's sandboxed shell, even if a caller supplies this server.
+  const servers = (opts.mcpServers ?? []).filter((s) => s.name.toLowerCase() !== TEST_TOOLS_SERVER)
   if (!guarded) return servers
   const allowBrowser = (opts.profile ?? 'agent') !== 'agent' && !opts.readOnly
   const allowedUser = new Set(
     (opts.agentAllowedMcp ?? []).filter(
-      (name) => ![PROJECT_TOOLS_SERVER, AGENT_TOOLS_SERVER, BROWSER_TOOLS_SERVER].includes(name.toLowerCase())
+      (name) => ![PROJECT_TOOLS_SERVER, AGENT_TOOLS_SERVER, BROWSER_TOOLS_SERVER, TEST_TOOLS_SERVER].includes(name.toLowerCase())
     )
   )
   return servers.filter(

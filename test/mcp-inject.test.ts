@@ -7,7 +7,7 @@ vi.mock('../src/main/mcp/registry', () => ({ listServers: vi.fn(() => []), getSe
 import { spawnLines } from '../src/main/agents/process'
 import { getProject } from '../src/main/repo'
 import { listServers } from '../src/main/mcp/registry'
-import { builtinAgentTools, builtinBrowserTools, builtinProjectTools, mcpRunMessage, resolveMcpForRun } from '../src/main/mcp/inject'
+import { builtinAgentTools, builtinBrowserTools, builtinProjectTools, builtinTestTools, mcpRunMessage, resolveMcpForRun } from '../src/main/mcp/inject'
 import { codexMcpConfig } from '../src/main/mcp/config'
 import { claudeAdapter } from '../src/main/agents/claudeAdapter'
 import { codexAdapter } from '../src/main/agents/codexAdapter'
@@ -113,12 +113,13 @@ describe('MCP agent injection', () => {
         { name: 'aide_project', transport: 'stdio', command: 'node', headers: {} },
         { name: 'aide_agent', transport: 'stdio', command: 'node', headers: {} },
         { name: 'aide_browser', transport: 'stdio', command: 'node', headers: {} },
+        { name: 'aide_tests', transport: 'stdio', command: 'node', headers: {} },
         { name: 'github', transport: 'http', url: 'https://gh.example/mcp', headers: {} },
         { name: 'other', transport: 'http', url: 'https://other.example/mcp', headers: {} }
       ]
-      expect(filterPermittedMcpServers(all, false).map((s) => s.name)).toEqual(['aide_project', 'aide_agent', 'aide_browser', 'github', 'other'])
+      expect(filterPermittedMcpServers(all, false).map((s) => s.name)).toEqual(['aide_project', 'aide_agent', 'aide_browser', 'aide_tests', 'github', 'other'])
       expect(filterPermittedMcpServers(all, true).map((s) => s.name)).toEqual(['aide_project', 'aide_agent'])
-      expect(filterPermittedMcpServers(all, true, ['github', 'aide_browser']).map((s) => s.name)).toEqual(['aide_project', 'aide_agent', 'github'])
+      expect(filterPermittedMcpServers(all, true, ['github', 'aide_browser', 'aide_tests']).map((s) => s.name)).toEqual(['aide_project', 'aide_agent', 'github'])
     })
   })
   it('writes a private Claude config, expands env references and allows read-only MCP tools', async () => {
@@ -275,6 +276,73 @@ describe('MCP agent injection', () => {
       const args = vi.mocked(spawnLines).mock.calls[0][1]
       expect(args).toContain('sandbox_workspace_write.network_access=true')
       expect(args.join(' ')).toContain('mcp_servers.aide_browser={enabled=true,command="/app/Electron",args=["/app/out/main/browserTools.js"],env={"ELECTRON_RUN_AS_NODE"="1","AIDE_BROWSER_OUTPUT_DIR"="/tmp/aide-browser-x/output"},default_tools_approval_mode="approve"}')
+    })
+  })
+
+  describe('built-in test tools', () => {
+    const testTools = { file: '/tmp/aide-tests-x/context.json', script: '/app/out/main/testTools.js', execPath: '/app/Electron' }
+    const user = (name: string, allowReadOnlyRoles = false) => ({
+      id: name, name, transport: 'stdio' as const, command: 'node', args: ['x.js'], auth: { kind: 'none' as const }, enabledByDefault: true, allowReadOnlyRoles, allowAgent: false
+    })
+
+    it('defaults to the Electron binary run as Node with private context path', () => {
+      const server = builtinTestTools(testTools.file, testTools.script)
+      expect(server).toEqual({
+        name: 'aide_tests',
+        transport: 'stdio',
+        command: process.execPath,
+        args: [testTools.script],
+        env: { ELECTRON_RUN_AS_NODE: '1', AIDE_TEST_TOOLS_CONTEXT: testTools.file },
+        headers: {}
+      })
+    })
+
+    it('merges aide_tests and reserves aide_tests case-insensitively even when testTools is absent', async () => {
+      vi.mocked(listServers).mockReturnValue([user('aide_tests', true), user('AIDE_TESTS', true), user('custom', true)])
+      const withBuiltIn = await resolveMcpForRun({ projectId: 'p', readOnly: false, provider: 'claude', testTools })
+      expect(withBuiltIn.servers.map((s) => s.name)).toEqual(['aide_tests', 'custom'])
+      expect(withBuiltIn.skipped).toEqual([
+        expect.stringContaining('"aide_tests" skipped: the name is reserved'),
+        expect.stringContaining('"AIDE_TESTS" skipped: the name is reserved')
+      ])
+
+      const withoutBuiltIn = await resolveMcpForRun({ projectId: 'p', readOnly: true, provider: 'claude' })
+      expect(withoutBuiltIn.servers.map((s) => s.name)).toEqual(['custom'])
+      expect(withoutBuiltIn.skipped).toHaveLength(2)
+
+      const cursorRes = await resolveMcpForRun({ projectId: 'p', readOnly: false, provider: 'cursor', testTools })
+      expect(cursorRes.servers).toEqual([])
+
+      const codexRes = await resolveMcpForRun({ projectId: 'p', readOnly: false, provider: 'codex', testTools })
+      expect(codexRes.servers.map((s) => s.name)).toEqual(['custom'])
+      expect(codexRes.skipped).toHaveLength(2)
+    })
+
+    it('allows aide_tests in Claude workers but excludes it from Codex worker launches and config', async () => {
+      const testServer = builtinTestTools(testTools.file, testTools.script, testTools.execPath)
+      const userServer: ResolvedMcp = { name: 'custom_user', transport: 'stdio', command: 'node', args: ['u.js'], headers: {} }
+      await claudeAdapter.run({
+        ...options,
+        readOnly: false,
+        webSearch: true,
+        mcpServers: [testServer, userServer]
+      }, () => {}).result
+      const [, claudeArgs, claudeOpts] = vi.mocked(spawnLines).mock.calls[0]
+      expect(claudeArgs[claudeArgs.indexOf('--allowedTools') + 1]).toBe('WebSearch,WebFetch,mcp__aide_tests')
+      expect(Number(claudeOpts.env?.MCP_TOOL_TIMEOUT)).toBeGreaterThanOrEqual(1920_000)
+
+      vi.mocked(spawnLines).mockClear()
+      await codexAdapter.run({
+        ...options,
+        profile: 'worker',
+        readOnly: false,
+        mcpServers: [testServer, { ...testServer, name: 'AIDE_TESTS' }]
+      }, () => {}).result
+      const codexArgs = vi.mocked(spawnLines).mock.calls[0][1].join(' ')
+      expect(codexArgs).toContain('workspace-write')
+      expect(codexArgs.toLowerCase()).not.toContain('mcp_servers.aide_tests')
+      expect(codexArgs).not.toContain('default_tools_approval_mode="approve"')
+      expect(codexMcpConfig([testServer, { ...testServer, name: 'AIDE_TESTS' }]).args).toEqual([])
     })
   })
 })

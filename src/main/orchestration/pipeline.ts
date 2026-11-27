@@ -33,6 +33,10 @@ import { BROWSER_TOOLS_SERVER } from '@shared/browserTools'
 import { browserCliInstructions, browserMcpInstructions } from '../browserTools/instructions'
 import { createBrowserRunDir, type BrowserRunDir } from '../browserTools/runDir'
 import { browserToolsScript } from '../browserTools/script'
+import { TEST_TOOLS_SERVER } from '@shared/testTools'
+import { testCliInstructions, testMcpInstructions } from '../testTools/instructions'
+import { createTestToolsRunDir, type TestToolsRunDir } from '../testTools/runDir'
+import { testToolsScript } from '../testTools/script'
 import type { ReviewContext } from '@shared/projectTools'
 import {
   captureReviewContext,
@@ -327,6 +331,10 @@ type RunOpts = Omit<AgentRunOptions, 'model' | 'prompt'> & {
   /** The orchestrator plan the run follows; served by the project tools' task_details. */
   planInstructions?: string
   acceptanceCriteria?: string[]
+  /** Verification commands planned for this task; used as `aide_tests` defaults when no project settings are configured. */
+  verificationCommands?: string[]
+  /** Main checkout root when running in a task worktree (used by `aide_tests` to link missing gitignored node_modules). */
+  repoPath?: string
   /** Absolute paths of attached documents (Markdown, text, PDF) readable via native file tools. */
   documents?: string[]
   /** The user explicitly chose this exact agent; it is not replaced by a subscription candidate. */
@@ -464,6 +472,8 @@ async function runOnce(
     repoDesc,
     planInstructions,
     acceptanceCriteria,
+    verificationCommands,
+    repoPath: runRepoPath,
     documents,
     ...baseAgentOpts
   } = opts
@@ -527,6 +537,7 @@ async function runOnce(
   const checkWorkspaceGit = opts.cwd === project.path ? watchWorkspaceGit(project.path) : () => null
   let cleanupTools: (() => void) | null = null
   let browserRun: BrowserRunDir | null = null
+  let testRun: TestToolsRunDir | null = null
   let reference: Awaited<ReturnType<typeof nativeReviewPacket>> | null = null
   let taskGuard: Awaited<ReturnType<typeof prepareTaskGuard>> | undefined
   try {
@@ -534,10 +545,37 @@ async function runOnce(
       taskGuard = await prepareTaskGuard(task, opts.cwd, agent.provider, launchProfile, !!opts.readOnly)
       if (taskGuard) agentOpts.guard = taskGuard
     }
-    // Browser MCP/CLI can mutate external services outside the task guard's enforcement.
+    // Browser and test runner MCP/CLI can run commands or mutate external services outside the task guard's enforcement.
     const browserScript = !task.agentGuard && launchProfile === 'worker' ? browserToolsScript() : null
     if (browserScript) browserRun = createBrowserRunDir()
+    const testScript = !task.agentGuard && launchProfile === 'worker' && !opts.readOnly ? testToolsScript() : null
+    if (testScript) {
+      const configured =
+        task.repo && task.repo !== WORKSPACE_TARGET
+          ? getVerifyCommands(project.settings.verifyCommands, task.repo)
+          : []
+      const planned = verificationCommands ?? []
+      const defaultCommands = configured.length
+        ? configured.map((command) => ({ command }))
+        : planned.length
+          ? planned.map((command) => ({ command }))
+          : detectDefaultVerifyCommands(opts.cwd, []).map((spec) =>
+              spec.reason === 'dependencies not installed' &&
+              runRepoPath &&
+              runRepoPath !== opts.cwd &&
+              existsSync(join(runRepoPath, 'node_modules'))
+                ? { command: spec.command }
+                : spec
+            )
+      testRun = createTestToolsRunDir({
+        cwd: opts.cwd,
+        defaultCommands,
+        ...(runRepoPath && runRepoPath !== opts.cwd ? { repoPath: runRepoPath } : {})
+      })
+    }
     const supportsPerRunMcp = adapterCapabilities(agent.provider).perRunMcp
+    // Codex MCP servers run outside workspace-write; the test CLI must inherit its shell sandbox.
+    const supportsTestMcp = supportsPerRunMcp && agent.provider !== 'codex'
     const browserImageResponses: 'allow' | 'omit' = (() => {
       if (agent.provider !== 'openrouter') return 'allow'
       try {
@@ -566,6 +604,9 @@ async function runOnce(
           ...(projectTools ? { projectTools } : {}),
           ...(browserRun && browserScript && supportsPerRunMcp
             ? { browserTools: { outputDir: browserRun.outputDir, script: browserScript, imageResponses: browserImageResponses } }
+            : {}),
+          ...(testRun && testScript && supportsTestMcp
+            ? { testTools: { file: testRun.contextFile, script: testScript } }
             : {})
         })
     })
@@ -705,7 +746,16 @@ async function runOnce(
         browserAppend = browserCliInstructions({ execPath: process.execPath, script: browserScript, outputDir: browserRun.outputDir })
       }
     }
-    agentOpts.systemAppend = [baseSystemAppend, browserAppend].filter((s) => s.trim()).join('\n\n') || undefined
+    let testAppend = ''
+    if (testRun && testScript) {
+      agentOpts.readablePaths = [...(agentOpts.readablePaths ?? []), testRun.readableLogAnchor]
+      if (prepared.capabilities.perRunMcp && prepared.mcpServers.some((s) => s.name === TEST_TOOLS_SERVER)) {
+        testAppend = testMcpInstructions()
+      } else if (agent.provider === 'codex' || !prepared.capabilities.perRunMcp) {
+        testAppend = testCliInstructions({ execPath: process.execPath, script: testScript, contextFile: testRun.contextFile })
+      }
+    }
+    agentOpts.systemAppend = [baseSystemAppend, browserAppend, testAppend].filter((s) => s.trim()).join('\n\n') || undefined
     metrics.resumed = !!agentOpts.resumeSessionId
     metrics.stateDigest = digest({ prompt: agentOpts.prompt, fingerprints })
     metrics.promptChars = agentOpts.prompt.length
@@ -758,6 +808,7 @@ async function runOnce(
     repo.addRunEvent(run.id, task.id, metrics)
     cleanupTools?.()
     browserRun?.cleanup()
+    testRun?.cleanup()
     reference?.cleanup()
     taskGuard?.cleanup()
     ctl.current = null
@@ -1199,6 +1250,8 @@ async function runPipeline(ctl: Control, taskId: string, opts: StartOptions): Pr
         images,
         documents,
         planInstructions,
+        verificationCommands: planVerification,
+        ...(isWorkspace ? {} : { repoPath }),
         resumeSessionId: sessionId,
         repoCtx,
         repoDesc,

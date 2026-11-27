@@ -6,6 +6,7 @@ import { getMcpOAuth } from './oauth'
 import { PROJECT_TOOLS_CONTEXT_ENV, PROJECT_TOOLS_SERVER } from '@shared/projectTools'
 import { BROWSER_TOOLS_EXECUTABLE_ENV, BROWSER_TOOLS_OUTPUT_DIR_ENV, BROWSER_TOOLS_SERVER } from '@shared/browserTools'
 import { AGENT_TOOLS_CONTEXT_ENV, AGENT_TOOLS_SERVER } from '@shared/agentTools'
+import { TEST_TOOLS_CONTEXT_ENV, TEST_TOOLS_SERVER } from '@shared/testTools'
 
 /** Main-process only. Never expose these headers over IPC or in argv. */
 export interface ResolvedMcp {
@@ -68,6 +69,21 @@ export function builtinBrowserTools(
   return { name: BROWSER_TOOLS_SERVER, transport: 'stdio', command: execPath, args, env, headers: {} }
 }
 
+/**
+ * The built-in quiet test runner MCP server (src/main/testTools/server.ts), run by the Electron
+ * binary as plain Node. `contextFile` is the run's private context file (mode 0600, no secrets).
+ */
+export function builtinTestTools(contextFile: string, script: string, execPath: string = process.execPath): ResolvedMcp {
+  return {
+    name: TEST_TOOLS_SERVER,
+    transport: 'stdio',
+    command: execPath,
+    args: [script],
+    env: { ELECTRON_RUN_AS_NODE: '1', [TEST_TOOLS_CONTEXT_ENV]: contextFile },
+    headers: {}
+  }
+}
+
 /** Ensures `aide_browser` omits image payloads for models that do not support image inputs. */
 export function withBrowserImagePolicy(servers: ResolvedMcp[] | undefined, allowImages: boolean): ResolvedMcp[] | undefined {
   if (!servers?.length || allowImages) return servers
@@ -82,7 +98,7 @@ export function withBrowserImagePolicy(servers: ResolvedMcp[] | undefined, allow
   })
 }
 
-export async function resolveMcpForRun({ projectId, readOnly, provider, projectTools, browserTools, agentTools, agent }: {
+export async function resolveMcpForRun({ projectId, readOnly, provider, projectTools, browserTools, testTools, agentTools, agent }: {
   projectId: string
   readOnly: boolean
   provider: Provider
@@ -90,6 +106,8 @@ export async function resolveMcpForRun({ projectId, readOnly, provider, projectT
   projectTools?: { file: string; script: string; execPath?: string }
   /** Adds the built-in `aide_browser` server (worker profile only). */
   browserTools?: { outputDir: string; script: string; execPath?: string; imageResponses?: 'allow' | 'omit' }
+  /** Adds `aide_tests` for unguarded workers except Codex, which uses its sandboxed CLI fallback. */
+  testTools?: { file: string; script: string; execPath?: string }
   agentTools?: { file: string; script: string; execPath?: string }
   /** Agent runs receive the explicit built-ins above plus user servers opted in with `allowAgent`.
    * The launch profile separately enforces codexApps:false. */
@@ -116,7 +134,8 @@ export async function resolveMcpForRun({ projectId, readOnly, provider, projectT
     ...(agentTools ? [builtinAgentTools(agentTools.file, agentTools.script, agentTools.execPath)] : []),
     ...(browserTools
       ? [builtinBrowserTools(browserTools.outputDir, browserTools.script, browserTools.execPath, { imageResponses: browserTools.imageResponses })]
-      : [])
+      : []),
+    ...(testTools && provider !== 'codex' ? [builtinTestTools(testTools.file, testTools.script, testTools.execPath)] : [])
   ]
   const skipped: string[] = []
   const agentAllowed: string[] = []
@@ -132,6 +151,10 @@ export async function resolveMcpForRun({ projectId, readOnly, provider, projectT
     }
     if ((browserTools || isAgentRun) && server.name.toLowerCase() === BROWSER_TOOLS_SERVER) {
       skipped.push(`MCP server "${server.name}" skipped: the name is reserved for aIDE's built-in browser tools; rename the server.`)
+      continue
+    }
+    if (server.name.toLowerCase() === TEST_TOOLS_SERVER) {
+      skipped.push(`MCP server "${server.name}" skipped: the name is reserved for aIDE's built-in test tools; rename the server.`)
       continue
     }
     if (isAgentRun && !server.allowAgent) {

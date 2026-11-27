@@ -29,6 +29,9 @@ import * as worktrees from '../src/main/git/worktrees'
 import * as browserScript from '../src/main/browserTools/script'
 import * as browserRunDir from '../src/main/browserTools/runDir'
 import { BROWSER_TOOLS_SERVER } from '../src/shared/browserTools'
+import * as testScript from '../src/main/testTools/script'
+import * as testRunDir from '../src/main/testTools/runDir'
+import { TEST_TOOLS_SERVER } from '../src/shared/testTools'
 
 // Only the model/process boundary is fake. Task service, locks, pipeline,
 // worktrees, guard preparation, scope checks and action dispatch are real.
@@ -127,28 +130,40 @@ afterEach(async () => {
 })
 
 describe('production guarded task executor and pipeline', () => {
-  it.each([true, false])('only attaches an available browser artifact to unguarded workers (guarded=%s)', async (guarded) => {
+  it.each([true, false])('only attaches available browser and test artifacts to unguarded workers (guarded=%s)', async (guarded) => {
     const artifact = join(dir, 'artifacts', 'browserTools.js')
+    const testArtifact = join(dir, 'artifacts', 'testTools.js')
     writeFileSync(artifact, '// available browser entry fixture\n')
+    writeFileSync(testArtifact, '// available test runner entry fixture\n')
     vi.spyOn(browserScript, 'browserToolsScript').mockReturnValue(artifact)
+    vi.spyOn(testScript, 'testToolsScript').mockReturnValue(testArtifact)
     const createBrowserRunDir = vi.spyOn(browserRunDir, 'createBrowserRunDir')
+    const createTestToolsRunDir = vi.spyOn(testRunDir, 'createTestToolsRunDir')
     const t = task()
     if (guarded) await dispatch(session, 'start_task', { taskId: t.id, followUp: false })
     else startTask(t.id)
     await vi.waitFor(() => expect(launches).toHaveLength(1))
     const opts = launches[0].opts
     expect(opts.mcpServers?.some((server) => server.name === BROWSER_TOOLS_SERVER) ?? false).toBe(!guarded)
+    expect(opts.mcpServers?.some((server) => server.name === TEST_TOOLS_SERVER) ?? false).toBe(!guarded)
     expect(opts.systemAppend?.includes('Browser verification:') ?? false).toBe(!guarded)
+    expect(opts.systemAppend?.includes('aide_tests.run_tests') ?? false).toBe(!guarded)
     expect(opts.systemAppend ?? '').not.toContain('Playwright CLI fallback')
+    expect(opts.systemAppend ?? '').not.toContain('Test runner (CLI fallback')
     if (guarded) {
       expect(opts.guard).toBeDefined()
       expect(createBrowserRunDir).not.toHaveBeenCalled()
+      expect(createTestToolsRunDir).not.toHaveBeenCalled()
       expect(opts.readablePaths ?? []).toEqual([])
     } else {
       expect(createBrowserRunDir).toHaveBeenCalledOnce()
+      expect(createTestToolsRunDir).toHaveBeenCalledOnce()
       const run = createBrowserRunDir.mock.results[0].value
+      const tRun = createTestToolsRunDir.mock.results[0].value
       expect(opts.readablePaths).toContain(run.readableAnchor)
+      expect(opts.readablePaths).toContain(tRun.readableLogAnchor)
       expect(opts.mcpServers?.find((server) => server.name === BROWSER_TOOLS_SERVER)?.args).toContain(artifact)
+      expect(opts.mcpServers?.find((server) => server.name === TEST_TOOLS_SERVER)?.args).toContain(testArtifact)
     }
     launches[0].finish()
     await stopped(t.id)

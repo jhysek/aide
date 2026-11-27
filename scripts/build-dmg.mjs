@@ -8,7 +8,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 export const policy = Object.freeze({
   productName: 'aIDE',
   bundleId: 'dev.aide.desktop',
-  mainEntries: ['index', 'projectTools', 'browserTools', 'agentTools', 'agentGuard'],
+  mainEntries: ['index', 'projectTools', 'browserTools', 'testTools', 'agentTools', 'agentGuard'],
   nativeModules: ['better-sqlite3', 'node-pty']
 })
 const defaultRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..')

@@ -5,6 +5,7 @@ import { AGENT_TOOLS_SERVER } from '@shared/agentTools'
 import { BROWSER_TOOLS_SERVER } from '@shared/browserTools'
 import { CLAUDE_DENY_RULES, isAidePrivateTempName } from '@shared/irreversible'
 import { PROJECT_TOOLS_SERVER } from '@shared/projectTools'
+import { TEST_TOOLS_CALL_TIMEOUT_MS, TEST_TOOLS_SERVER } from '@shared/testTools'
 import { requireRuntimeGuardCompatibility } from '../agentGuard/compatibility'
 import { inside } from '../agentGuard/paths'
 import { aidePrivateTempDirs } from '../agentGuard/temp'
@@ -41,14 +42,14 @@ function permittedMcpServers(
   const allowBrowser = (opts.profile ?? 'agent') !== 'agent' && !opts.readOnly
   const allowedUser = new Set(
     (opts.agentAllowedMcp ?? []).filter(
-      (name) => ![PROJECT_TOOLS_SERVER, AGENT_TOOLS_SERVER, BROWSER_TOOLS_SERVER].includes(name.toLowerCase())
+      (name) => ![PROJECT_TOOLS_SERVER, AGENT_TOOLS_SERVER, BROWSER_TOOLS_SERVER, TEST_TOOLS_SERVER].includes(name.toLowerCase())
     )
   )
   return servers.filter(
     (s) =>
       s.name === PROJECT_TOOLS_SERVER ||
       s.name === AGENT_TOOLS_SERVER ||
-      (allowBrowser && s.name === BROWSER_TOOLS_SERVER) ||
+      (allowBrowser && (s.name === BROWSER_TOOLS_SERVER || s.name === TEST_TOOLS_SERVER)) ||
       allowedUser.has(s.name)
   )
 }
@@ -289,11 +290,17 @@ export const claudeAdapter: AgentAdapter = {
           ]
           args.push('--disallowedTools', disallowed.join(','))
         }
-        // The built-in project, browser (when permitted), and guarded agent tools are allowed without a classifier round-trip.
+        // The built-in project, browser, test runner (when permitted), and guarded agent tools are allowed without a classifier round-trip.
         const allowed = [
           ...(opts.webSearch ? ['WebSearch', 'WebFetch'] : []),
           ...mcpServers
-            .filter((s) => s.name === PROJECT_TOOLS_SERVER || s.name === BROWSER_TOOLS_SERVER || (guarded && s.name === AGENT_TOOLS_SERVER))
+            .filter(
+              (s) =>
+                s.name === PROJECT_TOOLS_SERVER ||
+                s.name === BROWSER_TOOLS_SERVER ||
+                s.name === TEST_TOOLS_SERVER ||
+                (guarded && s.name === AGENT_TOOLS_SERVER)
+            )
             .map((s) => `mcp__${s.name}`)
         ]
         if (allowed.length) args.push('--allowedTools', allowed.join(','))
@@ -311,10 +318,14 @@ export const claudeAdapter: AgentAdapter = {
 
       // CLAUDE_CONFIG_DIR selects the subscription account; it wins over any inherited value.
       // CLAUDE_CODE_EFFORT_LEVEL sets the per-run reasoning effort without mutating global settings.
+      const hasTestTools = mcpServers.some((s) => s.name === TEST_TOOLS_SERVER)
       const env = {
         ...mcp.env,
         ...accountEnv('claude', opts.accountId),
-        ...(opts.effort ? { CLAUDE_CODE_EFFORT_LEVEL: opts.effort } : {})
+        ...(opts.effort ? { CLAUDE_CODE_EFFORT_LEVEL: opts.effort } : {}),
+        ...(hasTestTools
+          ? { MCP_TOOL_TIMEOUT: String(Math.max(Number(process.env.MCP_TOOL_TIMEOUT) || 0, TEST_TOOLS_CALL_TIMEOUT_MS)) }
+          : {})
       }
       proc = spawnLines(
         'claude',

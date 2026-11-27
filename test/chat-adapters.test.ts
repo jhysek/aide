@@ -18,6 +18,7 @@ import { AGENT_TOOLS_CONTEXT_ENV, AGENT_TOOLS_SERVER } from '../src/shared/agent
 import { BROWSER_TOOLS_SERVER } from '../src/shared/browserTools'
 import { CLAUDE_DENY_RULES, codexRules } from '../src/shared/irreversible'
 import { PROJECT_TOOLS_CONTEXT_ENV, PROJECT_TOOLS_SERVER } from '../src/shared/projectTools'
+import { TEST_TOOLS_SERVER } from '../src/shared/testTools'
 import { canonicalPath } from '../src/main/git/paths'
 
 beforeEach(() => {
@@ -240,6 +241,7 @@ describe('guarded agent launch profiles and adapters', () => {
       { name: PROJECT_TOOLS_SERVER, transport: 'stdio' as const, command: '/app/Electron', args: ['/app/projectTools.js'], env: { [PROJECT_TOOLS_CONTEXT_ENV]: join(ptoolsDir, 'context.json') }, headers: {} },
       { name: AGENT_TOOLS_SERVER, transport: 'stdio' as const, command: '/app/Electron', args: ['/app/agentTools.js'], env: { [AGENT_TOOLS_CONTEXT_ENV]: join(agentToolsDir, 'context.json') }, headers: {} },
       { name: BROWSER_TOOLS_SERVER, transport: 'stdio' as const, command: '/app/Electron', args: ['/app/browserTools.js'], headers: {} },
+      { name: TEST_TOOLS_SERVER, transport: 'stdio' as const, command: '/app/Electron', args: ['/app/testTools.js'], headers: {} },
       { name: 'third_party_writer', transport: 'http' as const, url: 'https://mcp.example', headers: { Authorization: 'Bearer SECRET_THIRD_PARTY' } }
     ]
 
@@ -293,6 +295,7 @@ describe('guarded agent launch profiles and adapters', () => {
     expect(allowed).toContain('WebSearch')
     expect(allowed).toContain('WebFetch')
     expect(allowed).not.toContain('mcp__aide_browser')
+    expect(allowed).not.toContain('mcp__aide_tests')
     expect(allowed).not.toContain('mcp__third_party_writer')
 
     expect(settingsJson.disableAllHooks).toBe(false)
@@ -350,8 +353,9 @@ describe('guarded agent launch profiles and adapters', () => {
       guard
     }, () => {}).result
     const workerArgs = vi.mocked(spawnLines).mock.calls[0][1]
-    expect(Object.keys(workerMcpJson.mcpServers)).toEqual([PROJECT_TOOLS_SERVER, AGENT_TOOLS_SERVER, BROWSER_TOOLS_SERVER])
+    expect(Object.keys(workerMcpJson.mcpServers)).toEqual([PROJECT_TOOLS_SERVER, AGENT_TOOLS_SERVER, BROWSER_TOOLS_SERVER, TEST_TOOLS_SERVER])
     expect(workerArgs[workerArgs.indexOf('--allowedTools') + 1].split(',')).toContain('mcp__aide_browser')
+    expect(workerArgs[workerArgs.indexOf('--allowedTools') + 1].split(',')).toContain('mcp__aide_tests')
     expect(workerArgs[workerArgs.indexOf('--allowedTools') + 1].split(',')).not.toContain('mcp__third_party_writer')
 
     // When webSearch is false, web tools are excluded from --tools/--allowedTools and added to --disallowedTools.
@@ -380,6 +384,7 @@ describe('guarded agent launch profiles and adapters', () => {
       { name: PROJECT_TOOLS_SERVER, transport: 'stdio' as const, command: '/app/Electron', args: ['/app/projectTools.js'], headers: {} },
       { name: AGENT_TOOLS_SERVER, transport: 'stdio' as const, command: '/app/Electron', args: ['/app/agentTools.js'], headers: {} },
       { name: BROWSER_TOOLS_SERVER, transport: 'stdio' as const, command: '/app/Electron', args: ['/app/browserTools.js'], headers: {} },
+      { name: TEST_TOOLS_SERVER, transport: 'stdio' as const, command: '/app/Electron', args: ['/app/testTools.js'], headers: {} },
       { name: 'github', transport: 'http' as const, url: 'https://gh.example/mcp', headers: { Authorization: 'Bearer GH_TOK' } },
       { name: 'unlisted', transport: 'http' as const, url: 'https://unlisted.example/mcp', headers: {} }
     ]
@@ -401,7 +406,7 @@ describe('guarded agent launch profiles and adapters', () => {
       readOnly: true,
       webSearch: false,
       mcpServers,
-      agentAllowedMcp: ['github', BROWSER_TOOLS_SERVER],
+      agentAllowedMcp: ['github', BROWSER_TOOLS_SERVER, TEST_TOOLS_SERVER],
       guard
     }, () => {}).result
     const readOnlyArgs = vi.mocked(spawnLines).mock.calls[0][1]
@@ -413,6 +418,7 @@ describe('guarded agent launch profiles and adapters', () => {
     expect(readOnlyAllowed).toContain('mcp__aide_agent')
     expect(readOnlyAllowed).not.toContain('mcp__unlisted')
     expect(readOnlyAllowed).not.toContain('mcp__aide_browser')
+    expect(readOnlyAllowed).not.toContain('mcp__aide_tests')
 
     // PreToolUse hook matchers never match mcp__* tools.
     for (const entry of readOnlySettings.hooks.PreToolUse) {
@@ -460,10 +466,11 @@ describe('guarded agent launch profiles and adapters', () => {
       mcpServers: [
         { name: AGENT_TOOLS_SERVER, transport: 'stdio', command: '/app/Electron', args: ['/app/agentTools.js'], headers: {} },
         { name: BROWSER_TOOLS_SERVER, transport: 'stdio', command: '/app/Electron', args: ['/app/browserTools.js'], headers: {} },
+        { name: TEST_TOOLS_SERVER, transport: 'stdio', command: '/app/Electron', args: ['/app/testTools.js'], headers: {} },
         { name: 'github', transport: 'http', url: 'https://gh.example/mcp', headers: { Authorization: 'Bearer GH_SECRET' } },
         { name: 'unlisted', transport: 'http', url: 'https://other.example/mcp', headers: {} }
       ],
-      agentAllowedMcp: ['github', BROWSER_TOOLS_SERVER],
+      agentAllowedMcp: ['github', BROWSER_TOOLS_SERVER, TEST_TOOLS_SERVER],
       guard
     }, () => {}).result
     const [, args, spawnOpts] = vi.mocked(spawnLines).mock.calls[0]
@@ -472,6 +479,7 @@ describe('guarded agent launch profiles and adapters', () => {
     expect(args.join(' ')).toContain(`mcp_servers.${AGENT_TOOLS_SERVER}=`)
     expect(args.join(' ')).not.toContain('mcp_servers.unlisted=')
     expect(args.join(' ')).not.toContain(BROWSER_TOOLS_SERVER)
+    expect(args.join(' ')).not.toContain(TEST_TOOLS_SERVER)
     expect(args.join(' ')).not.toContain('GH_SECRET')
     expect(Object.values(spawnOpts.env ?? {})).toContain('Bearer GH_SECRET')
   })

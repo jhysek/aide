@@ -9,6 +9,7 @@ import { BROWSER_TOOLS_SERVER } from '@shared/browserTools'
 import { getDeployCommand } from '@shared/deployCommands'
 import type { McpServerConfig } from '@shared/mcp'
 import { PROJECT_TOOLS_SERVER } from '@shared/projectTools'
+import { TEST_TOOLS_SERVER } from '@shared/testTools'
 import { getDb, schema } from '../db'
 import { emit } from '../events'
 import * as repo from '../repo'
@@ -76,7 +77,7 @@ class StaleApproval extends Error {}
 class ChatConflict extends Error {}
 
 type McpApprovalAction = Extract<ChatApprovalAction, { kind: 'mcp_add' | 'mcp_enable' | 'mcp_disable' }>
-const RESERVED_MCP_NAMES = new Set([AGENT_TOOLS_SERVER, PROJECT_TOOLS_SERVER, BROWSER_TOOLS_SERVER])
+const RESERVED_MCP_NAMES = new Set([AGENT_TOOLS_SERVER, PROJECT_TOOLS_SERVER, BROWSER_TOOLS_SERVER, TEST_TOOLS_SERVER])
 const SECRET_URL_PARAM_RE = /token|key|secret|password|auth|sig/i
 const SECRET_ENV_KEY_RE = /token|secret|password|passwd|api[_-]?key|auth|credential|private/i
 const SECRET_ARG_FLAG_RE = /^--?(?:[\w-]*[-_])?(?:token|api[-_]?key|password|passwd|secret)(?:=.*)?$/i

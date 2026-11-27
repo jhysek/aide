@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { BROWSER_TOOLS_SERVER } from '@shared/browserTools'
 import { AGENT_TOOLS_SERVER } from '@shared/agentTools'
+import { TEST_TOOLS_SERVER } from '@shared/testTools'
 import type { ResolvedMcp } from './inject'
 
 /** JSON escaping is valid in a TOML basic string; TOML also requires escaping DEL. */
@@ -30,6 +31,8 @@ export function codexMcpConfig(servers: ResolvedMcp[]): { args: string[]; env?: 
   const args: string[] = []
   const env: Record<string, string> = {}
   for (const [index, s] of servers.entries()) {
+    // MCP runs outside Codex's sandbox; tests must use the shell CLI fallback instead.
+    if (s.name.toLowerCase() === TEST_TOOLS_SERVER) continue
     if (s.transport === 'sse') continue // Filtered and logged by resolveMcpForRun.
     const fields: Record<string, string> = { enabled: 'true' }
     if (s.transport === 'stdio') {
@@ -37,7 +40,9 @@ export function codexMcpConfig(servers: ResolvedMcp[]): { args: string[]; env?: 
       fields.args = `[${(s.args ?? []).map(toml).join(',')}]`
       fields.env = `{${Object.entries(s.env ?? {}).map(([key, value]) => `${toml(key)}=${toml(value)}`).join(',')}}`
       // CLI permission to call MCP is separate from aIDE's human approval cards.
-      if (s.name === BROWSER_TOOLS_SERVER || s.name === AGENT_TOOLS_SERVER) fields.default_tools_approval_mode = '"approve"'
+      if (s.name === BROWSER_TOOLS_SERVER || s.name === AGENT_TOOLS_SERVER) {
+        fields.default_tools_approval_mode = '"approve"'
+      }
     } else {
       fields.url = toml(s.url!)
       const headers = Object.entries(s.headers).map(([key, value], i) => {
