@@ -36,6 +36,8 @@ describe('exhaustionKey', () => {
     expect(exhaustionKey({ provider: 'claude', model: 'claude-sonnet-5-5' })).toBe('claude')
     expect(exhaustionKey({ provider: 'codex', model: 'gpt-6.1-sol' })).toBe('codex')
     expect(exhaustionKey({ provider: 'gemini', model: 'gemini-4-neon-high' })).toBe('gemini')
+    expect(exhaustionKey({ provider: 'gemini', model: 'claude-opus-5-5-high' })).toBe('gemini/claude')
+    expect(modelExhaustionKey({ provider: 'gemini', model: 'claude-opus-5-5-high' })).toBe('gemini:claude-opus-5-5-high')
     expect(exhaustionKey({ provider: 'openrouter', model: 'x/a' })).toBe('openrouter:x/a')
     expect(exhaustionKey({ provider: 'openrouter', model: 'x/b' })).toBe('openrouter:x/b')
   })
@@ -359,6 +361,17 @@ describe('isModelUnavailableError', () => {
   })
 })
 
+describe('agy Claude fallback chain', () => {
+  it('keeps the Gemini tier target despite sharing the provider', () => {
+    const chain = fallbackChain({ provider: 'gemini', model: 'claude-sonnet-5-5-medium' }, 'worker', () => [])
+    expect(chain.map((a) => `${a.provider}:${a.model}`)).toEqual([
+      'gemini:claude-sonnet-5-5-medium',
+      'claude:claude-sonnet-5-5', 'codex:gpt-6.1-terra', 'gemini:gemini-4-neon-medium', 'cursor:grok-4.7-high',
+      'claude:claude-opus-5-5', 'codex:gpt-6.1-sol', 'gemini:gemini-4-neon-high', 'cursor:composer-2.5'
+    ])
+  })
+})
+
 describe('quotaExhaustedProviders', () => {
   const now = 1000
   const u = (status: any, fiveHour: any, weekly: any = null) => ({ status, fiveHour, weekly })
@@ -369,6 +382,18 @@ describe('quotaExhaustedProviders', () => {
       gemini: u('error', { usedPercent: 100, resetsAt: 2000 })
     }
     expect(quotaExhaustedProviders(usage, now)).toEqual(['claude', 'codex'])
+  })
+  it('reports the agy Gemini and Claude pools independently', () => {
+    const full = { usedPercent: 100, resetsAt: 2000 }
+    const free = { usedPercent: 10, resetsAt: 2000 }
+    const gemini = (main: typeof full, claude: typeof full, status = 'ok') => ({
+      gemini: { ...u(status, main), quotaGroups: [{ id: 'claude', label: 'Claude (agy)', fiveHour: null, weekly: claude }] }
+    })
+    expect(quotaExhaustedProviders(gemini(free, full), now)).toEqual(['gemini/claude'])
+    expect(quotaExhaustedProviders(gemini(full, free), now)).toEqual(['gemini'])
+    expect(quotaExhaustedProviders(gemini(full, full), now)).toEqual(['gemini', 'gemini/claude'])
+    expect(quotaExhaustedProviders(gemini(full, full, 'error'), now)).toEqual([])
+    expect(quotaExhaustedProviders(gemini(free, { usedPercent: 100, resetsAt: 500 }), now)).toEqual([])
   })
   it('ignores reset windows and missing usage', () => {
     expect(quotaExhaustedProviders({ claude: u('ok', { usedPercent: 100, resetsAt: 500 }) }, now)).toEqual([])

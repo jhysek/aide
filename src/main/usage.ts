@@ -2,7 +2,7 @@ import { execFile } from 'node:child_process'
 import { existsSync, readFileSync } from 'node:fs'
 import { mkdir, open, readdir, readFile, stat, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
-import type { ProviderUsage, SubscriptionUsage, UsageWindow } from '@shared/types'
+import type { ProviderUsage, SubscriptionUsage, UsageQuotaGroup, UsageWindow } from '@shared/types'
 import type { SubscriptionProvider } from '@shared/subscriptions'
 import { parseCliVersion } from './agentGuard/compatibility'
 import { agentEnv } from './env'
@@ -664,21 +664,32 @@ async function fetchCodex(): Promise<ProviderUsage> {
 
 // ---------- Gemini (Antigravity CLI `agy`) ----------
 
-/** Parses `agy -p /usage --output-format json` (verified with agy 1.5.13). */
-export function normalizeAgyUsage(json: unknown): Windows {
+/**
+ * Parses `agy -p /usage --output-format json`. The Gemini group fills the main windows; the Claude group
+ * ("Claude and GPT models") is a separate quota pool returned in `quotaGroups`.
+ */
+export function normalizeAgyUsage(json: unknown): Windows & { quotaGroups?: UsageQuotaGroup[] } {
   const o = obj(json)
   const groups: any[] = Array.isArray(o?.command?.data?.groups) ? o.command.data.groups : []
-  const group = groups.find((g) => typeof g?.name === 'string' && /gemini models/i.test(g.name)) ?? groups[0]
-  const buckets: any[] = Array.isArray(group?.buckets) ? group.buckets : []
+  const named = (g: any, re: RegExp) => typeof g?.name === 'string' && re.test(g.name)
   const toWin = (b: any): UsageWindow | null => {
     const rem = num(b?.remaining_fraction)
     if (rem === null) return null
     const t = typeof b?.reset_time === 'string' ? Date.parse(b.reset_time) : NaN
-    return { usedPercent: clamp((1 - rem) * 100), resetsAt: Number.isNaN(t) ? null : t }
+    // agy reports the Unix epoch for a window that has no pending reset.
+    return { usedPercent: clamp((1 - rem) * 100), resetsAt: t > 0 ? t : null }
   }
-  const fiveHour = toWin(buckets.find((b) => b?.window === '5h'))
-  const weekly = toWin(buckets.find((b) => b?.window === 'weekly'))
-  return { fiveHour, weekly }
+  const windows = (group: any) => {
+    const buckets: any[] = Array.isArray(group?.buckets) ? group.buckets : []
+    return {
+      fiveHour: toWin(buckets.find((b) => b?.window === '5h')),
+      weekly: toWin(buckets.find((b) => b?.window === 'weekly'))
+    }
+  }
+  const main = windows(groups.find((g) => named(g, /gemini models/i)) ?? groups.find((g) => !named(g, /claude/i)))
+  const claude = windows(groups.find((g) => named(g, /claude/i)))
+  if (!claude.fiveHour && !claude.weekly) return main
+  return { ...main, quotaGroups: [{ id: 'claude', label: 'Claude (agy)', ...claude }] }
 }
 
 const AGY_AUTH_ERR = /auth|login|log in|sign in|not logged|credential|unauthenticated/i
@@ -698,7 +709,7 @@ async function fetchGemini(): Promise<ProviderUsage> {
       return { ...out, message: msg || 'Could not read Antigravity usage' }
     }
     const w = normalizeAgyUsage(parsed)
-    if (!w.fiveHour && !w.weekly) return { ...out, message: 'No Gemini usage data available' }
+    if (!w.fiveHour && !w.weekly && !w.quotaGroups) return { ...out, message: 'No Antigravity usage data available' }
     return { ...out, status: 'ok', ...w, source: 'api' }
   } catch (e: any) {
     if (e?.code === 'ENOENT') return { ...out, message: 'Antigravity CLI (`agy`) not found' }

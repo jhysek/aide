@@ -59,14 +59,23 @@ function codexModels(): ModelOption[] {
   }
 }
 
-/** Verified with Antigravity CLI (`agy` 1.5.13, `agy models`), ordered most capable first. */
+/**
+ * Verified with Antigravity CLI (`agy models`): Gemini models first, then Claude models served by agy,
+ * each ordered most capable first. The Claude models draw from their own quota pool, separate from Gemini.
+ */
 const GEMINI_MODELS: ModelOption[] = [
   { provider: 'gemini', model: 'gemini-4-neon-xhigh', label: 'Gemini 4 Neon (XHigh)', description: 'Most capable, deep reasoning' },
   { provider: 'gemini', model: 'gemini-4-neon-high', label: 'Gemini 4 Neon (High)', description: 'Planning, review, hard work' },
   { provider: 'gemini', model: 'gemini-4-neon-medium', label: 'Gemini 4 Neon (Medium)', description: 'Everyday coding' },
   { provider: 'gemini', model: 'gemini-4-hydrogen-high', label: 'Gemini 4 Hydrogen (High)', description: 'Strong alternative for hard work' },
   { provider: 'gemini', model: 'gemini-3.8-flash-high', label: 'Gemini 3.8 Flash (High)', description: 'Fast everyday coding' },
-  { provider: 'gemini', model: 'gemini-3.8-flash-low', label: 'Gemini 3.8 Flash (Low)', description: 'Fastest, for trivial tasks' }
+  { provider: 'gemini', model: 'gemini-3.8-flash-low', label: 'Gemini 3.8 Flash (Low)', description: 'Fastest, for trivial tasks' },
+  { provider: 'gemini', model: 'claude-opus-5-5-high', label: 'Claude Opus 5.5 High (agy)', description: 'Claude via Antigravity, separate quota; hard work' },
+  { provider: 'gemini', model: 'claude-opus-5-5-medium', label: 'Claude Opus 5.5 Medium (agy)', description: 'Claude via Antigravity, separate quota; planning and review' },
+  { provider: 'gemini', model: 'claude-opus-5-5-low', label: 'Claude Opus 5.5 Low (agy)', description: 'Claude via Antigravity, separate quota; lighter reasoning' },
+  { provider: 'gemini', model: 'claude-sonnet-5-5-high', label: 'Claude Sonnet 5.5 High (agy)', description: 'Claude via Antigravity, separate quota; harder coding' },
+  { provider: 'gemini', model: 'claude-sonnet-5-5-medium', label: 'Claude Sonnet 5.5 Medium (agy)', description: 'Claude via Antigravity, separate quota; everyday coding' },
+  { provider: 'gemini', model: 'claude-sonnet-5-5-low', label: 'Claude Sonnet 5.5 Low (agy)', description: 'Claude via Antigravity, separate quota; quick coding' }
 ]
 
 /** Verified with Cursor Agent CLI (`cursor-agent --list-models`, 2026.11.13), ordered most capable first. */

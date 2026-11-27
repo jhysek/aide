@@ -132,6 +132,49 @@ describe('normalizeAgyUsage', () => {
   })
 })
 
+describe('normalizeAgyUsage Claude quota group', () => {
+  const group = (name: string, fiveHour: number, weekly: number, fiveHourReset = '2026-11-27T12:00:00Z') => ({
+    name,
+    buckets: [
+      { window: 'weekly', remaining_fraction: weekly, reset_time: '2026-12-03T00:00:00Z' },
+      { window: '5h', remaining_fraction: fiveHour, reset_time: fiveHourReset }
+    ]
+  })
+  const parse = (...groups: unknown[]) => normalizeAgyUsage({ command: { data: { groups } } })
+  const gemini = group('Gemini Models', 0.9, 0.8)
+  const claude = group('Claude and GPT models', 0.5, 0.25)
+
+  it.each([
+    ['Gemini first', [gemini, claude]],
+    ['Claude first', [claude, gemini]],
+    ['Claude first, unknown Gemini group name', [claude, { ...gemini, name: 'Google' }]]
+  ])('separates the pools (%s)', (_, groups) => {
+    const w = parse(...groups)
+    expect(w.fiveHour?.usedPercent).toBeCloseTo(10)
+    expect(w.weekly?.usedPercent).toBeCloseTo(20)
+    expect(w.quotaGroups).toMatchObject([{ id: 'claude', label: 'Claude (agy)' }])
+    expect(w.quotaGroups?.[0].fiveHour?.usedPercent).toBeCloseTo(50)
+    expect(w.quotaGroups?.[0].weekly?.usedPercent).toBeCloseTo(75)
+  })
+
+  it('never uses a lone Claude group as the Gemini windows', () => {
+    const w = parse(claude)
+    expect(w.fiveHour).toBeNull()
+    expect(w.weekly).toBeNull()
+    expect(w.quotaGroups).toHaveLength(1)
+  })
+
+  it('omits quotaGroups without a Claude group or windows', () => {
+    expect(parse(gemini)).not.toHaveProperty('quotaGroups')
+    expect(parse(gemini, { name: 'Claude and GPT models', buckets: [] })).not.toHaveProperty('quotaGroups')
+  })
+
+  it('treats the epoch reset time as no pending reset', () => {
+    const w = parse(gemini, group('Claude and GPT models', 0, 1, '1970-01-01T00:00:00Z'))
+    expect(w.quotaGroups?.[0].fiveHour).toEqual({ usedPercent: 100, resetsAt: null })
+  })
+})
+
 describe('garbage input', () => {
   it('returns nulls', () => {
     for (const g of [null, undefined, 'x', 5, [], {}]) {

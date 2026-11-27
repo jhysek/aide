@@ -287,6 +287,9 @@ Orchestrator, reviewer, planner and chat are read-only (`agy` runs under a macOS
 profile blocking filesystem writes in the workspace/worktree, session `--settings` denying
 `write_file(/)`, `edit_file(/)`, and mutating shell/git commands, and read-only instructions).
 Antigravity CLI uses a single system login and reports 5-hour and weekly Gemini quota via `agy -p /usage`.
+`agy` also serves Claude models (listed under Gemini in the model picker). They have their own 5-hour and
+weekly quota, shown as **Claude (agy)** under Gemini in the usage box, and running out of one pool does not
+block the other during fallback.
 
 ## Shortcuts
 

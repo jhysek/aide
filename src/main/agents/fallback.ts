@@ -1,6 +1,6 @@
 import type { AgentResult } from './types'
 
-export { exhaustionKey, failureExhaustionKey, isExhausted, modelExhaustionKey, quotaExhaustedProviders, fallbackAgent, fallbackChain, type FallbackOptions } from '@shared/fallback'
+export { AGY_CLAUDE_QUOTA_KEY, isAgyClaudeModel, exhaustionKey, failureExhaustionKey, isExhausted, modelExhaustionKey, quotaExhaustedProviders, fallbackAgent, fallbackChain, type FallbackOptions } from '@shared/fallback'
 
 const LIMIT_RE =
   /usage limit|rate[ _-]?limit|hit your (?:usage )?limit|limit reached|limit will reset|out of (?:credits|tokens)|quota|resource[ _-]?exhausted|\b429\b|too many requests/i

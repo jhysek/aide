@@ -604,11 +604,21 @@ export interface UsageWindow {
   windowMinutes?: number
 }
 
+export interface UsageQuotaGroup {
+  /** Stable id, e.g. 'claude' for Claude models via agy */
+  id: string
+  label: string
+  fiveHour: UsageWindow | null
+  weekly: UsageWindow | null
+}
+
 export interface ProviderUsage {
   provider: 'claude' | 'codex' | 'gemini' | 'cursor'
   status: 'ok' | 'unavailable' | 'error'
   fiveHour: UsageWindow | null
   weekly: UsageWindow | null
+  /** Separate quota pools within the same subscription (e.g. Claude models via agy) */
+  quotaGroups?: UsageQuotaGroup[]
   plan?: string
   message?: string
   source?: 'api' | 'session-log' | 'stream'

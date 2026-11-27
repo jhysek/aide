@@ -51,6 +51,12 @@ export const MODEL_TIER: Record<string, Tier> = {
   'gemini:gemini-4-hydrogen-high': 'hard',
   'gemini:gemini-3.8-flash-high': 'light',
   'gemini:gemini-3.8-flash-low': 'trivial',
+  'gemini:claude-opus-5-5-high': 'hard',
+  'gemini:claude-opus-5-5-medium': 'hard',
+  'gemini:claude-opus-5-5-low': 'hard',
+  'gemini:claude-sonnet-5-5-high': 'standard',
+  'gemini:claude-sonnet-5-5-medium': 'standard',
+  'gemini:claude-sonnet-5-5-low': 'standard',
   'cursor:composer-2.5': 'hard',
   'cursor:composer-2.5-fast': 'light',
   'cursor:grok-4.7-high': 'standard',
@@ -68,12 +74,21 @@ const toAgent = (t: Target, tier?: Tier): AgentConfig => ({
   tier
 })
 
+/** Exhaustion key of the Claude models served by agy, whose quota is separate from agy's Gemini models. */
+export const AGY_CLAUDE_QUOTA_KEY = 'gemini/claude'
+
+export function isAgyClaudeModel(a: Pick<AgentConfig, 'provider' | 'model'>): boolean {
+  return a.provider === 'gemini' && /claude/i.test(a.model)
+}
+
 /**
  * Key for tracking exhausted agents within a run.
- * Subscription quotas are shared across all models of a provider; OpenRouter rate limits are per-model.
+ * Subscription quotas are shared across all models of a provider (except agy's Claude models, which have
+ * their own pool); OpenRouter rate limits are per-model.
  */
 export function exhaustionKey(agent: Pick<AgentConfig, 'provider' | 'model'>): string {
-  return agent.provider === 'openrouter' ? `${agent.provider}:${agent.model}` : agent.provider
+  if (agent.provider === 'openrouter') return `${agent.provider}:${agent.model}`
+  return isAgyClaudeModel(agent) ? AGY_CLAUDE_QUOTA_KEY : agent.provider
 }
 
 /** Key for a single model of a provider, used when only that model (not the whole subscription) is unavailable. */
@@ -100,18 +115,23 @@ export function failureExhaustionKey(
 }
 
 /**
- * Subscription providers whose cached 5-hour or weekly window is fully used and has not reset yet.
- * Only providers with a successfully read usage status are considered.
+ * Exhaustion keys of subscription quota pools whose cached 5-hour or weekly window is fully used and has not
+ * reset yet. Only providers with a successfully read usage status are considered.
  */
 export function quotaExhaustedProviders(
-  usage: Partial<Record<SubscriptionProvider, Pick<ProviderUsage, 'status' | 'fiveHour' | 'weekly'>>> | null | undefined,
+  usage: Partial<Record<SubscriptionProvider, Pick<ProviderUsage, 'status' | 'fiveHour' | 'weekly' | 'quotaGroups'>>> | null | undefined,
   now: number
-): SubscriptionProvider[] {
+): string[] {
   if (!usage) return []
   const full = (w: UsageWindow | null | undefined) => !!w && w.usedPercent >= 100 && (w.resetsAt === null || w.resetsAt > now)
-  return SUBSCRIPTION_ORDER.filter((p) => {
+  return SUBSCRIPTION_ORDER.flatMap((p) => {
     const u = usage[p]
-    return !!u && u.status === 'ok' && (full(u.fiveHour) || full(u.weekly))
+    if (!u || u.status !== 'ok') return []
+    const keys: string[] = full(u.fiveHour) || full(u.weekly) ? [p] : []
+    if (p === 'gemini' && u.quotaGroups?.some((g) => g.id === 'claude' && (full(g.fiveHour) || full(g.weekly)))) {
+      keys.push(AGY_CLAUDE_QUOTA_KEY)
+    }
+    return keys
   })
 }
 
@@ -188,7 +208,8 @@ export function fallbackChain(
     const key = `${candidate.provider}:${candidate.model}`
     if (seen.has(key)) return
     seen.add(key)
-    if (candidate.provider !== 'openrouter') coveredSub.add(candidate.provider)
+    // agy's Claude models have their own quota, so they don't stand in for the Gemini tier target.
+    if (candidate.provider !== 'openrouter' && !isAgyClaudeModel(candidate)) coveredSub.add(candidate.provider)
     chain.push(candidate)
   }
   const rosterTier = (w: AgentConfig) => (w.tier ?? 'standard') === poolTier

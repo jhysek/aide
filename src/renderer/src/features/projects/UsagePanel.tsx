@@ -1,6 +1,6 @@
 import { useOpenRouter } from './OpenRouterSettings'
 import { RefreshCw } from 'lucide-react'
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { Fragment, useCallback, useEffect, useRef, useState } from 'react'
 import type { ProviderUsage, SubscriptionUsage, UsageWindow } from '@shared/types'
 import { Button } from '@/components/ui'
 import { cn } from '@/lib/cn'
@@ -103,6 +103,13 @@ function Provider({ name, u }: { name: string; u: ProviderUsage }) {
         <>
           <WindowRow label="5h" w={u.fiveHour} />
           <WindowRow label="Week" w={u.weekly} />
+          {u.quotaGroups?.map((g) => (
+            <Fragment key={g.id}>
+              <div className="text-[10px] text-muted">{g.label}</div>
+              <WindowRow label="5h" w={g.fiveHour} />
+              <WindowRow label="Week" w={g.weekly} />
+            </Fragment>
+          ))}
           {u.message && (
             <div className="truncate text-[9px] text-faint" title={u.message}>
               {u.message}
