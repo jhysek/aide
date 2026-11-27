@@ -1,7 +1,7 @@
 import { useOpenRouter } from './OpenRouterSettings'
 import { RefreshCw } from 'lucide-react'
 import { Fragment, useCallback, useEffect, useRef, useState } from 'react'
-import type { ProviderUsage, SubscriptionUsage, UsageWindow } from '@shared/types'
+import type { LimitResets, ProviderUsage, SubscriptionUsage, UsageWindow } from '@shared/types'
 import { Button } from '@/components/ui'
 import { cn } from '@/lib/cn'
 import { resetIn } from '@/lib/format'
@@ -86,6 +86,26 @@ function OpenRouterProvider({ budget: b }: { budget: OpenRouterBudget }) {
   )
 }
 
+const RESET_HINTS: Partial<Record<ProviderUsage['provider'], string>> = {
+  claude: 'redeem in claude.ai Settings > Usage',
+  codex: 'redeem via /usage in Codex'
+}
+
+function ResetBadge({ provider, resets }: { provider: ProviderUsage['provider']; resets: LimitResets }) {
+  const { available: n, usableNow, expiresAt } = resets
+  const hint = RESET_HINTS[provider]
+  const text =
+    `${n} usage limit reset${n > 1 ? 's' : ''} available` +
+    (usableNow === false ? ' (not usable yet)' : '') +
+    (expiresAt !== null ? ` · expires ${new Date(expiresAt).toLocaleString()}` : '') +
+    (hint ? ` — ${hint}` : '')
+  return (
+    <span className="shrink-0 text-waiting tabular-nums" title={text} role="img" aria-label={text}>
+      ★{n > 1 && n}
+    </span>
+  )
+}
+
 function Provider({ name, u }: { name: string; u: ProviderUsage }) {
   return (
     <div className="flex flex-col gap-1">
@@ -93,6 +113,7 @@ function Provider({ name, u }: { name: string; u: ProviderUsage }) {
         <span className="font-medium text-fg">{name}</span>
         {u.plan && <span className="truncate text-faint">{u.plan}</span>}
         {u.accountLabel && <span className="truncate text-faint" title="Active account (Settings → Subscriptions)">· {u.accountLabel}</span>}
+        {u.resets && u.resets.available > 0 && <ResetBadge provider={u.provider} resets={u.resets} />}
         {u.status === 'ok' && (u.source === 'session-log' || u.source === 'stream') && (
           <span className="ml-auto shrink-0 text-[9px] text-faint">
             {u.source === 'stream' ? 'from session' : 'from last session'}

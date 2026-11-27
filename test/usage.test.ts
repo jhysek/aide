@@ -47,9 +47,11 @@ import {
   flushClaudeUsageCache,
   getSubscriptionUsage,
   normalizeAgyUsage,
+  normalizeClaudeResets,
   normalizeClaudeUsage,
   normalizeCodexApiUsage,
   normalizeCodexRateLimits,
+  normalizeCodexResets,
   parseRetryAfter,
   recordClaudeRateLimitEvent,
   resetClaudeUsageState,
@@ -182,6 +184,57 @@ describe('garbage input', () => {
       expect(normalizeCodexApiUsage(g)).toEqual({ fiveHour: null, weekly: null })
       expect(normalizeCodexRateLimits(g, 0)).toEqual({ fiveHour: null, weekly: null })
       expect(normalizeAgyUsage(g)).toEqual({ fiveHour: null, weekly: null })
+      expect(normalizeClaudeResets(g)).toBeNull()
+      expect(normalizeCodexResets(g)).toBeNull()
+    }
+  })
+})
+
+describe('normalizeClaudeResets', () => {
+  const now = Date.parse('2026-06-01T00:00:00Z')
+  const later = '2026-06-10T00:00:00Z'
+  const claude = (grants: unknown) => normalizeClaudeResets({ cedar_ember: { grants } }, now)
+
+  it('sums grants with resets left and reports the earliest expiry', () => {
+    expect(claude([{ resets_left: 1, usable_now: true, ends_at: later }, { resets_left: 0, ends_at: '2026-06-02T00:00:00Z' }])).toEqual({
+      available: 1,
+      usableNow: true,
+      expiresAt: Date.parse(later)
+    })
+    expect(claude([{ resets_left: 2, ends_at: later }, { resets_left: 1, ends_at: now / 1000 + 60 }])).toEqual({ available: 3, expiresAt: now + 60_000 })
+    expect(claude([{ resets_left: 1, ends_at: now + 5000 }])).toEqual({ available: 1, expiresAt: now + 5000 })
+  })
+
+  it('ignores expired grants', () => {
+    const expired = { resets_left: 1, usable_now: true, ends_at: '2026-05-01T00:00:00Z' }
+    expect(claude([expired])).toBeNull()
+    expect(claude([expired, { resets_left: 1, usable_now: false }])).toEqual({ available: 1, usableNow: false, expiresAt: null })
+  })
+
+  it('reports held but unusable resets', () => {
+    expect(claude([{ resets_left: 1, usable_now: false, ends_at: later }])).toMatchObject({ available: 1, usableNow: false })
+  })
+
+  it('returns null for missing or garbage data', () => {
+    for (const g of [{ cedar_ember: null }, { cedar_ember: 'x' }, { cedar_ember: {} }, { juniper_tide: null }]) {
+      expect(normalizeClaudeResets(g, now)).toBeNull()
+    }
+    for (const grants of ['x', [null, 5, 'x', {}, { resets_left: 'many' }, { resets_left: -1 }]]) expect(claude(grants)).toBeNull()
+  })
+
+  it('adds juniper_tide availability', () => {
+    expect(normalizeClaudeResets({ cedar_ember: {}, juniper_tide: { available: true } }, now)).toEqual({ available: 1, expiresAt: null })
+    expect(normalizeClaudeResets({ cedar_ember: { grants: [{ resets_left: 1 }] }, juniper_tide: { available: 2 } }, now)).toMatchObject({ available: 3 })
+  })
+})
+
+describe('normalizeCodexResets', () => {
+  it('reads the available reset credit count', () => {
+    expect(normalizeCodexResets({ rate_limit_reset_credits: { available_count: 2 } })).toEqual({ available: 2, expiresAt: null })
+  })
+  it('returns null for zero, missing or garbage counts', () => {
+    for (const c of [{ available_count: 0 }, { available_count: 'x' }, {}, null, 'x']) {
+      expect(normalizeCodexResets({ rate_limit_reset_credits: c })).toBeNull()
     }
   })
 })
@@ -503,9 +556,9 @@ describe('Claude 429 backoff, fallback, passive capture, and cache persistence',
       .map(([, init]) => init.headers['User-Agent'])
 
   it.each([
-    ['2.3.4 (Claude Code)\n', 'claude-code/2.3.4'],
-    ['unexpected output', 'claude-code/2.1.0'],
-    [null, 'claude-code/2.1.0']
+    ['2.3.4 (Claude Code)\n', 'claude-cli/2.3.4 (external, cli)'],
+    ['unexpected output', 'claude-cli/2.1.329 (external, cli)'],
+    [null, 'claude-cli/2.1.329 (external, cli)']
   ])('sends a Claude Code User-Agent, detected once per process (CLI output %j)', async (output, expected) => {
     let now = 1_000_000
     vi.spyOn(Date, 'now').mockImplementation(() => now)
@@ -626,6 +679,46 @@ describe('Claude 429 backoff, fallback, passive capture, and cache persistence',
     expect(patched.gemini).toBe(first.gemini)
     expect(patched.cursor).toBe(first.cursor)
     expect(fetchMock).toHaveBeenCalledTimes(fetches)
+  })
+
+  it('requests Claude resets in the single usage call and attaches Claude and Codex resets', async () => {
+    let now = 1_700_000_000_000
+    vi.spyOn(Date, 'now').mockImplementation(() => now)
+    const expiresAt = now + 3_600_000
+    const fetchMock = vi.fn(async (url: string, _init?: RequestInit) => ({
+      ok: true,
+      status: 200,
+      headers: new Headers(),
+      json: async () =>
+        url.includes('anthropic')
+          ? { five_hour: { utilization: 10 }, cedar_ember: { grants: [{ resets_left: 1, usable_now: true, ends_at: new Date(expiresAt).toISOString() }] } }
+          : { rate_limit: { primary_window: { used_percent: 10 } }, rate_limit_reset_credits: { available_count: 2 } }
+    }))
+    vi.stubGlobal('fetch', fetchMock)
+
+    const res = await getSubscriptionUsage()
+    expect(res.claude.resets).toEqual({ available: 1, usableNow: true, expiresAt })
+    expect(res.codex.resets).toEqual({ available: 2, expiresAt: null })
+    expect(fetchMock.mock.calls.map(([u]) => u).sort()).toEqual([
+      'https://api.anthropic.com/api/oauth/usage?cedar_ember=1&skip_spend=1',
+      'https://chatgpt.com/backend-api/wham/usage'
+    ])
+    expect(fetchMock.mock.calls.every(([, init]) => !init?.method)).toBe(true)
+
+    // A newer stream snapshot keeps the resets of the last API reading, also across an app restart.
+    now += 70_000
+    recordClaudeRateLimitEvent({ status: 'allowed', rateLimitType: 'five_hour', utilization: 0.5 }, 'claude-default', now)
+    expect((await getSubscriptionUsage({ force: true })).claude).toMatchObject({ source: 'stream', resets: { available: 1 } })
+    await flushClaudeUsageCache()
+    resetClaudeUsageState()
+    expect((await getSubscriptionUsage()).claude).toMatchObject({ source: 'stream', resets: { available: 1, usableNow: true, expiresAt } })
+
+    // Expired resets are dropped from fallback snapshots.
+    now = expiresAt
+    fetchMock.mockImplementation(async () => ({ ok: false, status: 429, headers: new Headers() }) as any)
+    const expired = (await getSubscriptionUsage({ force: true })).claude
+    expect(expired.status).toBe('ok')
+    expect(expired).not.toHaveProperty('resets')
   })
 
   it('system.usage passes minAge 30000 when force is set', async () => {

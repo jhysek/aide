@@ -604,6 +604,15 @@ export interface UsageWindow {
   windowMinutes?: number
 }
 
+export interface LimitResets {
+  /** Number of banked limit resets currently held (always > 0 when this object is present). */
+  available: number
+  /** true = at least one can be redeemed right now; false = held but not usable yet; undefined = unknown. */
+  usableNow?: boolean
+  /** epoch ms of the earliest expiry among available resets; null when unknown. */
+  expiresAt: number | null
+}
+
 export interface UsageQuotaGroup {
   /** Stable id, e.g. 'claude' for Claude models via agy */
   id: string
@@ -625,6 +634,8 @@ export interface ProviderUsage {
   fetchedAt: number
   /** Label of the active added account (Settings → Subscriptions); absent for the default login. */
   accountLabel?: string
+  /** Redeemable usage-limit resets the account holds (detection only); absent when none or unknown. */
+  resets?: LimitResets
 }
 
 export interface SubscriptionUsage {

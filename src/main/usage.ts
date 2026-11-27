@@ -2,7 +2,13 @@ import { execFile } from 'node:child_process'
 import { existsSync, readFileSync } from 'node:fs'
 import { mkdir, open, readdir, readFile, stat, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
-import type { ProviderUsage, SubscriptionUsage, UsageQuotaGroup, UsageWindow } from '@shared/types'
+import type {
+  LimitResets,
+  ProviderUsage,
+  SubscriptionUsage,
+  UsageQuotaGroup,
+  UsageWindow
+} from '@shared/types'
 import type { SubscriptionProvider } from '@shared/subscriptions'
 import { parseCliVersion } from './agentGuard/compatibility'
 import { agentEnv } from './env'
@@ -32,6 +38,48 @@ function claudeWindow(v: unknown): UsageWindow | null {
 export function normalizeClaudeUsage(json: unknown): Windows {
   const o = obj(json)
   return { fiveHour: claudeWindow(o?.five_hour), weekly: claudeWindow(o?.seven_day) }
+}
+
+/** Claude reports `ends_at` as an ISO string or as epoch seconds / ms. */
+function claudeResetExpiry(v: unknown): number | null {
+  const n = num(v)
+  if (n !== null) return n < 1e12 ? n * 1000 : n
+  const t = typeof v === 'string' ? Date.parse(v) : NaN
+  return Number.isNaN(t) ? null : t
+}
+
+/** Banked limit resets from the undocumented `cedar_ember` (and `juniper_tide`) blocks; null when none or unknown. */
+export function normalizeClaudeResets(json: unknown, now = Date.now()): LimitResets | null {
+  const o = obj(json)
+  const ce = obj(o?.cedar_ember)
+  if (!ce) return null
+  let available = 0
+  let expiresAt: number | null = null
+  const usable: unknown[] = []
+  for (const raw of Array.isArray(ce.grants) ? ce.grants : []) {
+    const g = obj(raw)
+    const left = g && num(g.resets_left)
+    if (!g || left === null || left <= 0) continue
+    const endsAt = claudeResetExpiry(g.ends_at)
+    if (endsAt !== null && endsAt <= now) continue
+    available += left
+    usable.push(g.usable_now)
+    if (endsAt !== null && (expiresAt === null || endsAt < expiresAt)) expiresAt = endsAt
+  }
+  let usableNow = usable.some((u) => u === true)
+    ? true
+    : usable.length && usable.every((u) => u === false)
+      ? false
+      : undefined
+  const extra = obj(o?.juniper_tide)?.available
+  const extraCount = extra === true ? 1 : typeof extra === 'number' && Number.isFinite(extra) && extra > 0 ? extra : 0
+  if (extraCount) {
+    available += extraCount
+    // Its usability is unknown, so it can no longer be said that nothing is usable.
+    if (usableNow === false) usableNow = undefined
+  }
+  if (!Number.isFinite(available) || available <= 0) return null
+  return { available, ...(usableNow === undefined ? {} : { usableNow }), expiresAt }
 }
 
 // ---------- Codex ----------
@@ -70,6 +118,11 @@ export function normalizeCodexApiUsage(json: unknown, now = Date.now()): Windows
   const out = assign(codexWindow(rl?.primary_window, now), codexWindow(rl?.secondary_window, now))
   if (typeof o?.plan_type === 'string') out.plan = o.plan_type
   return out
+}
+
+export function normalizeCodexResets(json: unknown): LimitResets | null {
+  const count = num(obj(obj(json)?.rate_limit_reset_credits)?.available_count)
+  return count !== null && count > 0 ? { available: count, expiresAt: null } : null
 }
 
 /** `eventTs` is the session-log line timestamp; relative resets are anchored to it. */
@@ -123,8 +176,9 @@ const CLAUDE_RETRY_MAX_MS = 15 * 60_000
 const CLAUDE_TRANSIENT_BACKOFF_MS = 30_000
 const CLAUDE_CACHE_FILENAME = 'claude-usage-cache.json'
 
-// The OAuth usage endpoint rate-limits clients other than Claude Code much more aggressively.
-const CLAUDE_FALLBACK_VERSION = '2.1.0'
+// The OAuth usage endpoint rate-limits clients other than Claude Code much more aggressively,
+// and reports limit-reset eligibility only to a recent Claude Code CLI.
+const CLAUDE_FALLBACK_VERSION = '2.1.329'
 let claudeUserAgentMemo: Promise<string> | null = null
 
 function claudeUserAgent(): Promise<string> {
@@ -133,7 +187,7 @@ function claudeUserAgent(): Promise<string> {
   )
     .then((out) => parseCliVersion('claude', out))
     .catch(() => null)
-    .then((version) => `claude-code/${version ?? CLAUDE_FALLBACK_VERSION}`))
+    .then((version) => `claude-cli/${version ?? CLAUDE_FALLBACK_VERSION} (external, cli)`))
 }
 
 /** Seeds the memoised User-Agent (for tests); pass `undefined` to detect it again. */
@@ -201,7 +255,16 @@ function sanitizeWindow(v: unknown): UsageWindow | null {
   return { usedPercent: clamp(used), resetsAt }
 }
 
+function sanitizeResets(v: unknown): LimitResets | null {
+  const o = obj(v)
+  if (!o || typeof o.available !== 'number' || !Number.isFinite(o.available) || o.available <= 0) return null
+  if (o.usableNow !== undefined && typeof o.usableNow !== 'boolean') return null
+  if (o.expiresAt !== null && !(typeof o.expiresAt === 'number' && Number.isFinite(o.expiresAt))) return null
+  return { available: o.available, ...(typeof o.usableNow === 'boolean' ? { usableNow: o.usableNow } : {}), expiresAt: o.expiresAt }
+}
+
 function sanitizeUsageForCache(u: ProviderUsage, source: 'api' | 'stream'): ProviderUsage {
+  const resets = sanitizeResets(u.resets)
   return {
     provider: 'claude',
     status: 'ok',
@@ -210,7 +273,8 @@ function sanitizeUsageForCache(u: ProviderUsage, source: 'api' | 'stream'): Prov
     ...(typeof u.plan === 'string' && u.plan ? { plan: u.plan } : {}),
     source,
     fetchedAt: u.fetchedAt,
-    ...(typeof u.accountLabel === 'string' && u.accountLabel ? { accountLabel: u.accountLabel } : {})
+    ...(typeof u.accountLabel === 'string' && u.accountLabel ? { accountLabel: u.accountLabel } : {}),
+    ...(resets ? { resets } : {})
   }
 }
 
@@ -221,6 +285,7 @@ function parseCachedUsage(v: unknown, source: 'api' | 'stream'): ProviderUsage |
   const fiveHour = sanitizeWindow(o.fiveHour)
   const weekly = sanitizeWindow(o.weekly)
   if (!fiveHour && !weekly) return null
+  const resets = sanitizeResets(o.resets)
   return {
     provider: 'claude',
     status: 'ok',
@@ -229,7 +294,8 @@ function parseCachedUsage(v: unknown, source: 'api' | 'stream'): ProviderUsage |
     ...(typeof o.plan === 'string' && o.plan ? { plan: o.plan } : {}),
     source,
     fetchedAt,
-    ...(typeof o.accountLabel === 'string' && o.accountLabel ? { accountLabel: o.accountLabel } : {})
+    ...(typeof o.accountLabel === 'string' && o.accountLabel ? { accountLabel: o.accountLabel } : {}),
+    ...(resets ? { resets } : {})
   }
 }
 
@@ -469,8 +535,12 @@ function claudeFallback(
   reason: 'rate-limit' | 'error' | 'fresh' | 'stale',
   retryAt?: number
 ): ProviderUsage {
-  const freshest = freshestClaudeSnapshot(key, now)
-  if (freshest) {
+  const snapshot = freshestClaudeSnapshot(key, now)
+  if (snapshot) {
+    // Only the API reports resets, so they come from its last reading even when the stream snapshot is newer.
+    const { resets: _, ...freshest } = snapshot
+    const resets = lastGoodClaude.get(key)?.resets
+    const liveResets = resets && (resets.expiresAt === null || resets.expiresAt > now) ? resets : null
     const age = now - freshest.fetchedAt
     const message =
       reason === 'stale'
@@ -489,6 +559,7 @@ function claudeFallback(
       weekly: refreshWindow(freshest.weekly, now),
       ...(resolvedPlan ? { plan: resolvedPlan } : {}),
       ...(out.accountLabel ? { accountLabel: out.accountLabel } : {}),
+      ...(liveResets ? { resets: liveResets } : {}),
       ...(message ? { message } : {})
     }
   }
@@ -533,7 +604,7 @@ async function fetchClaude(): Promise<ProviderUsage> {
   const refreshable = typeof creds!.refreshToken === 'string' && creds!.refreshToken.length > 0
   try {
     const userAgent = await claudeUserAgent()
-    const res = await fetch('https://api.anthropic.com/api/oauth/usage', {
+    const res = await fetch('https://api.anthropic.com/api/oauth/usage?cedar_ember=1&skip_spend=1', {
       headers: {
         Authorization: `Bearer ${creds!.accessToken}`,
         'anthropic-beta': 'oauth-2025-04-20',
@@ -560,8 +631,10 @@ async function fetchClaude(): Promise<ProviderUsage> {
       return claudeFallback(out, key, plan, now, 'error', nextAllowedAt)
     }
     if (!res.ok) return { ...out, status: 'error', message: `HTTP ${res.status}` }
-    const w = normalizeClaudeUsage(await res.json())
-    const result: ProviderUsage = { ...out, status: 'ok', ...w, plan, source: 'api', fetchedAt: now }
+    const json: unknown = await res.json()
+    const w = normalizeClaudeUsage(json)
+    const resets = normalizeClaudeResets(json, now)
+    const result: ProviderUsage = { ...out, status: 'ok', ...w, plan, source: 'api', fetchedAt: now, ...(resets ? { resets } : {}) }
     claudeLastCallAt.set(key, now)
     claudeBackoff.delete(key)
     lastGoodClaude.set(key, result)
@@ -583,9 +656,11 @@ async function codexFromApi(home: string): Promise<ProviderUsage | null> {
     if (typeof t.account_id === 'string' && t.account_id) headers['ChatGPT-Account-Id'] = t.account_id
     const res = await fetch('https://chatgpt.com/backend-api/wham/usage', { headers, signal: AbortSignal.timeout(8000) })
     if (!res.ok) return null
-    const w = normalizeCodexApiUsage(await res.json())
+    const json: unknown = await res.json()
+    const w = normalizeCodexApiUsage(json)
     if (!w.fiveHour && !w.weekly) return null
-    return { ...base('codex'), status: 'ok', ...w, source: 'api' }
+    const resets = normalizeCodexResets(json)
+    return { ...base('codex'), status: 'ok', ...w, source: 'api', ...(resets ? { resets } : {}) }
   } catch {
     return null
   }
