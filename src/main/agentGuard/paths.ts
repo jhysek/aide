@@ -1,13 +1,14 @@
 import { spawnSync } from 'node:child_process'
 import { existsSync, lstatSync, readdirSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
-import { analyzeCommand, deny, REGENERABLE_DIRS, type CommandPath, type GuardContext, type GuardVerdict } from '../../shared/irreversible'
+import { analyzeCommand, deny, isAidePrivateTempName, REGENERABLE_DIRS, type CommandPath, type GuardContext, type GuardVerdict } from '../../shared/irreversible'
 import { canonicalPath } from '../git/paths'
 
 export const GUARD_INPUT_LIMIT = 1024 * 1024
 const TIME_LIMIT = 2_000
 
-const inside = (root: string, path: string) => {
+export const inside = (root: string, path: string) => {
   const rel = relative(root, path)
   return rel !== '..' && !rel.startsWith('..' + sep) && !isAbsolute(rel)
 }
@@ -29,14 +30,44 @@ function canonicalTarget(path: string, cwd: string): string {
 export function validateGuardContext(value: unknown): GuardContext {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw Error('Invalid guard context')
   const ctx = value as GuardContext
-  const keys = ['roots', 'repos', 'forbiddenRoots', 'uncoveredPaths', 'allowGitCommit', 'looseSnapshot']
+  const keys = ['roots', 'repos', 'forbiddenRoots', 'uncoveredPaths', 'allowGitCommit', 'looseSnapshot', 'tempRoots']
   if (Object.keys(ctx).some((key) => !keys.includes(key))) throw Error('Unknown guard context field')
-  for (const key of ['roots', 'repos', 'forbiddenRoots', 'uncoveredPaths'] as const) {
-    if (!Array.isArray(ctx[key]) || ctx[key].length > 2_000 || ctx[key].some((p) =>
+  if (ctx.tempRoots === undefined) ctx.tempRoots = []
+  for (const key of ['roots', 'repos', 'forbiddenRoots', 'uncoveredPaths', 'tempRoots'] as const) {
+    const paths = ctx[key]
+    if (!Array.isArray(paths) || paths.length > 2_000 || paths.some((p) =>
       typeof p !== 'string' || !isAbsolute(p) || p.includes('\0') || p.length > 16_384)) throw Error(`Invalid guard ${key}`)
   }
+  if (ctx.tempRoots.some((p) => resolve(p) === sep || canonicalPath(p) === sep)) throw Error('Invalid guard tempRoots')
   if (!ctx.roots.length || typeof ctx.allowGitCommit !== 'boolean' || typeof ctx.looseSnapshot !== 'boolean') throw Error('Incomplete guard context')
   return ctx
+}
+
+/** First path segment directly below root, or '' when path is not strictly inside it. */
+export const entryBelow = (root: string, path: string) => {
+  const rel = relative(root, path)
+  return rel && inside(root, path) ? rel.split(sep)[0] : ''
+}
+
+/**
+ * System temp scratch writes outside the project: both the physical and the logical path must lie
+ * strictly inside a temp root. Temp roots, ancestors of the canonical tmpdir, guarded roots and
+ * aIDE-private `aide-*` entries (except the shared npm cache) are never targets.
+ */
+function checkTempTarget(ctx: GuardContext, kind: CommandPath['kind'], lexical: string, canonical: string, logical: string): void {
+  const temps = [...new Set((ctx.tempRoots ?? []).flatMap((root) => [resolve(root), canonicalPath(root)]))]
+  const strictlyIn = (path: string) => temps.some((root) => kind === 'cwd' ? inside(root, path) : root !== path && inside(root, path))
+  if (!temps.length || !strictlyIn(canonical) || !strictlyIn(logical)) throw Error('Write outside guarded roots')
+  const targets = [lexical, canonical, logical]
+  if (kind !== 'cwd') {
+    const protectedDirs = [...temps, resolve(tmpdir()), canonicalPath(tmpdir())]
+    if (targets.some((path) => protectedDirs.some((dir) => inside(path, dir)))) throw Error('Cannot replace a system temp directory')
+    if (targets.some((path) => [...ctx.roots, ...ctx.repos].some((root) => inside(path, resolve(root)) || inside(path, canonicalPath(root))))) {
+      throw Error('Cannot replace a guarded root')
+    }
+  }
+  const parents = [...temps, resolve(tmpdir()), canonicalPath(tmpdir())]
+  if (targets.some((path) => parents.some((parent) => isAidePrivateTempName(entryBelow(parent, path))))) throw Error('aIDE private temp data')
 }
 
 /** Resolve existing parents as well as the target, and retain lexical checks for symlink aliases. */
@@ -59,22 +90,31 @@ export function checkGuardPath(path: string, ctx: GuardContext, cwd: string, kin
     }
     if (kind === 'read') return { allow: true }
     if (privatePart(path) || privatePart(lexical) || privatePart(canonical)) throw Error('Git metadata or private configuration')
-    if (!ctx.roots.some((root) => inside(canonicalPath(root), canonical) && inside(canonicalPath(root), logical))) throw Error('Write outside guarded roots')
+    const inProject = ctx.roots.some((root) => inside(canonicalPath(root), canonical) && inside(canonicalPath(root), logical))
+    let regenerable = false
+    if (!inProject) {
+      // Temp scratch files have no checkpoint coverage and need none; directory targets are still
+      // checked recursively below so a symlink inside temp cannot reach project or private paths.
+      checkTempTarget(ctx, kind, lexical, canonical, logical)
+      if (kind === 'cwd') return { allow: true }
+    }
 
-    const repo = [...ctx.repos].sort((a, b) => b.length - a.length).find((root) => inside(canonicalPath(root), canonical))
+    const repo = inProject ? [...ctx.repos].sort((a, b) => b.length - a.length).find((root) => inside(canonicalPath(root), canonical)) : undefined
     // Never silently treat an unregistered nested repository as loose snapshot content.
     let parent = existsSync(canonical) && lstatSync(canonical).isDirectory() ? canonical : dirname(canonical)
-    while (ctx.roots.some((root) => inside(canonicalPath(root), canonicalPath(parent)))) {
+    while (inProject && ctx.roots.some((root) => inside(canonicalPath(root), canonicalPath(parent)))) {
       if (existsSync(join(parent, '.git')) && (!repo || canonicalPath(parent) !== canonicalPath(repo))) throw Error('Uncheckpointed repository boundary')
       if (parent === dirname(parent)) break
       parent = dirname(parent)
     }
     if (kind === 'cwd') return { allow: true }
     if (ctx.roots.some((root) => inside(canonical, canonicalPath(root)))) throw Error('Cannot replace a guarded root')
-    const root = ctx.roots.find((r) => inside(canonicalPath(r), canonical))!
-    const regenerable = relative(canonicalPath(root), canonical).split(sep).some((part) => REGENERABLE_DIRS.includes(part))
+    if (inProject) {
+      const root = ctx.roots.find((r) => inside(canonicalPath(r), canonical))!
+      regenerable = relative(canonicalPath(root), canonical).split(sep).some((part) => REGENERABLE_DIRS.includes(part))
+    }
     // Regenerable directories are an exception for deletion only, not arbitrary edits to ignored files.
-    if (!repo && !ctx.looseSnapshot && !(regenerable && kind === 'delete')) throw Error('No checkpoint coverage')
+    if (inProject && !repo && !ctx.looseSnapshot && !(regenerable && kind === 'delete')) throw Error('No checkpoint coverage')
     if (repo && !(regenerable && kind === 'delete')) {
       const remaining = deadline - Date.now()
       if (remaining <= 0) throw Error('Guard path validation timed out')

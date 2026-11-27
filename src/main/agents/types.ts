@@ -12,6 +12,11 @@ export interface AgentGuardSpec {
   /** Canonical git metadata directories that sandboxed shell commands must never write
    * (smoke-proven gap: project scripts could otherwise commit or move refs through .git). */
   sandboxDenyWrite: string[]
+  /** System temp roots (/tmp, /var/folders, os.tmpdir(), lexical and canonical) that sandboxed shells may
+   * also write for scratch files; aIDE-private `aide-*` temp data stays denied by the hook and sandbox. */
+  sandboxAllowWrite: string[]
+  /** Project roots covered by this guard; used to protect non-project temp fixtures. */
+  roots?: string[]
 }
 
 export interface AdapterCapabilities {

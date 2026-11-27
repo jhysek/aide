@@ -9,6 +9,7 @@ import * as script from '../src/main/agentGuard/script'
 import { checkGuardCommand, checkGuardPath, checkGuardTool, GUARD_INPUT_LIMIT, validateGuardContext } from '../src/main/agentGuard/paths'
 import { hookOutput, runHook } from '../src/main/agentGuard/hook'
 import { gitMetadataDirs, prepareGuard } from '../src/main/agentGuard/setup'
+import { systemTempRoots, tempSandboxRules } from '../src/main/agentGuard/temp'
 import { canonicalPath } from '../src/main/git/paths'
 
 let dir: string, root: string, repo: string, outside: string, contextFile: string, ctx: GuardContext
@@ -297,6 +298,131 @@ describe('private setup and compatibility admission', () => {
     } finally { prepared.cleanup(); prepared.cleanup() }
     expect(existsSync(dirname(prepared.contextFile))).toBe(false)
     expect(existsSync(artifact)).toBe(true)
+  })
+})
+
+describe('system temp scratch writes', () => {
+  let scratch: string, tctx: GuardContext
+  const allow = { allow: true }
+  const tool = (tool_name: string, tool_input: unknown, context = tctx) => checkGuardTool(event(tool_name, tool_input), context)
+  beforeEach(() => {
+    // Deliberately not aide-prefixed: aide-* entries directly below tmpdir are aIDE-private.
+    scratch = canonicalPath(mkdtempSync(join(tmpdir(), 'guard-scratch-')))
+    tctx = { ...ctx, tempRoots: systemTempRoots() }
+  })
+  afterEach(() => rmSync(scratch, { recursive: true, force: true }))
+
+  it('lists existing lexical and canonical temp roots', () => {
+    const roots = systemTempRoots()
+    expect(roots).toContain('/tmp')
+    expect(roots).toContain(resolve(tmpdir()))
+    expect(roots).toContain(canonicalPath(tmpdir()))
+    if (process.platform === 'darwin') expect(roots).toEqual(expect.arrayContaining(['/private/tmp', '/var/folders', '/private/var/folders']))
+    expect(roots).not.toContain('/')
+  })
+
+  it('allows writes, edits, shell output and deletes inside temp roots without checkpoint coverage', () => {
+    expect(tool('Write', { file_path: '/tmp/foo.txt', content: 'x' })).toEqual(allow)
+    expect(tool('Edit', { file_path: join(tmpdir(), 'x', 'y.json'), old_string: 'a', new_string: 'b' })).toEqual(allow)
+    expect(tool('Write', { file_path: join(scratch, 'notes.md'), content: 'x' })).toEqual(allow)
+    expect(tool('Write', { file_path: join(tmpdir(), 'aide-npm-cache', 'x'), content: 'x' })).toEqual(allow)
+    if (existsSync('/private/tmp')) expect(tool('Write', { file_path: '/private/tmp/foo.txt', content: 'x' })).toEqual(allow)
+    expect(checkGuardCommand('echo hi > /tmp/out.txt', tctx, repo)).toEqual(allow)
+    expect(checkGuardCommand('rm -rf /tmp/mydir', tctx, repo)).toEqual(allow)
+    expect(checkGuardCommand('cd /tmp && echo hi > scratch-out.txt', tctx, repo)).toEqual(allow)
+    mkdirSync(join(scratch, 'build/nested'), { recursive: true })
+    writeFileSync(join(scratch, 'build/nested/out.js'), 'x')
+    expect(checkGuardCommand(`rm -rf '${join(scratch, 'build')}'`, tctx, repo)).toEqual(allow)
+    expect(checkGuardCommand(`tsc --outDir '${join(scratch, 'build')}'`, tctx, repo)).toEqual(allow)
+    // Project paths keep their checkpoint and gitignore rules.
+    expect(tool('Write', { file_path: join(repo, 'ignored/x.txt'), content: 'x' }).allow).toBe(false)
+    expect(tool('Write', { file_path: join(repo, 'tracked.txt'), content: 'x' })).toEqual(allow)
+  })
+
+  it('keeps writes outside the project denied without temp roots in the context', () => {
+    expect(tool('Write', { file_path: '/tmp/foo.txt', content: 'x' }, ctx).allow).toBe(false)
+    expect(checkGuardCommand('rm -rf /tmp/mydir', ctx, repo).allow).toBe(false)
+    expect(tool('Write', { file_path: '/etc/aide-test', content: 'x' }).allow).toBe(false)
+  })
+
+  it('denies temp roots, ancestors of tmpdir and aIDE private temp data', () => {
+    const ancestors: string[] = []
+    for (let p = dirname(canonicalPath(tmpdir())); p !== dirname(p); p = dirname(p)) ancestors.push(p)
+    for (const target of ['/tmp', '/private/tmp', '/var/folders', '/private/var/folders', tmpdir(), canonicalPath(tmpdir()), ...ancestors]) {
+      expect(checkGuardCommand(`rm -rf '${target}'`, tctx, repo).allow, target).toBe(false)
+      expect(checkGuardPath(target, tctx, repo, 'delete').allow, target).toBe(false)
+      expect(checkGuardPath(target, tctx, repo, 'write-directory').allow, target).toBe(false)
+    }
+    for (const target of [join(tmpdir(), 'aide-checkpoints', 'x'), join(tmpdir(), 'aide-agent-guard-abc', 'context.json'),
+      join(canonicalPath(tmpdir()), 'aide-claude-settings-1', 'settings.json'), join(tmpdir(), 'aide-mcp-1', 'mcp.json'),
+      '/tmp/aide-codex-overlays/x', join(tmpdir(), 'aide-npm-cache-evil', 'x')]) {
+      expect(tool('Write', { file_path: target, content: 'x' }).allow, target).toBe(false)
+      expect(checkGuardCommand(`echo x > '${target}'`, tctx, repo).allow, target).toBe(false)
+    }
+    expect(checkGuardCommand(`rm -rf '${join(tmpdir(), 'aide-checkpoints')}'`, tctx, repo).allow).toBe(false)
+  })
+
+  it('keeps private, forbidden, uncovered, guarded-root and symlink escape checks inside temp', () => {
+    expect(tool('Write', { file_path: join(scratch, 'clone/.git/config'), content: 'x' }).allow).toBe(false)
+    expect(tool('Write', { file_path: join(scratch, '.ssh/id_rsa'), content: 'x' }).allow).toBe(false)
+    const forbidden = { ...tctx, forbiddenRoots: [...tctx.forbiddenRoots, join(scratch, 'private')] }
+    expect(tool('Write', { file_path: join(scratch, 'private/x'), content: 'x' }, forbidden).allow).toBe(false)
+    expect(checkGuardCommand(`rm -rf '${scratch}'`, forbidden, repo).allow).toBe(false)
+
+    mkdirSync(join(root, 'private'), { recursive: true })
+    writeFileSync(join(repo, 'large.bin'), 'x')
+    mkdirSync(join(repo, 'ignored'))
+    symlinkSync(join(root, 'private'), join(scratch, 'to-private'))
+    symlinkSync(join(repo, 'large.bin'), join(scratch, 'to-uncovered'))
+    symlinkSync(join(repo, 'ignored'), join(scratch, 'to-ignored'))
+    symlinkSync(outside, join(scratch, 'to-outside'))
+    expect(tool('Write', { file_path: join(scratch, 'to-private/x'), content: 'x' }).allow).toBe(false)
+    expect(tool('Write', { file_path: join(scratch, 'to-uncovered'), content: 'x' }).allow).toBe(false)
+    expect(tool('Write', { file_path: join(scratch, 'to-ignored/x'), content: 'x' }).allow).toBe(false)
+    // `outside` lives in an aide-* test dir below tmpdir, which is aIDE-private temp data.
+    expect(tool('Write', { file_path: join(scratch, 'to-outside/x'), content: 'x' }).allow).toBe(false)
+    expect(checkGuardCommand(`echo x > '${join(scratch, 'to-private/x')}'`, tctx, repo).allow).toBe(false)
+
+    // Recursive directory checks do not let a nested symlink reach forbidden data.
+    mkdirSync(join(scratch, 'tree'))
+    symlinkSync(join(root, 'private'), join(scratch, 'tree/link'))
+    expect(checkGuardCommand(`rm -rf '${join(scratch, 'tree')}'`, tctx, repo).allow).toBe(false)
+    expect(checkGuardCommand(`tsc --outDir '${join(scratch, 'tree')}'`, tctx, repo).allow).toBe(false)
+
+    // A temp directory containing a guarded root cannot be deleted through the temp rule.
+    const nested = { ...tctx, roots: [join(scratch, 'proj')], repos: [] }
+    mkdirSync(join(scratch, 'proj'))
+    expect(checkGuardPath(scratch, nested, scratch, 'delete').allow).toBe(false)
+  })
+
+  it('applies the temp rule through the hook and validates tempRoots in the context file', () => {
+    ctx.tempRoots = systemTempRoots(); writeContext()
+    expect(runHook(contextFile, JSON.stringify(event('Write', { file_path: '/tmp/foo.txt', content: 'x' })))).toBe('')
+    expect(output(runHook(contextFile, JSON.stringify(event('Write', { file_path: join(tmpdir(), 'aide-checkpoints/x'), content: 'x' })))).permissionDecision).toBe('deny')
+    expect(output(runHook(contextFile, JSON.stringify(event('Bash', { command: 'rm -rf /tmp' })))).permissionDecision).toBe('deny')
+    const legacy = { ...ctx } as Partial<GuardContext>
+    delete legacy.tempRoots
+    expect(validateGuardContext(legacy).tempRoots).toEqual([])
+    for (const tempRoots of [['relative/tmp'], ['/tmp\0x'], ['/'], ['//'], ['/.'], ['/tmp/..'], '/tmp']) {
+      expect(() => validateGuardContext({ ...ctx, tempRoots })).toThrow('Invalid guard tempRoots')
+    }
+    expect(tempSandboxRules(['/', '//', '/.', '/tmp/..'])).toEqual([])
+  })
+
+  it('prepareGuard writes lexical and canonical temp roots and returns them as sandboxAllowWrite', () => {
+    const artifact = join(dir, 'agentGuard.js'); writeFileSync(artifact, '// test artifact')
+    vi.spyOn(script, 'agentGuardScript').mockReturnValue(artifact)
+    vi.spyOn(compatibility, 'requireGuardCompatibility').mockImplementation(() => {})
+    const prepared = prepareGuard({ provider: 'claude', cliVersion: 'test', profile: 'agent', context: ctx })
+    try {
+      const saved = JSON.parse(readFileSync(prepared.contextFile, 'utf8')) as GuardContext
+      expect(saved.tempRoots).toEqual(expect.arrayContaining(['/tmp', resolve(tmpdir()), canonicalPath(tmpdir())]))
+      if (process.platform === 'darwin') expect(saved.tempRoots).toEqual(expect.arrayContaining(['/private/tmp', '/var/folders', '/private/var/folders']))
+      expect(prepared.sandboxAllowWrite).toEqual(expect.arrayContaining([canonicalPath('/tmp'), canonicalPath(tmpdir())]))
+      expect(validateGuardContext(saved).tempRoots).toEqual(saved.tempRoots)
+      // The per-run guard dir is aIDE-private temp data.
+      expect(checkGuardPath(prepared.contextFile, saved, repo).allow).toBe(false)
+    } finally { prepared.cleanup() }
   })
 })
 

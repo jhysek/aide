@@ -159,7 +159,7 @@ async function describeAction(projectId: string, action: ChatApprovalAction): Pr
     const cwd = commandCwd(projectId, action.cwd)
     const writeRoot = canonicalPath(project.path)
     state = { action, cwd, writeRoot }
-    preview = `${action.command}\n\nWorking directory: ${cwd}\nWritable project: ${writeRoot}\nTimeout: ${action.timeoutSec}s\nShell writes are restricted to this project. Execution requires an available project sandbox. File contents are not bound by this approval.`
+    preview = `${action.command}\n\nWorking directory: ${cwd}\nWritable project: ${writeRoot}\nTimeout: ${action.timeoutSec}s\nShell writes are restricted to this project and the system temp dirs (/tmp, $TMPDIR), excluding aIDE's private temp data. Execution requires an available project sandbox. File contents are not bound by this approval.`
   } else if ('repo' in action) {
     const { abs, nested } = resolveRepo(projectId, action.repo)
     if (action.kind === 'repo_commit') {

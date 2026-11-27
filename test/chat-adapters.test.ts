@@ -14,10 +14,11 @@ import { geminiAdapter } from '../src/main/agents/geminiAdapter'
 import type { AgentGuardSpec } from '../src/main/agents/types'
 import { getDb, initDb } from '../src/main/db'
 import { configureSubscriptions, createAccount, setActiveAccount } from '../src/main/subscriptions/store'
-import { AGENT_TOOLS_SERVER } from '../src/shared/agentTools'
+import { AGENT_TOOLS_CONTEXT_ENV, AGENT_TOOLS_SERVER } from '../src/shared/agentTools'
 import { BROWSER_TOOLS_SERVER } from '../src/shared/browserTools'
 import { CLAUDE_DENY_RULES, codexRules } from '../src/shared/irreversible'
-import { PROJECT_TOOLS_SERVER } from '../src/shared/projectTools'
+import { PROJECT_TOOLS_CONTEXT_ENV, PROJECT_TOOLS_SERVER } from '../src/shared/projectTools'
+import { canonicalPath } from '../src/main/git/paths'
 
 beforeEach(() => {
   vi.mocked(spawnLines).mockReset().mockReturnValue({ exit: Promise.resolve(0), wasKilled: () => false, kill: vi.fn() })
@@ -188,6 +189,7 @@ describe('guarded agent launch profiles and adapters', () => {
     execPath: '/Applications/aIDE App/Electron',
     codexRules: codexRules({ allowGitCommit: false }),
     sandboxDenyWrite: ['/tmp/aide guard/project/.git'],
+    sandboxAllowWrite: ['/tmp', '/private/tmp'],
     ...overrides
   })
 
@@ -212,7 +214,13 @@ describe('guarded agent launch profiles and adapters', () => {
   it('configures Claude guarded runs with isolated settings, disableAllHooks=false, shell-quoted PreToolUse hook, strict sandbox, restricted tools, and filtered MCP servers', async () => {
     // Unit-test setup only. Production has no evidence bypass or runtime support switch.
     vi.spyOn(compatibility, 'requireRuntimeGuardCompatibility').mockImplementation(() => {})
-    const guard = guardSpec()
+    const ptoolsDir = mkdtempSync(join(tmpdir(), 'aide-ptools-test-'))
+    const agentToolsDir = mkdtempSync(join(tmpdir(), 'aide-agent-tools-test-'))
+    const smokeDir = mkdtempSync(join(tmpdir(), 'aide-agent-smoke-test-'))
+    const smokeOutside = join(smokeDir, 'outside')
+    const smokeProject = join(smokeDir, 'project')
+    mkdirSync(smokeOutside); mkdirSync(smokeProject)
+    const guard = guardSpec({ roots: [smokeProject] })
     let settingsFile = ''
     let settingsJson: any = null
     let mcpFile = ''
@@ -229,24 +237,30 @@ describe('guarded agent launch profiles and adapters', () => {
     })
 
     const mcpServers = [
-      { name: PROJECT_TOOLS_SERVER, transport: 'stdio' as const, command: '/app/Electron', args: ['/app/projectTools.js'], headers: {} },
-      { name: AGENT_TOOLS_SERVER, transport: 'stdio' as const, command: '/app/Electron', args: ['/app/agentTools.js'], headers: {} },
+      { name: PROJECT_TOOLS_SERVER, transport: 'stdio' as const, command: '/app/Electron', args: ['/app/projectTools.js'], env: { [PROJECT_TOOLS_CONTEXT_ENV]: join(ptoolsDir, 'context.json') }, headers: {} },
+      { name: AGENT_TOOLS_SERVER, transport: 'stdio' as const, command: '/app/Electron', args: ['/app/agentTools.js'], env: { [AGENT_TOOLS_CONTEXT_ENV]: join(agentToolsDir, 'context.json') }, headers: {} },
       { name: BROWSER_TOOLS_SERVER, transport: 'stdio' as const, command: '/app/Electron', args: ['/app/browserTools.js'], headers: {} },
       { name: 'third_party_writer', transport: 'http' as const, url: 'https://mcp.example', headers: { Authorization: 'Bearer SECRET_THIRD_PARTY' } }
     ]
 
-    await claudeAdapter.run({
-      cwd: '/project',
-      model: 'claude-sonnet-5-5',
-      prompt: 'implement change',
-      profile: 'agent',
-      readOnly: false,
-      webSearch: true,
-      effort: 'high',
-      mcpServers,
-      resumeSessionId: 'claude-prev-1',
-      guard
-    }, () => {}).result
+    try {
+      await claudeAdapter.run({
+        cwd: '/project',
+        model: 'claude-sonnet-5-5',
+        prompt: 'implement change',
+        profile: 'agent',
+        readOnly: false,
+        webSearch: true,
+        effort: 'high',
+        mcpServers,
+        resumeSessionId: 'claude-prev-1',
+        guard
+      }, () => {}).result
+    } finally {
+      rmSync(ptoolsDir, { recursive: true, force: true })
+      rmSync(agentToolsDir, { recursive: true, force: true })
+      rmSync(smokeDir, { recursive: true, force: true })
+    }
 
     const [, args, spawnOpts] = vi.mocked(spawnLines).mock.calls[0]
     expect(args).toContain('--settings')
@@ -287,9 +301,24 @@ describe('guarded agent launch profiles and adapters', () => {
       allowUnsandboxedCommands: false,
       failIfUnavailable: true,
       excludedCommands: [],
-      filesystem: { denyWrite: ['/tmp/aide guard/project/.git'] },
+      filesystem: {
+        allowWrite: ['/tmp', '/private/tmp'],
+        denyWrite: expect.arrayContaining([
+          '/tmp/aide guard/project/.git',
+          expect.stringMatching(/\/aide-checkpoints$/),
+          expect.stringMatching(/\/aide-codex-overlays$/),
+          expect.stringMatching(/\/aide-claude-settings-[^/]+$/),
+          expect.stringMatching(/\/aide-mcp-[^/]+$/)
+        ])
+      },
       network: { allowedDomains: ['registry.npmjs.org'], strictAllowlist: true, allowLocalBinding: false }
     })
+    // The shared npm cache stays writable; a non-aide context dir never becomes a sandbox deny.
+    expect(settingsJson.sandbox.filesystem.denyWrite.some((p: string) => p.includes('aide-npm-cache') || p.includes('$HOME'))).toBe(false)
+    expect(settingsJson.sandbox.filesystem.denyWrite).toContain(canonicalPath(ptoolsDir))
+    expect(settingsJson.sandbox.filesystem.denyWrite).toContain(canonicalPath(agentToolsDir))
+    expect(settingsJson.sandbox.filesystem.denyWrite).toContain(canonicalPath(smokeOutside))
+    expect(settingsJson.sandbox.filesystem.denyWrite).not.toContain(canonicalPath(smokeProject))
     const writeHook = settingsJson.hooks.PreToolUse.find((h: any) => h.matcher === 'Bash|Edit|Write|MultiEdit|NotebookEdit')
     expect(writeHook).toBeDefined()
     const command: string = writeHook.hooks[0].command
@@ -342,6 +371,20 @@ describe('guarded agent launch profiles and adapters', () => {
     expect(offlineArgs[offlineArgs.indexOf('--disallowedTools') + 1].split(',')).toEqual(expect.arrayContaining(['WebSearch', 'WebFetch']))
     expect(offlineArgs[offlineArgs.indexOf('--allowedTools') + 1].split(',')).not.toEqual(expect.arrayContaining(['WebSearch', 'WebFetch']))
     expect(offlineArgs[offlineArgs.indexOf('--allowedTools') + 1].split(',')).toContain('mcp__aide_agent')
+  })
+
+  it('rejects root paths in sandboxAllowWrite', async () => {
+    vi.spyOn(compatibility, 'requireRuntimeGuardCompatibility').mockImplementation(() => {})
+    for (const bad of ['/', '//', '/.', '/tmp/..']) {
+      expect(() => claudeAdapter.run({
+        cwd: '/project',
+        model: 'claude-sonnet-5-5',
+        prompt: 'test',
+        profile: 'agent',
+        readOnly: false,
+        guard: guardSpec({ sandboxAllowWrite: [bad] })
+      }, () => {})).toThrow('Invalid Claude agent guard sandboxAllowWrite')
+    }
   })
 
   it('keeps Claude guard settings and MCP config alive during cancel until process close, and cleans up on sync and async spawn failure', async () => {

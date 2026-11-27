@@ -152,6 +152,42 @@ describe('syntactic irreversible command policy', () => {
     if (!verdict.allow) expect(verdict.reason).toContain('aide_agent.request_approval')
   })
 
+  describe('system temp scratch paths', () => {
+    const tmp = '/private/var/folders/qb/abc/T'
+    const temp: GuardContext = { ...ctx, looseSnapshot: false, tempRoots: ['/tmp', '/private/tmp', '/var/folders', '/private/var/folders', '/var/folders/qb/abc/T', tmp] }
+
+    it.each([
+      'echo hi > /tmp/out.txt', 'rm -rf /tmp/mydir', 'rm /private/tmp/old.log', `echo x > ${tmp}/x/y.json`,
+      'echo x > /var/folders/qb/abc/T/scratch.txt', `rm -rf ${tmp}/aide-npm-cache/_cacache`, 'cd /tmp && echo x > out.txt',
+      'cd /tmp && rm -rf build', 'touch /tmp/marker', 'mkdir -p /tmp/work/out'
+    ])('allows scratch writes inside temp roots: %s', (command) => {
+      expect(classify(command, temp)).toEqual({ allow: true })
+    })
+
+    it.each([
+      'rm -rf /tmp', 'rm -rf /private/tmp', 'rm -rf /var/folders', 'rm -rf /var/folders/qb', 'rm -rf /var/folders/qb/abc',
+      `rm -rf ${tmp}`, 'rm -rf /private/var/folders/qb/abc/T/..', 'rm -rf /tmp/../etc', 'echo x > /etc/hosts',
+      `echo x > ${tmp}/aide-checkpoints/x`, `echo x > ${tmp}/aide-agent-guard-abc/context.json`, 'rm -rf /tmp/aide-codex-overlays',
+      `echo x > /var/folders/qb/abc/T/aide-mcp-1/mcp.json`, 'echo x > /tmp/clone/.git/config', 'echo x > /tmp/private/x'
+    ])('denies temp roots, ancestors, aIDE private temp data and private paths: %s', (command) => {
+      const context = { ...temp, forbiddenRoots: [...temp.forbiddenRoots, '/tmp/private'] }
+      expect(classify(command, context).allow).toBe(false)
+    })
+
+    it('denies a temp directory that contains a guarded root', () => {
+      const nested = { ...temp, roots: ['/tmp/work/project'], repos: ['/tmp/work/project'] }
+      expect(classify('rm -rf /tmp/work', nested, '/tmp/work/project').allow).toBe(false)
+      expect(classify('rm -rf /tmp/other', nested, '/tmp/work/project')).toEqual({ allow: true })
+    })
+
+    it('keeps temp writes denied without temp roots and project rules unchanged', () => {
+      expect(classify('echo hi > /tmp/out.txt').allow).toBe(false)
+      expect(classify('echo x > new.txt', temp)).toEqual({ allow: true })
+      expect(classify('echo x > /project/loose.txt', temp).allow).toBe(false)
+      expect(classify('rm /project/repo/large.bin', temp).allow).toBe(false)
+    })
+  })
+
   it('allows new commits only in the explicit worker context', () => {
     expect(classify('git commit -m "worker change"', { ...ctx, allowGitCommit: true })).toEqual({ allow: true })
     expect(classify('git commit --amend', { ...ctx, allowGitCommit: true }).allow).toBe(false)

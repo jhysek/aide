@@ -12,10 +12,12 @@ import {
   readSync,
   writeFileSync
 } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path'
-import type { GuardContext } from '@shared/irreversible'
+import { isAidePrivateTempName, type GuardContext } from '@shared/irreversible'
 import type { AgentGuardSpec, LaunchProfile } from '../agents/types'
-import { checkGuardPath, checkGuardTool, GUARD_INPUT_LIMIT, validateGuardContext } from '../agentGuard/paths'
+import { checkGuardPath, checkGuardTool, entryBelow, GUARD_INPUT_LIMIT, validateGuardContext } from '../agentGuard/paths'
+import { systemTempRoots } from '../agentGuard/temp'
 import { agentEnv } from '../env'
 import { canonicalPath } from '../git/paths'
 import { withProjectRuby } from '../toolchain/ruby'
@@ -171,13 +173,27 @@ function inside(root: string, target: string): boolean {
   return rel !== '..' && !rel.startsWith('..' + sep) && !isAbsolute(rel)
 }
 
+/** Allows unguarded workers to use system temp scratch space while denying private aIDE temp data and temp roots. */
+export function isUnguardedTempScratch(target: string): boolean {
+  const temps = [...new Set(systemTempRoots().flatMap((r) => [resolve(r), canonicalPath(r)]))]
+  if (!temps.some((root) => root !== target && inside(root, target))) return false
+  const tmp = tmpdir()
+  const protectedDirs = [...new Set([...temps, resolve(tmp), canonicalPath(tmp)])]
+  if (protectedDirs.some((dir) => inside(target, dir) || target === dir)) return false
+  if (protectedDirs.some((parent) => isAidePrivateTempName(entryBelow(parent, target)))) return false
+  return true
+}
+
 function loadGuardSpec(guard: AgentGuardSpec): { context: GuardContext; sandboxDenyWrite: string[] } {
   if (typeof guard.contextFile !== 'string' || !guard.contextFile.trim() || !isAbsolute(guard.contextFile) || guard.contextFile.includes('\0')) {
     throw Error('Invalid OpenRouter agent guard contextFile.')
   }
-  if (!Array.isArray(guard.sandboxDenyWrite) || guard.sandboxDenyWrite.some((p) =>
-    typeof p !== 'string' || !p.trim() || !isAbsolute(p) || p.includes('\0'))) {
-    throw Error('Invalid OpenRouter agent guard sandboxDenyWrite.')
+  for (const field of ['sandboxDenyWrite', 'sandboxAllowWrite'] as const) {
+    const paths: unknown = guard[field]
+    if (!Array.isArray(paths) || paths.some((p) =>
+      typeof p !== 'string' || !p.trim() || !isAbsolute(p) || p.includes('\0') || (field === 'sandboxAllowWrite' && (resolve(p) === '/' || canonicalPath(p) === '/')))) {
+      throw Error(`Invalid OpenRouter agent guard ${field}.`)
+    }
   }
   let fd: number | undefined
   try {
@@ -303,7 +319,7 @@ export class BuiltinToolSuite {
   }
 
   private canReadUnguarded(target: string): boolean {
-    return this.readableRoots.some((root) => inside(root, target)) || this.readableFiles.includes(target)
+    return this.readableRoots.some((root) => inside(root, target)) || this.readableFiles.includes(target) || isUnguardedTempScratch(target)
   }
 
   private canReadPath(target: string): boolean {
@@ -403,7 +419,8 @@ export class BuiltinToolSuite {
       return { isError: true, output: 'Write requires a string content.' }
     }
     const target = this.resolveTarget(args.file_path)
-    if (!this.guardState && !inside(this.canonicalCwd, target)) {
+    const inWorkspace = inside(this.canonicalCwd, target)
+    if (!this.guardState && !inWorkspace && !isUnguardedTempScratch(target)) {
       return { isError: true, output: `Write denied: ${args.file_path} is outside workspace root.` }
     }
     mkdirSync(dirname(target), { recursive: true })
@@ -424,7 +441,8 @@ export class BuiltinToolSuite {
       return { isError: true, output: 'Edit requires a string new_string.' }
     }
     const target = this.resolveTarget(args.file_path)
-    if (!this.guardState && !inside(this.canonicalCwd, target)) {
+    const inWorkspace = inside(this.canonicalCwd, target)
+    if (!this.guardState && !inWorkspace && !isUnguardedTempScratch(target)) {
       return { isError: true, output: `Edit denied: ${args.file_path} is outside workspace root.` }
     }
     if (!existsSync(target) || lstatSync(target).isDirectory()) {

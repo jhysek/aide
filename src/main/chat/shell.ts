@@ -2,6 +2,7 @@ import { spawn } from 'node:child_process'
 import { StringDecoder } from 'node:string_decoder'
 import { platform } from 'node:os'
 import { relative } from 'node:path'
+import { systemTempRoots, tempSandboxRules } from '../agentGuard/temp'
 import { terminalEnv } from '../env'
 import { canonicalPath, projectPath } from '../git/paths'
 import { operationsStopping } from '../services/operationContext'
@@ -49,19 +50,26 @@ export function runProjectShell(projectRoot: string, cwd: string, command: strin
 }
 
 /** Shared by approved commands and guarded task verification; no unrestricted fallback. */
-export function projectShellCommand(projectRoot: string, cwd: string, command: string): { cwd: string; executable: string; args: string[] } {
+export function projectShellCommand(projectRoot: string, cwd: string, command: string, scratchDir?: string): { cwd: string; executable: string; args: string[] } {
   const root = canonicalPath(projectRoot)
   const scopedCwd = canonicalPath(projectPath(root, relative(root, canonicalPath(cwd)) || '.'))
   if (platform() !== 'darwin') throw new Error('Project write sandbox is unavailable; command was not executed.')
   // Default deny also blocks IPC/network delegation to an unsandboxed writer.
-  // Descendants inherit the policy; symlinks are checked by the kernel. No
-  // global temporary directory is writable, and sandbox startup errors fail closed.
-  const profile = `(version 1)
-(deny default)
-(allow file-read* process-exec process-fork sysctl-read)
-(allow signal (target same-sandbox))
-(allow file-write* (literal "/dev/null") (literal "/dev/zero") (literal "/dev/dtracehelper") (literal "/dev/tty"))
-(allow file-write* (subpath ${JSON.stringify(root)}))`
+  // Descendants inherit the policy; symlinks are checked by the kernel. System
+  // temp roots (/tmp, /var/folders, TMPDIR) are writable scratch space except
+  // aIDE-private aide-* temp data (last match wins, so the project allow follows
+  // the deny), and sandbox startup errors fail closed.
+  const profile = [
+    '(version 1)',
+    '(deny default)',
+    '(allow file-read* process-exec process-fork sysctl-read)',
+    '(allow signal (target same-sandbox))',
+    '(allow file-write* (literal "/dev/null") (literal "/dev/zero") (literal "/dev/dtracehelper") (literal "/dev/tty"))',
+    ...tempSandboxRules(systemTempRoots()),
+    // A caller-owned private TMPDIR (itself aide-*) is re-allowed after the aide-* deny.
+    ...(scratchDir ? [`(allow file-write* (subpath ${JSON.stringify(canonicalPath(scratchDir))}))`] : []),
+    `(allow file-write* (subpath ${JSON.stringify(root)}))`
+  ].join('\n')
   return { cwd: scopedCwd, executable: '/usr/bin/sandbox-exec', args: ['-p', profile, process.env.SHELL || '/bin/zsh', '-c', command] }
 }
 

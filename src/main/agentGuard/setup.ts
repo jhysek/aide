@@ -7,6 +7,7 @@ import { canonicalPath } from '../git/paths'
 import { requireGuardCompatibility } from './compatibility'
 import { GUARD_INPUT_LIMIT, validateGuardContext } from './paths'
 import { agentGuardScript } from './script'
+import { systemTempRoots } from './temp'
 
 export interface PrepareGuardOptions {
   provider: Provider
@@ -43,7 +44,7 @@ export function gitMetadataDirs(repo: string): string[] {
 
 /** Must complete before launching an agent. The adapter owns cleanup until process exit. */
 export function prepareGuard(options: PrepareGuardOptions): {
-  contextFile: string; script: string; execPath: string; codexRules: string; sandboxDenyWrite: string[]; cleanup: () => void
+  contextFile: string; script: string; execPath: string; codexRules: string; sandboxDenyWrite: string[]; sandboxAllowWrite: string[]; roots: string[]; cleanup: () => void
 } {
   const ctx = validateGuardContext(options.context)
   const script = agentGuardScript()
@@ -57,15 +58,18 @@ export function prepareGuard(options: PrepareGuardOptions): {
       roots: ctx.roots.map(canonicalPath), repos: ctx.repos.map(canonicalPath),
       forbiddenRoots: [...ctx.forbiddenRoots.map(canonicalPath), canonicalPath(dir), canonicalPath(script), canonicalPath(dirname(script))],
       uncoveredPaths: ctx.uncoveredPaths.map(canonicalPath),
-      allowGitCommit: ctx.allowGitCommit, looseSnapshot: ctx.looseSnapshot
+      allowGitCommit: ctx.allowGitCommit, looseSnapshot: ctx.looseSnapshot,
+      // Lexical and canonical forms: the hook and lexical analyzer check both path spellings.
+      tempRoots: [...new Set([...(ctx.tempRoots ?? []), ...systemTempRoots()].flatMap((path) => [resolve(path), canonicalPath(path)]))]
     }
     const sandboxDenyWrite = [...new Set(context.repos.flatMap(gitMetadataDirs))]
+    const sandboxAllowWrite = [...new Set(context.tempRoots!.map(canonicalPath))]
     const json = JSON.stringify(context)
     if (Buffer.byteLength(json) > GUARD_INPUT_LIMIT) throw Error('Guard context is too large')
     writeFileSync(contextFile, json, { mode: 0o600, flag: 'wx' })
     let done = false
     return {
-      contextFile, script, execPath: options.execPath ?? process.execPath, codexRules: codexRules(ctx), sandboxDenyWrite,
+      contextFile, script, execPath: options.execPath ?? process.execPath, codexRules: codexRules(ctx), sandboxDenyWrite, sandboxAllowWrite, roots: context.roots,
       cleanup: () => { if (!done) { rmSync(dir, { recursive: true, force: true }); done = true } }
     }
   } catch (error) { rmSync(dir, { recursive: true, force: true }); throw error }

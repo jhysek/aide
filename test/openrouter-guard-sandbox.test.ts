@@ -18,6 +18,7 @@ import { budget, pendingRequests, setBudget } from '../src/main/openrouter/ledge
 import { isOpenRouterSandboxAvailable } from '../src/main/openrouter/sandbox'
 import { isDisallowedIp, SandboxProxy } from '../src/main/openrouter/sandboxProxy'
 import { saveKey, writeSetting } from '../src/main/openrouter/settings'
+import { BuiltinToolSuite } from '../src/main/openrouter/tools'
 
 /**
  * Real-execution security & sandbox verification for the direct OpenRouter API runtime (`api-1`).
@@ -450,7 +451,8 @@ describe('OpenRouter guard fail-closed when sandbox is unavailable', () => {
           script: artifactFile,
           execPath: process.execPath,
           codexRules: '',
-          sandboxDenyWrite: []
+          sandboxDenyWrite: [],
+          sandboxAllowWrite: []
         }
       },
       () => {}
@@ -460,6 +462,88 @@ describe('OpenRouter guard fail-closed when sandbox is unavailable', () => {
     expect(result.errorMessage).toBe(compatibility.GUARD_UNAVAILABLE_MESSAGE)
     expect(mockFetch).not.toHaveBeenCalled()
     expect(pendingRequests()).toEqual([])
+  })
+})
+
+describe('OpenRouter unguarded tool scratch operations and guard spec validation', () => {
+  it('allows unguarded workers to write/edit/read/glob/grep scratch files in system temp while denying aide-private entries and root escapes', async () => {
+    const cwd = mkdtempSync(join(tmpdir(), 'or-worker-cwd-'))
+    const scratchDir = mkdtempSync(join(tmpdir(), 'or-worker-scratch-'))
+    const privateDir = mkdtempSync(join(tmpdir(), 'aide-private-test-'))
+    const scratchFile = join(scratchDir, 'temp.txt')
+    const privateFile = join(privateDir, 'secret.txt')
+    try {
+      const suite = new BuiltinToolSuite({ cwd, profile: 'agent', readOnly: false })
+      await suite.init()
+
+      // 1. Write to temp scratch file succeeds
+      const writeRes = await suite.execute('Write', { file_path: scratchFile, content: 'scratch content\n' })
+      expect(writeRes.isError).toBe(false)
+      expect(readFileSync(scratchFile, 'utf8')).toBe('scratch content\n')
+
+      // 2. Edit temp scratch file succeeds
+      const editRes = await suite.execute('Edit', { file_path: scratchFile, old_string: 'scratch content', new_string: 'updated scratch' })
+      expect(editRes.isError).toBe(false)
+      expect(readFileSync(scratchFile, 'utf8')).toBe('updated scratch\n')
+
+      // 3. Read temp scratch file succeeds
+      const readRes = await suite.execute('Read', { file_path: scratchFile })
+      expect(readRes.isError).toBe(false)
+      expect(readRes.output).toContain('updated scratch')
+
+      // 4. Glob in temp scratch dir succeeds
+      const globRes = await suite.execute('Glob', { path: scratchDir, pattern: '*.txt' })
+      expect(globRes.isError).toBe(false)
+      expect(globRes.output).toContain('temp.txt')
+
+      // 5. Grep in temp scratch file succeeds
+      const grepRes = await suite.execute('Grep', { path: scratchFile, pattern: 'updated' })
+      expect(grepRes.isError).toBe(false)
+      expect(grepRes.output).toContain('updated scratch')
+
+      // 6. Write to aide-* private temp dir is denied
+      const privateWriteRes = await suite.execute('Write', { file_path: privateFile, content: 'pwned' })
+      expect(privateWriteRes.isError).toBe(true)
+      expect(privateWriteRes.output).toContain('Write denied')
+
+      // 7. Write to temp root itself is denied
+      const rootWriteRes = await suite.execute('Write', { file_path: '/tmp', content: 'root' })
+      expect(rootWriteRes.isError).toBe(true)
+      expect(rootWriteRes.output).toContain('Write denied')
+
+      // 8. Write outside temp roots and outside cwd is denied
+      const outsidePath = '/nonexistent-outside-dir/file.txt'
+      const outsideRes = await suite.execute('Write', { file_path: outsidePath, content: 'bad' })
+      expect(outsideRes.isError).toBe(true)
+      expect(outsideRes.output).toContain('Write denied')
+    } finally {
+      rmSync(cwd, { recursive: true, force: true })
+      rmSync(scratchDir, { recursive: true, force: true })
+      rmSync(privateDir, { recursive: true, force: true })
+    }
+  })
+
+  it('rejects root paths in sandboxAllowWrite when loading OpenRouter guard spec', () => {
+    const cwd = mkdtempSync(join(tmpdir(), 'aide-or-guard-spec-'))
+    const ctxFile = join(cwd, 'ctx.json')
+    writeFileSync(ctxFile, JSON.stringify({ roots: [cwd], repos: [cwd], forbiddenRoots: [], uncoveredPaths: [], allowGitCommit: false, looseSnapshot: false }))
+    try {
+      for (const bad of ['/', '//', '/.', '/tmp/..']) {
+        expect(() => new BuiltinToolSuite({
+          cwd,
+          guard: {
+            contextFile: ctxFile,
+            script: artifactFile,
+            execPath: process.execPath,
+            codexRules: '',
+            sandboxDenyWrite: [],
+            sandboxAllowWrite: [bad]
+          }
+        })).toThrow('Invalid OpenRouter agent guard sandboxAllowWrite.')
+      }
+    } finally {
+      rmSync(cwd, { recursive: true, force: true })
+    }
   })
 })
 

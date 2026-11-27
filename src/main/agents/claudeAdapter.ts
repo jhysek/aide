@@ -1,12 +1,16 @@
-import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { dirname, isAbsolute, join } from 'node:path'
+import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
 import { AGENT_TOOLS_SERVER } from '@shared/agentTools'
 import { BROWSER_TOOLS_SERVER } from '@shared/browserTools'
-import { CLAUDE_DENY_RULES } from '@shared/irreversible'
+import { CLAUDE_DENY_RULES, isAidePrivateTempName } from '@shared/irreversible'
 import { PROJECT_TOOLS_SERVER } from '@shared/projectTools'
 import { requireRuntimeGuardCompatibility } from '../agentGuard/compatibility'
+import { inside } from '../agentGuard/paths'
+import { aidePrivateTempDirs } from '../agentGuard/temp'
+import { canonicalPath } from '../git/paths'
 import { claudeMcpConfig } from '../mcp/config'
+import type { ResolvedMcp } from '../mcp/inject'
 import { accountEnv, accountExists, activeAccountId } from '../subscriptions/store'
 import { recordClaudeRateLimitEvent } from '../usage'
 import { refineErrorMessage } from './diagnostics'
@@ -59,13 +63,85 @@ function validateClaudeGuard(guard: AgentGuardSpec): void {
       throw Error(`Invalid Claude agent guard ${field}`)
     }
   }
-  if (!Array.isArray(guard.sandboxDenyWrite) || guard.sandboxDenyWrite.some((path) =>
-    typeof path !== 'string' || !path.trim() || !isAbsolute(path) || path.includes('\0'))) {
-    throw Error('Invalid Claude agent guard sandboxDenyWrite')
+  for (const field of ['sandboxDenyWrite', 'sandboxAllowWrite'] as const) {
+    const paths: unknown = guard[field]
+    if (!Array.isArray(paths) || paths.some((path) =>
+      typeof path !== 'string' || !path.trim() || !isAbsolute(path) || path.includes('\0') || (field === 'sandboxAllowWrite' && (resolve(path) === '/' || canonicalPath(path) === '/')))) {
+      throw Error(`Invalid Claude agent guard ${field}`)
+    }
   }
 }
 
-function claudeGuardSettings(guard: AgentGuardSpec): { file: string; cleanup: () => void } {
+/** Extracts context directories from MCP server configurations that agents must not write. */
+export function mcpPrivateDirs(mcpServers?: ResolvedMcp[]): string[] {
+  if (!mcpServers) return []
+  const dirs: string[] = []
+  for (const server of mcpServers) {
+    if (!server.env) continue
+    for (const val of Object.values(server.env)) {
+      if (typeof val !== 'string' || !isAbsolute(val)) continue
+      if (isAidePrivateTempName(basename(val))) dirs.push(val)
+      const parent = dirname(val)
+      if (isAidePrivateTempName(basename(parent))) dirs.push(parent)
+    }
+  }
+  return [...new Set(dirs)]
+}
+
+/**
+ * aIDE-private temp entries that the sandbox must not write even though the temp roots are allowed.
+ * Claude's sandbox supports no `aide-*` deny with an npm-cache exception (denyWrite wins, and Linux
+ * honours only trailing `/**`), so this lists fixed dirs, this run's guard/settings/MCP dirs, and
+ * any existing private entries found in the temp roots (excluding this run's guard roots).
+ */
+function aidePrivateSandboxDenies(guard: AgentGuardSpec, extraDirs: string[]): string[] {
+  let guardRoots = guard.roots ?? []
+  if (!guardRoots.length) {
+    try {
+      const parsed = JSON.parse(readFileSync(guard.contextFile, 'utf8'))
+      if (Array.isArray(parsed.roots)) guardRoots = parsed.roots.filter((r: unknown): r is string => typeof r === 'string')
+    } catch { /* ignored */ }
+  }
+  const canonicalGuardRoots = guardRoots.map((r) => canonicalPath(r))
+
+  const fixedParents = [...new Set([tmpdir(), canonicalPath(tmpdir()), '/tmp', '/private/tmp'])]
+  const fixedDirs = fixedParents.flatMap((p) => ['aide-checkpoints', 'aide-codex-overlays'].map((name) => join(p, name)))
+
+  // Only aide-* run dirs: a context file elsewhere must never turn its parent (e.g. a project) read-only.
+  const runDirs = [dirname(guard.contextFile), ...extraDirs].filter((dir) => isAidePrivateTempName(basename(dir)))
+
+  const scanParents = [...new Set([tmpdir(), canonicalPath(tmpdir()), '/tmp', '/private/tmp'])]
+  const scannedDenies: string[] = []
+  for (const parent of scanParents) {
+    if (!existsSync(parent)) continue
+    let entries
+    try { entries = readdirSync(parent, { withFileTypes: true }) } catch { continue }
+    for (const entry of entries) {
+      if (!isAidePrivateTempName(entry.name)) continue
+      const entryPath = join(parent, entry.name)
+      const canonicalEntry = canonicalPath(entryPath)
+      const containsGuardRoot = canonicalGuardRoots.some((r) => r === canonicalEntry || inside(canonicalEntry, r))
+      if (!containsGuardRoot) {
+        scannedDenies.push(entryPath, canonicalEntry)
+      } else {
+        let children
+        try { children = readdirSync(entryPath, { withFileTypes: true }) } catch { continue }
+        for (const child of children) {
+          const childPath = join(entryPath, child.name)
+          const canonicalChild = canonicalPath(childPath)
+          const childContainsGuardRoot = canonicalGuardRoots.some((r) => r === canonicalChild || inside(canonicalChild, r))
+          if (!childContainsGuardRoot) {
+            scannedDenies.push(childPath, canonicalChild)
+          }
+        }
+      }
+    }
+  }
+
+  return [...new Set([...fixedDirs, ...runDirs, ...scannedDenies].flatMap((path) => [resolve(path), canonicalPath(path)]))]
+}
+
+function claudeGuardSettings(guard: AgentGuardSpec, privateDirs: string[] = []): { file: string; cleanup: () => void } {
   validateClaudeGuard(guard)
   const dir = mkdtempSync(join(tmpdir(), 'aide-claude-settings-'))
   let cleaned = false
@@ -85,7 +161,11 @@ function claudeGuardSettings(guard: AgentGuardSpec): { file: string; cleanup: ()
         failIfUnavailable: true,
         excludedCommands: [],
         // Bash may otherwise write the cwd's .git and a worktree's shared .git (smoke-proven).
-        filesystem: { denyWrite: [...guard.sandboxDenyWrite] },
+        // System temp roots are writable scratch space; aIDE-private temp dirs stay denied.
+        filesystem: {
+          allowWrite: [...guard.sandboxAllowWrite],
+          denyWrite: [...new Set([...guard.sandboxDenyWrite, ...aidePrivateSandboxDenies(guard, [dir, ...privateDirs])])]
+        },
         // Lock domain expansion while retaining package downloads. An empty allowlist would only
         // prove network-off isolation, which does not qualify for the Agent release gate.
         network: { allowedDomains: ['registry.npmjs.org'], strictAllowlist: true, allowLocalBinding: false }
@@ -157,7 +237,8 @@ export const claudeAdapter: AgentAdapter = {
       cleanups.push(mcp.cleanup)
       if (mcp.file) args.push('--mcp-config', mcp.file)
       if (opts.guard) {
-        const settings = claudeGuardSettings(opts.guard)
+        const extraPrivate = [...(mcp.file ? [dirname(mcp.file)] : []), ...mcpPrivateDirs(mcpServers)]
+        const settings = claudeGuardSettings(opts.guard, extraPrivate)
         cleanups.push(settings.cleanup)
         // Isolate guarded runs from user/project/local settings files so they cannot disable hooks or widen sandbox rules.
         args.push('--setting-sources', '', '--settings', settings.file)

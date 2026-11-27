@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { StringDecoder } from 'node:string_decoder'
 import type { GuardContext } from '@shared/irreversible'
+import { tempSandboxRules } from '../agentGuard/temp'
 import { agentEnv } from '../env'
 import { canonicalPath } from '../git/paths'
 import { withProjectRuby } from '../toolchain/ruby'
@@ -27,13 +28,17 @@ export interface SandboxProfileOptions {
   sandboxDenyWrite: string[]
   uncoveredPaths: string[]
   forbiddenRoots: string[]
+  /** System temp roots writable for scratch files (aIDE-private `aide-*` entries stay denied). */
+  tempRoots?: string[]
   proxyPort: number
 }
 
 /**
  * Builds a macOS SBPL profile for guarded OpenRouter Bash commands:
  * - Default deny with explicit read, process, IPC, and write-root allows.
- * - Private per-run scratchDir for TMPDIR / npm cache (never the shared system $TMPDIR).
+ * - System temp roots are writable, then aIDE-private `aide-*` temp entries are denied again,
+ *   except the shared `aide-npm-cache`; the project and scratchDir allows follow the deny.
+ * - Private per-run scratchDir for TMPDIR / npm cache.
  * - Trailing denies (last rule wins in SBPL) for git metadata, uncoveredPaths, and forbiddenRoots.
  * - Outbound TCP restricted solely to the per-run loopback allowlist proxy (`127.0.0.1:<proxyPort>`).
  */
@@ -56,6 +61,8 @@ export function buildSandboxProfile(opts: SandboxProfileOptions): string {
     '(allow signal (target same-sandbox))',
     '(allow file-read*)',
     '(allow file-write* (literal "/dev/null") (literal "/dev/zero") (literal "/dev/dtracehelper") (literal "/dev/tty"))',
+    // Temp allow, aide-* deny, npm-cache allow; scratchDir (itself aide-or-sandbox-*) must come after the deny.
+    ...tempSandboxRules(opts.tempRoots ?? []),
     ...allowRoots.map((root) => `(allow file-write* (subpath ${sbplString(root)}))`),
     // Last rule wins in SBPL: explicit denies override the root allows above.
     ...denyWrite.map((p) => `(deny file-write* (subpath ${sbplString(p)}))`),
@@ -217,6 +224,7 @@ export async function runSandboxedBash(opts: SandboxedBashOptions): Promise<Bash
       sandboxDenyWrite: opts.sandboxDenyWrite,
       uncoveredPaths: opts.guardContext.uncoveredPaths,
       forbiddenRoots: opts.guardContext.forbiddenRoots,
+      tempRoots: opts.guardContext.tempRoots ?? [],
       proxyPort: opts.proxyPort
     })
     const cwd = canonicalPath(opts.cwd)

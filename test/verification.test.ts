@@ -1,12 +1,12 @@
 import { execFileSync } from 'node:child_process'
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { delimiter, join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { getVerifyCommands } from '../src/shared/deployCommands'
 import { ORCHESTRATOR_SCHEMA, dispatchSchema, parseDispatch, parseVerificationCommands, repoTaskDescription, reviewerFixPrompt, reviewerPrompt, verificationFailurePrompt } from '../src/main/orchestration/prompts'
 import { parsePlan } from '../src/main/orchestration/pipeline'
-import { detectDefaultVerifyCommands, prepareVerifyDependencies, runVerifyCommands, summarizeFailure, type VerifyCommandResult } from '../src/main/orchestration/verification'
+import { detectDefaultVerifyCommands, prepareVerifyDependencies, removeVerifyDependencies, runVerifyCommands, summarizeFailure, type VerifyCommandResult } from '../src/main/orchestration/verification'
 import { clearRubyCache, type ResolvedRuby } from '../src/main/toolchain/ruby'
 import type { Task } from '../src/shared/types'
 
@@ -257,6 +257,59 @@ describe('stack detection', () => {
     expect(lstatSync(join(dir, 'node_modules')).isSymbolicLink()).toBe(true)
     expect(sh('status', '--porcelain')).not.toContain('node_modules')
   })
+  it('gives sandboxed gates a real ignored node_modules with per-entry links and local caches', async () => {
+    initRepo()
+    const main = join(dir, 'main')
+    const nm = join(dir, 'node_modules')
+    for (const entry of ['.bin', 'pkg', '@scope/inner', '.vite', '.vitest-cache']) mkdirSync(join(main, 'node_modules', entry), { recursive: true })
+    writeFileSync(join(main, 'node_modules/pkg/index.js'), 'x')
+    writeFileSync(join(main, 'node_modules/.modules.yaml'), 'layout')
+    expect(await prepareVerifyDependencies(dir, main, { sandboxed: true })).toBe(false)
+    expect(existsSync(nm)).toBe(false)
+    // A directory-only pattern matches the real directory (unlike a whole-directory symlink).
+    file('.gitignore', 'node_modules/\nmain\n')
+    expect(await prepareVerifyDependencies(dir, main, { sandboxed: true })).toBe(true)
+    expect(lstatSync(nm).isSymbolicLink()).toBe(false)
+    expect(lstatSync(nm).isDirectory()).toBe(true)
+    for (const entry of ['.bin', 'pkg', '@scope', '.modules.yaml']) expect(lstatSync(join(nm, entry)).isSymbolicLink(), entry).toBe(true)
+    expect(readFileSync(join(nm, 'pkg/index.js'), 'utf8')).toBe('x')
+    expect(existsSync(join(nm, '.vite'))).toBe(false)
+    expect(existsSync(join(nm, '.vitest-cache'))).toBe(false)
+    expect(sh('status', '--porcelain')).not.toContain('node_modules')
+    expect(await prepareVerifyDependencies(dir, main, { sandboxed: true })).toBe(false)
+    mkdirSync(join(nm, '.vite'))
+    writeFileSync(join(nm, '.vite/cache'), 'local')
+    removeVerifyDependencies(dir)
+    expect(existsSync(nm)).toBe(false)
+    expect(readFileSync(join(main, 'node_modules/pkg/index.js'), 'utf8')).toBe('x')
+    // Never removes a node_modules directory the gate did not create.
+    mkdirSync(nm)
+    writeFileSync(join(nm, 'own.js'), 'own')
+    removeVerifyDependencies(dir)
+    expect(readFileSync(join(nm, 'own.js'), 'utf8')).toBe('own')
+  })
+  it('links dependencies even when worktree node_modules already exists with only cache directories', async () => {
+    initRepo()
+    file('.gitignore', 'node_modules/\nmain\n')
+    const main = join(dir, 'main')
+    mkdirSync(join(main, 'node_modules/pkg'), { recursive: true })
+    writeFileSync(join(main, 'node_modules/pkg/index.js'), 'x')
+    const nm = join(dir, 'node_modules')
+    mkdirSync(join(nm, '.vitest-cache'), { recursive: true })
+    // Sandboxed gate links into existing cache directory without overwriting caches
+    expect(await prepareVerifyDependencies(dir, main, { sandboxed: true })).toBe(true)
+    expect(existsSync(join(nm, '.vitest-cache'))).toBe(true)
+    expect(lstatSync(join(nm, 'pkg')).isSymbolicLink()).toBe(true)
+    removeVerifyDependencies(dir)
+    expect(existsSync(nm)).toBe(false)
+    // Unsandboxed gate replaces cache-only directory with symlink
+    file('.gitignore', 'node_modules\nmain\n')
+    mkdirSync(join(nm, '.vite'), { recursive: true })
+    expect(await prepareVerifyDependencies(dir, main)).toBe(true)
+    expect(lstatSync(nm).isSymbolicLink()).toBe(true)
+    removeVerifyDependencies(dir)
+    expect(existsSync(nm)).toBe(false)
+  })
 })
 
 describe('command runner', () => {
@@ -394,6 +447,68 @@ describe('Ruby toolchain auto-selection in runVerifyCommands', () => {
       { sandboxRoot: dir }
     )
     expect(results[0].status).toBe('passed')
+  })
+
+  it.skipIf(!canSandbox)('gives sandboxed gates a private TMPDIR, local dependency caches and read-only linked packages', async () => {
+    initRepo()
+    file('.gitignore', 'node_modules/\n')
+    const main = mkdtempSync(join(tmpdir(), 'aide-verify-main-'))
+    try {
+      mkdirSync(join(main, 'node_modules/pkg'), { recursive: true })
+      writeFileSync(join(main, 'node_modules/pkg/index.js'), 'original')
+      expect(await prepareVerifyDependencies(dir, main, { sandboxed: true })).toBe(true)
+      const results = await run([
+        'mkdir -p node_modules/.vite && echo cache > node_modules/.vite/x',
+        'cat node_modules/pkg/index.js',
+        'echo pwned > node_modules/pkg/index.js',
+        'case "$TMPDIR" in *aide-verify-tmp-*) mkdir "$TMPDIR/aide-fixture-x" && echo ok > "$TMPDIR/aide-fixture-x/f" ;; *) exit 9 ;; esac'
+      ], { sandboxRoot: dir })
+      expect(results.map((r) => r.status)).toEqual(['passed', 'passed', 'failed', 'passed'])
+      expect(readFileSync(join(main, 'node_modules/pkg/index.js'), 'utf8')).toBe('original')
+      removeVerifyDependencies(dir)
+      expect(existsSync(join(dir, 'node_modules'))).toBe(false)
+    } finally {
+      rmSync(main, { recursive: true, force: true })
+    }
+  })
+
+  it('prepareVerifyDependencies refuses to delete pre-existing regular files or non-ignored directories, handles broken symlinks, and preserves directories on failure', async () => {
+    initRepo()
+    const main = mkdtempSync(join(tmpdir(), 'aide-verify-main-'))
+    try {
+      mkdirSync(join(main, 'node_modules/pkg'), { recursive: true })
+      writeFileSync(join(main, 'node_modules/pkg/index.js'), 'original')
+
+      // 1. Regular file at worktree/node_modules is refused and preserved
+      writeFileSync(join(dir, 'node_modules'), 'not a dir')
+      expect(await prepareVerifyDependencies(dir, main)).toBe(false)
+      expect(readFileSync(join(dir, 'node_modules'), 'utf8')).toBe('not a dir')
+      rmSync(join(dir, 'node_modules'))
+
+      // 2. Non-ignored directory at worktree/node_modules is refused and preserved
+      mkdirSync(join(dir, 'node_modules'))
+      writeFileSync(join(dir, 'node_modules/custom.txt'), 'keep me')
+      expect(await prepareVerifyDependencies(dir, main)).toBe(false)
+      expect(readFileSync(join(dir, 'node_modules/custom.txt'), 'utf8')).toBe('keep me')
+      rmSync(join(dir, 'node_modules'), { recursive: true, force: true })
+
+      // 3. Ignored directory with broken symlink does not crash with EEXIST
+      file('.gitignore', 'node_modules/\n')
+      mkdirSync(join(dir, 'node_modules'))
+      symlinkSync('/nonexistent/path/xyz', join(dir, 'node_modules/pkg'))
+      expect(await prepareVerifyDependencies(dir, main, { sandboxed: true })).toBe(true)
+      removeVerifyDependencies(dir)
+
+      // 4. Sandboxed failure preserves pre-existing directory
+      mkdirSync(join(dir, 'node_modules'))
+      writeFileSync(join(dir, 'node_modules/pre-existing.txt'), 'keep me')
+      rmSync(join(dir, '.gitignore'))
+      expect(await prepareVerifyDependencies(dir, main, { sandboxed: true })).toBe(false)
+      expect(existsSync(join(dir, 'node_modules'))).toBe(true)
+      expect(readFileSync(join(dir, 'node_modules/pre-existing.txt'), 'utf8')).toBe('keep me')
+    } finally {
+      rmSync(main, { recursive: true, force: true })
+    }
   })
 
   it.skipIf(!canSandbox)('allows device sinks inside macOS sandbox-exec', async () => {

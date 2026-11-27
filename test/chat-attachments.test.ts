@@ -98,7 +98,7 @@ beforeEach(() => {
   vi.mocked(agentToolsScript).mockReturnValue(null)
   vi.mocked(agentGuardScript).mockReturnValue(null)
   guardCleanup = vi.fn()
-  vi.mocked(prepareGuard).mockReset().mockReturnValue({ contextFile: '/private/guard.json', script: '/private/guard.js', execPath: process.execPath, codexRules: 'deny', sandboxDenyWrite: [], cleanup: guardCleanup })
+  vi.mocked(prepareGuard).mockReset().mockReturnValue({ contextFile: '/private/guard.json', script: '/private/guard.js', execPath: process.execPath, codexRules: 'deny', sandboxDenyWrite: [], sandboxAllowWrite: [], cleanup: guardCleanup })
   manifest = {
     coverage: { roots: [project.path], repos: [], forbiddenRoots: ['/private'], uncoveredPaths: [], looseSnapshot: true },
     checkpoints: [{ id: 'checkpoint', expiresAt: Date.now() + 60_000 }], warnings: []

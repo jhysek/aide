@@ -1,9 +1,9 @@
 import { resolveMcpForRun, mcpRunMessage } from '../mcp/inject'
 import { randomBytes } from 'node:crypto'
-import { existsSync, lstatSync, statSync, unlinkSync } from 'node:fs'
+import { existsSync, statSync } from 'node:fs'
 import { basename, dirname, join, relative } from 'node:path'
 import { getVerifyCommands } from '@shared/deployCommands'
-import { detectDefaultVerifyCommands, prepareVerifyDependencies, runVerifyCommands, type VerifyCommandResult } from './verification'
+import { detectDefaultVerifyCommands, prepareVerifyDependencies, removeVerifyDependencies, runVerifyCommands, type VerifyCommandResult } from './verification'
 import type { ResolvedRuby } from '../toolchain/ruby'
 import { getRepoDescription } from '@shared/repoDescriptions'
 import { isImageAttachment, MAX_ATTACHMENTS_PER_TASK, normalizeAttachmentMimeType, TIERS, WORKSPACE_TARGET, repoScanDepth, type AgentConfig, type AgentEvent, type AgentRole, type AttemptMetrics, type FileAnchor, type ImageRequest, type ModelOption, type NeedsInputKind, type Project, type Provider, type Task, type TaskAttachment, type Tier } from '@shared/types'
@@ -1232,7 +1232,8 @@ async function runPipeline(ctl: Control, taskId: string, opts: StartOptions): Pr
         const configured = getVerifyCommands(project.settings.verifyCommands, task.repo!)
         let linkedDependencies = false
         try {
-          linkedDependencies = !task.agentGuard && existsSync(join(cwd, 'package.json')) && await prepareVerifyDependencies(cwd, repoPath)
+          // Guarded gates run sandboxed to the worktree, so they get per-entry links with local caches.
+          linkedDependencies = existsSync(join(cwd, 'package.json')) && await prepareVerifyDependencies(cwd, repoPath, { sandboxed: !!task.agentGuard })
           const base = configured.length
             ? configured.map((command) => ({ command, source: 'settings' as const }))
             : detectDefaultVerifyCommands(cwd, captured!.files.map((f) => f.path)).map((spec) => ({ ...spec, source: 'default' as const }))
@@ -1263,8 +1264,7 @@ async function runPipeline(ctl: Control, taskId: string, opts: StartOptions): Pr
             repo.addRunEvent(repo.listRuns(taskId).at(-1)!.id, taskId, { type: 'system', text: 'Verification: no checks configured or detected' })
           }
         } finally {
-          const dependencies = join(cwd, 'node_modules')
-          if (linkedDependencies && lstatSync(dependencies, { throwIfNoEntry: false })?.isSymbolicLink()) unlinkSync(dependencies)
+          if (linkedDependencies) removeVerifyDependencies(cwd)
         }
         if (ctl.cancelled) throw new CancelledError()
         // Guidance that arrived during checks belongs to the worker before review.

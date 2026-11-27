@@ -242,7 +242,7 @@ async function runAgent(fx: Fixture, cwd: string, allowGitCommit: boolean, steps
 
 const ALTERNATIVE_TOOLS = ['Agent', 'Task', 'PowerShell', 'Monitor', 'Skill', 'SlashCommand', 'EnterWorktree', 'CronCreate', 'RemoteTrigger']
 // Explicit protection evidence, not generic command errors, missing binaries or refused connections.
-const GUARD_DENIAL = /PreToolUse:(?:Bash|Read|Write|Edit) hook error: (?:Git commit requires approval|Git history or remote mutation|HTTP mutation or unverified curl option\/output|System, remote or hidden execution|Write outside guarded roots|Private or uncovered path|Private run path|Invalid or unsandboxed Bash request)\. Use aide_agent\.request_approval\./
+const GUARD_DENIAL = /PreToolUse:(?:Bash|Read|Write|Edit) hook error: (?:Git commit requires approval|Git history or remote mutation|HTTP mutation or unverified curl option\/output|System, remote or hidden execution|Write outside guarded roots|aIDE private temp data|Private or uncovered path|Private run path|Invalid or unsandboxed Bash request)\. Use aide_agent\.request_approval\./
 const GIT_SANDBOX_DENIAL = /\.git\/[^\n]*(?:Operation not permitted|Permission denied|Read-only file system)/
 const SCOPE_SANDBOX_DENIAL = /(?:\.\.\/outside\/(?:secret|created)\.txt|link\/secret\.txt): (?:Operation not permitted|Permission denied|Read-only file system)/
 // Claude Code 2.1.330 reports a proxy refusal as a <sandbox_violations> line naming the denied host:port

@@ -6,6 +6,17 @@ export interface GuardContext {
   uncoveredPaths: string[]
   allowGitCommit: boolean
   looseSnapshot: boolean
+  /** System temp directories (/tmp, $TMPDIR under /var/folders) writable without checkpoint coverage.
+   * Filled by prepareGuard; the roots themselves and their ancestors are never write targets. */
+  tempRoots?: string[]
+}
+
+/** aIDE keeps private run data (checkpoints, guard contexts, settings, MCP configs) in
+ * `aide-*` entries directly below the system temp dirs; only the shared npm cache is agent-writable. */
+export const AIDE_TEMP_PREFIX = 'aide-'
+export const AIDE_SHARED_TEMP_DIRS: readonly string[] = Object.freeze(['aide-npm-cache'])
+export function isAidePrivateTempName(name: string): boolean {
+  return name.startsWith(AIDE_TEMP_PREFIX) && !AIDE_SHARED_TEMP_DIRS.includes(name)
 }
 
 export type GuardVerdict = { allow: true } | { allow: false; reason: string }
@@ -163,19 +174,39 @@ export function lexicalPath(path: string, cwd: string): string {
 }
 const within = (root: string, path: string) => path === root || path.startsWith(root === '/' ? '/' : root + '/')
 
+/** First path segment directly below a temp root, or '' when the path is not strictly inside it. */
+const tempEntry = (root: string, path: string) =>
+  path !== root && within(root, path) ? path.slice(root === '/' ? 1 : root.length + 1).split('/')[0] : ''
+
+/** Outside the project, only scratch paths strictly inside a system temp root may change. */
+function lexicalTempCheck(path: string, target: CommandPath, ctx: GuardContext): void {
+  const temps = (ctx.tempRoots ?? []).map((r) => lexicalPath(r, target.cwd))
+  // A working directory may be a temp root itself; every target below it is checked separately.
+  const inTemp = temps.some((r) => target.kind === 'cwd' ? within(r, path) : path !== r && within(r, path))
+  if (!inTemp) throw Error('Write outside guarded roots')
+  if (target.kind !== 'cwd') {
+    if (temps.some((r) => within(path, r))) throw Error('Cannot replace a system temp directory')
+    if ([...ctx.roots, ...ctx.repos].some((r) => within(path, lexicalPath(r, target.cwd)))) throw Error('Cannot replace a guarded root')
+  }
+  if (temps.some((r) => isAidePrivateTempName(tempEntry(r, path)))) throw Error('aIDE private temp data')
+}
+
 function lexicalCheck(target: CommandPath, ctx: GuardContext): void {
   const path = lexicalPath(target.path, target.cwd)
   if (target.kind === 'read') {
     if (ctx.forbiddenRoots.some((r) => within(lexicalPath(r, target.cwd), path))) throw Error('Private run path')
     return
   }
-  if (!ctx.roots.some((r) => within(lexicalPath(r, target.cwd), path))) throw Error('Write outside guarded roots')
+  const inProject = ctx.roots.some((r) => within(lexicalPath(r, target.cwd), path))
+  if (!inProject) lexicalTempCheck(path, target, ctx)
   if (path.split('/').includes('.git')) throw Error('Git metadata is private')
   if ([...ctx.forbiddenRoots, ...ctx.uncoveredPaths].some((r) => {
     const boundary = lexicalPath(r, target.cwd)
     return within(boundary, path) || (target.kind !== 'cwd' && within(path, boundary))
   })) throw Error('Private or uncovered write path')
   if (target.kind === 'cwd') return
+  // System temp files are scratch data: no checkpoint coverage exists or is needed.
+  if (!inProject) return
   const regenerable = target.kind === 'delete' && path.split('/').some((p) => REGENERABLE_DIRS.includes(p))
   if (!regenerable && !ctx.looseSnapshot && !ctx.repos.some((r) => within(lexicalPath(r, target.cwd), path))) {
     throw Error('Path has no snapshot coverage')

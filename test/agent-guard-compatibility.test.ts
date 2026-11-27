@@ -34,7 +34,8 @@ const sampleGuard: AgentGuardSpec = {
   script: '/app/out/main/agentGuard.js',
   execPath: '/app/Electron',
   codexRules: codexRules({ allowGitCommit: false }),
-  sandboxDenyWrite: []
+  sandboxDenyWrite: [],
+  sandboxAllowWrite: []
 }
 
 const fullProof = {

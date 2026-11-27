@@ -1,9 +1,10 @@
 import { spawn } from 'node:child_process'
-import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { isAbsolute, join, relative, resolve } from 'node:path'
 import { terminalEnv } from '../env'
 import { git } from '../git/worktrees'
+import { canonicalPath } from '../git/paths'
 import { projectShellCommand } from '../chat/shell'
 import { withProjectRuby, type ResolvedRuby } from '../toolchain/ruby'
 
@@ -26,12 +27,70 @@ interface VerifyCommand {
 
 const quote = (s: string): string => `'${s.replace(/'/g, "'\\''")}'`
 
-/** Returns true only when this gate created a temporary, Git-ignored dependency link. */
-export async function prepareVerifyDependencies(worktree: string, repoPath: string): Promise<boolean> {
-  const target = join(worktree, 'node_modules')
-  if (existsSync(target) || !existsSync(join(repoPath, 'node_modules'))) return false
+/** Tool caches that stay local to a sandboxed worktree instead of being linked to the main checkout. */
+const DEPENDENCY_CACHE_DIRS = new Set(['.vite', '.vite-temp', '.vitest-cache', '.cache'])
+const LINKED_DEPENDENCIES_MARKER = '.aide-verify-dependencies'
+
+/** Returns true when the directory contains actual packages or bins rather than just tool caches. */
+function hasInstalledDependencies(dir: string): boolean {
   try {
-    await git(worktree, ['check-ignore', '-q', 'node_modules'])
+    const entries = readdirSync(dir)
+    return entries.some((name) => {
+      if (DEPENDENCY_CACHE_DIRS.has(name) || name === LINKED_DEPENDENCIES_MARKER) return false
+      const stat = lstatSync(join(dir, name), { throwIfNoEntry: false })
+      if (!stat) return false
+      if (stat.isSymbolicLink() && !existsSync(join(dir, name))) return false
+      return true
+    })
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Returns true only when this gate created temporary, Git-ignored dependencies. Unsandboxed gates link
+ * the whole directory. Sandboxed (guarded) gates get a real `node_modules` whose entries link to the main
+ * checkout: writes through those links stay denied, and caches such as `.vite` are written locally.
+ */
+export async function prepareVerifyDependencies(worktree: string, repoPath: string, opts: { sandboxed?: boolean } = {}): Promise<boolean> {
+  const target = join(worktree, 'node_modules')
+  const source = join(repoPath, 'node_modules')
+  if (!existsSync(source)) return false
+  const existing = lstatSync(target, { throwIfNoEntry: false })
+  if (existing) {
+    if (!existing.isDirectory() || existing.isSymbolicLink()) return false
+    if (hasInstalledDependencies(target)) return false
+    // Check that pre-existing directory is ignored before deleting or modifying it
+    try { await git(worktree, ['check-ignore', '-q', 'node_modules/']) } catch { return false }
+    if (!opts.sandboxed) rmSync(target, { recursive: true, force: true })
+  }
+  if (opts.sandboxed) {
+    const createdLinks: string[] = []
+    if (!existing) mkdirSync(target)
+    try {
+      await git(worktree, ['check-ignore', '-q', 'node_modules'])
+      for (const name of readdirSync(source)) {
+        if (!DEPENDENCY_CACHE_DIRS.has(name) && !lstatSync(join(target, name), { throwIfNoEntry: false })) {
+          symlinkSync(join(source, name), join(target, name))
+          createdLinks.push(join(target, name))
+        }
+      }
+      writeFileSync(join(target, LINKED_DEPENDENCIES_MARKER), '')
+      return true
+    } catch {
+      if (!existing) {
+        rmSync(target, { recursive: true, force: true })
+      } else {
+        for (const link of createdLinks) {
+          try { unlinkSync(link) } catch { /* best effort */ }
+        }
+        try { unlinkSync(join(target, LINKED_DEPENDENCIES_MARKER)) } catch { /* best effort */ }
+      }
+      return false
+    }
+  }
+  try {
+    await git(worktree, ['check-ignore', '-q', 'node_modules/'])
     symlinkSync(join(repoPath, 'node_modules'), target, 'dir')
   } catch {
     // Without an ignored link, Node defaults will report missing dependencies.
@@ -43,6 +102,14 @@ export async function prepareVerifyDependencies(worktree: string, repoPath: stri
     return false
   }
   return true
+}
+
+/** Removes only dependencies created by prepareVerifyDependencies (rm never follows the entry links). */
+export function removeVerifyDependencies(worktree: string): void {
+  const target = join(worktree, 'node_modules')
+  const stat = lstatSync(target, { throwIfNoEntry: false })
+  if (stat?.isSymbolicLink()) unlinkSync(target)
+  else if (stat?.isDirectory() && existsSync(join(target, LINKED_DEPENDENCIES_MARKER))) rmSync(target, { recursive: true, force: true })
 }
 
 export function detectDefaultVerifyCommands(worktree: string, changedFiles: string[]): { command: string; reason?: string }[] {
@@ -201,13 +268,19 @@ function statusPaths(status: string): { path: string; untracked: boolean }[] {
 
 async function hygieneSnapshot(cwd: string): Promise<(() => Promise<void>) | undefined> {
   let before: string
-  try { before = await git(cwd, ['status', '--porcelain=v1', '-z', '--untracked-files=all']) } catch { return undefined }
+  let tracked: Set<string>
+  let staged: string
+  let unstaged: string
+  try {
+    const toplevel = (await git(cwd, ['rev-parse', '--show-toplevel'])).trim()
+    if (canonicalPath(toplevel) !== canonicalPath(cwd)) return undefined
+    before = await git(cwd, ['status', '--porcelain=v1', '-z', '--untracked-files=all'])
+    tracked = new Set((await git(cwd, ['ls-tree', '-r', '--name-only', '-z', 'HEAD'])).split('\0').filter(Boolean))
+    staged = await git(cwd, ['diff', '--cached', '--binary', '--no-ext-diff', '--no-textconv'])
+    unstaged = await git(cwd, ['diff', '--binary', '--no-ext-diff', '--no-textconv'])
+  } catch { return undefined }
   const original = statusPaths(before)
   const untracked = new Set(original.filter((p) => p.untracked).map((p) => p.path))
-  const tracked = new Set((await git(cwd, ['ls-tree', '-r', '--name-only', '-z', 'HEAD'])).split('\0').filter(Boolean))
-  // Preserve any pre-existing dirty work and staging; the pipeline normally enters clean.
-  const staged = await git(cwd, ['diff', '--cached', '--binary', '--no-ext-diff', '--no-textconv'])
-  const unstaged = await git(cwd, ['diff', '--binary', '--no-ext-diff', '--no-textconv'])
   return async () => {
     const after = statusPaths(await git(cwd, ['status', '--porcelain=v1', '-z', '--untracked-files=all']))
     const paths = [...new Set([...original, ...after].filter((p) => !p.untracked).map((p) => p.path))]
@@ -255,7 +328,15 @@ export async function runVerifyCommands(opts: {
   const excerptLimit = Math.min(3000, Math.floor(8000 / Math.max(1, opts.commands.length)))
   const toolchain = withProjectRuby(opts.cwd, { ...terminalEnv(), CI: '1' })
   if (toolchain.ruby || toolchain.note) opts.onToolchain?.({ ruby: toolchain.ruby, note: toolchain.note })
+  // Sandboxed checks get a private TMPDIR: the shared tmpdir's aide-* entries stay aIDE-private,
+  // but test fixtures may use any name inside this per-run directory.
+  let scratchDir: string | undefined
   try {
+    if (opts.sandboxRoot) {
+      scratchDir = mkdtempSync(join(tmpdir(), 'aide-verify-tmp-'))
+      chmodSync(scratchDir, 0o700)
+      toolchain.env = { ...toolchain.env, TMPDIR: scratchDir } as typeof toolchain.env
+    }
     for (const spec of opts.commands) {
       opts.signal?.throwIfAborted()
       opts.onProgress?.(spec.command)
@@ -264,7 +345,7 @@ export async function runVerifyCommands(opts: {
         continue
       }
       const started = Date.now()
-      const launch = opts.sandboxRoot ? projectShellCommand(opts.sandboxRoot, opts.cwd, spec.command)
+      const launch = opts.sandboxRoot ? projectShellCommand(opts.sandboxRoot, opts.cwd, spec.command, scratchDir)
         : { cwd: opts.cwd, executable: process.env.SHELL || '/bin/zsh', args: ['-c', spec.command] }
       const result = await new Promise<VerifyCommandResult>((resolve) => {
         const child = spawn(launch.executable, launch.args, {
@@ -301,6 +382,7 @@ export async function runVerifyCommands(opts: {
     }
     return results
   } finally {
+    if (scratchDir) rmSync(scratchDir, { recursive: true, force: true })
     await cleanup?.()
   }
 }
