@@ -174,7 +174,8 @@ function claudeGuardSettings(guard: AgentGuardSpec, privateDirs: string[] = []):
         },
         // Lock domain expansion while retaining package downloads. An empty allowlist would only
         // prove network-off isolation, which does not qualify for the Agent release gate.
-        network: { allowedDomains: ['registry.npmjs.org'], strictAllowlist: true, allowLocalBinding: false }
+        // Local binding lets agents run test suites that start loopback servers (127.0.0.1).
+        network: { allowedDomains: ['registry.npmjs.org'], strictAllowlist: true, allowLocalBinding: true }
       },
       hooks: {
         PreToolUse: [

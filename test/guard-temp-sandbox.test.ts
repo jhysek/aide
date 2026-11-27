@@ -102,10 +102,16 @@ describe('system temp roots in guarded sandbox profiles', () => {
       expect(lines.indexOf(allowLine(tmp))).toBeLessThan(regexDeny)
       expect(lines.indexOf(allowLine(join(tmp, 'aide-npm-cache')))).toBeGreaterThan(regexDeny)
       expect(lines.indexOf(allowLine(project))).toBe(lines.length - 1)
+      // Approved commands keep all networking disabled by default.
+      expect(launch.args[1]).not.toContain('network-')
       // A verification run's private TMPDIR (aide-verify-tmp-*) is re-allowed after the aide-* deny.
       const scratch = join(tmp, 'aide-verify-tmp-test')
-      const scoped = projectShellCommand(project, project, 'true', scratch).args[1].split('\n')
+      const scoped = projectShellCommand(project, project, 'true', scratch, { allowLoopback: true }).args[1].split('\n')
       expect(scoped.indexOf(allowLine(scratch))).toBeGreaterThan(scoped.findIndex((line) => line.startsWith('(deny file-write* (regex')))
+      expect(scoped).toContain('(allow network-bind (local ip "localhost:*"))')
+      expect(scoped).toContain('(allow network-inbound (local ip "localhost:*"))')
+      expect(scoped).toContain('(allow network-outbound (remote ip "localhost:*"))')
+      expect(scoped.indexOf(allowLine(project))).toBe(scoped.length - 1)
       expect(lines).not.toContain(allowLine(scratch))
     } finally { rmSync(project, { recursive: true, force: true }) }
   })
@@ -142,6 +148,13 @@ describe('system temp roots in guarded sandbox profiles', () => {
       expect(spawnSync(shell.executable, shell.args, { cwd: shell.cwd, encoding: 'utf8' }).status).toBe(0)
       expect(read(join(scratchTemp, 'shell.txt'))).toBe('ok\n')
       expect(read(join(privateDir, 'shell.txt'))).toBeNull()
+
+      // Approved commands (default projectShellCommand) still deny loopback binding.
+      const listenScript = `const s = require('node:net').createServer(); s.once('error', e => { console.error(e.code); process.exit(42); }); s.listen(0, '127.0.0.1', () => { s.close(); process.exit(0); })`
+      const noNet = projectShellCommand(project, project, `${JSON.stringify(process.execPath)} -e ${JSON.stringify(listenScript)}`)
+      const noNetRes = spawnSync(noNet.executable, noNet.args, { cwd: noNet.cwd, encoding: 'utf8' })
+      expect(noNetRes.status).toBe(42)
+      expect(noNetRes.stderr).toContain('EPERM')
     } finally {
       for (const path of made) rmSync(path, { recursive: true, force: true })
     }

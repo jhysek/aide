@@ -18,7 +18,7 @@ import type { AgentProcess, AgentResult, AgentRunOptions, LaunchProfile } from '
 import { copyAttachments } from '../attachments'
 import { planMarkdown, readDocument, savePlan } from '../documents'
 import { describeRepos, repoRoot, scanRepos, taskTargets } from '../git/repos'
-import { assertWorktree, commitAll, createWorktree, git, isRepositoryRoot, mergeMainIntoWorktree, validateWorktree } from '../git/worktrees'
+import { assertWorktree, commitAll, ConflictMarkersError, createWorktree, git, isRepositoryRoot, mergeMainIntoWorktree, validateWorktree, withWorktreeLock } from '../git/worktrees'
 import { canonicalPath, projectPath } from '../git/paths'
 import * as repo from '../repo'
 import { DEFAULT_ACCOUNT_ID } from '@shared/subscriptions'
@@ -1014,9 +1014,19 @@ async function runPipeline(ctl: Control, taskId: string, opts: StartOptions): Pr
     let workerRouteNote: string | undefined
     if (opts.resolveConflicts && !isWorkspace) {
       setStatus(taskId, 'Merging main into the worktree…')
-      const conflicts = await mergeMainIntoWorktree(repoPath, cwd)
+      // Merge and its commit form one critical section; the agent below runs outside the lock.
+      const conflicts = await withWorktreeLock(cwd, async () => {
+        const found = await mergeMainIntoWorktree(repoPath, cwd)
+        if (found.length) return found
+        try {
+          await commitAll(cwd, `aide: merge main into ${task.branch}`)
+          return []
+        } catch (e) {
+          if (e instanceof ConflictMarkersError) return e.files
+          throw e
+        }
+      })
       if (!conflicts.length) {
-        await commitAll(cwd, `aide: merge main into ${task.branch}`)
         finishWaiting(taskId, 'Main merged cleanly. Ready to apply.')
         return
       }

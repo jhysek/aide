@@ -11,7 +11,7 @@ import * as repo from '../repo'
 import { finishTaskFollowUps } from '../chat/schedules'
 import { copyAttachments, readAsDataUrl, removeAttachmentFile, removeTaskAttachments, saveAttachments, validateAttachments } from '../attachments'
 import { cancelTask, isGuardedTaskRunning, isRunning, startTask, steerTask } from '../orchestration/pipeline'
-import { appliedDiff, applyToMain, assertWorktree, checkConflicts, copyToMain, diffSummary, fullDiff, mergeMainIntoWorktree, parseNumstat, removeWorktree } from '../git/worktrees'
+import { appliedDiff, applyToMain, assertWorktree, checkConflicts, ConflictMarkersError, copyToMain, diffSummary, fullDiff, mergeMainIntoWorktree, parseNumstat, removeWorktree, withWorktreeLock } from '../git/worktrees'
 import { projectPath } from '../git/paths'
 import { authorizeOperation, checkpointOperation, operationContext } from './operationContext'
 import { withRepositoryLock, withTaskLock } from './taskLock'
@@ -286,7 +286,15 @@ const operations: Service<Omit<AideApi['tasks'], 'start' | 'requestChanges' | 's
     const task = repo.getTask(id)
     if (!task.worktreePath) return { conflicts: [] }
     await validateTaskWorktree(task)
-    const conflicts = await mergeMainIntoWorktree(taskRepo(task), task.worktreePath)
+    const worktreePath = task.worktreePath
+    const conflicts = await withWorktreeLock(worktreePath, async () => {
+      try {
+        return await mergeMainIntoWorktree(taskRepo(task), worktreePath)
+      } catch (e) {
+        if (e instanceof ConflictMarkersError) return e.files
+        throw e
+      }
+    })
     repo.updateTask(id, {
       runState: 'waiting',
       statusText: conflicts.length

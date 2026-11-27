@@ -311,7 +311,7 @@ describe('guarded agent launch profiles and adapters', () => {
           expect.stringMatching(/\/aide-mcp-[^/]+$/)
         ])
       },
-      network: { allowedDomains: ['registry.npmjs.org'], strictAllowlist: true, allowLocalBinding: false }
+      network: { allowedDomains: ['registry.npmjs.org'], strictAllowlist: true, allowLocalBinding: true }
     })
     // The shared npm cache stays writable; a non-aide context dir never becomes a sandbox deny.
     expect(settingsJson.sandbox.filesystem.denyWrite.some((p: string) => p.includes('aide-npm-cache') || p.includes('$HOME'))).toBe(false)

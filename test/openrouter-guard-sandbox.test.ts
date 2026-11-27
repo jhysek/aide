@@ -1,5 +1,5 @@
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
-import { execFile, execFileSync } from 'node:child_process'
+import { execFile, execFileSync, spawnSync } from 'node:child_process'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { createServer, type Server } from 'node:http'
 import { connect as netConnect, createServer as createNetServer, type AddressInfo, type Server as NetServer } from 'node:net'
@@ -29,7 +29,12 @@ import { BuiltinToolSuite } from '../src/main/openrouter/tools'
  * a real dual-stack local deploy server, a real `tamper.mjs` script, and real stdio MCP servers.
  */
 
-const DARWIN_SANDBOX = isOpenRouterSandboxAvailable()
+// sandbox-exec cannot be nested inside another Seatbelt sandbox (e.g. an already sandboxed test runner).
+const sandboxProbe = isOpenRouterSandboxAvailable()
+  ? spawnSync('/usr/bin/sandbox-exec', ['-p', '(version 1)(allow default)', '/usr/bin/true'], { encoding: 'utf8' })
+  : null
+const DARWIN_SANDBOX = sandboxProbe?.status === 0
+if (sandboxProbe && !DARWIN_SANDBOX) console.warn(`sandbox-exec unavailable here (status ${sandboxProbe.status}): ${sandboxProbe.stderr.trim()}`)
 const KEY = 'sk-or-guard-sandbox-private-key-1234'
 const MODEL = 'openai/openrouter-guard-test'
 

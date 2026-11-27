@@ -519,6 +519,27 @@ describe('Ruby toolchain auto-selection in runVerifyCommands', () => {
     expect(results[0].status).toBe('passed')
   })
 
+  it.skipIf(!canSandbox)('allows loopback sockets for local test servers while keeping external network denied', async () => {
+    const script = [
+      'const http = require("node:http"), net = require("node:net");',
+      '(async () => {',
+      '  const s = http.createServer((_req, res) => res.end("pong"));',
+      '  await new Promise((r, rej) => s.once("error", rej).listen(0, "127.0.0.1", r));',
+      '  const body = await (await fetch("http://127.0.0.1:" + s.address().port + "/")).text();',
+      '  s.close();',
+      '  if (body !== "pong") process.exit(2);',
+      '  const code = await new Promise((r) => {',
+      '    const sock = net.connect({ host: "1.1.1.1", port: 80 });',
+      '    sock.once("connect", () => { sock.destroy(); r("CONNECTED"); });',
+      '    sock.once("error", (e) => r(e.code));',
+      '  });',
+      '  if (code !== "EPERM") { console.error("unexpected external result:", code); process.exit(3); }',
+      '})().catch((e) => { console.error(e); process.exit(1); });'
+    ].join(' ')
+    const results = await run([`${JSON.stringify(process.execPath)} -e ${JSON.stringify(script)}`], { sandboxRoot: dir })
+    expect(results[0].status, results[0].output).toBe('passed')
+  })
+
   it('reports a note when pinned Ruby is not installed and stays a no-op for non-Ruby dirs', async () => {
     file('.ruby-version', '3.9.9\n')
     let missingReported: { ruby?: ResolvedRuby; note?: string } | undefined

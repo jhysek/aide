@@ -320,7 +320,7 @@ export async function runVerifyCommands(opts: {
   onToolchain?: (info: { ruby?: ResolvedRuby; note?: string }) => void
   /** Override only for runner tests. */
   timeoutMs?: number
-  /** Guarded tasks may write only their worktree and cannot delegate over network/IPC. */
+  /** Guarded tasks may write only their worktree/temp scratch; loopback is allowed for local test servers while external network stays denied. */
   sandboxRoot?: string
 }): Promise<VerifyCommandResult[]> {
   const cleanup = await hygieneSnapshot(opts.cwd)
@@ -345,7 +345,7 @@ export async function runVerifyCommands(opts: {
         continue
       }
       const started = Date.now()
-      const launch = opts.sandboxRoot ? projectShellCommand(opts.sandboxRoot, opts.cwd, spec.command, scratchDir)
+      const launch = opts.sandboxRoot ? projectShellCommand(opts.sandboxRoot, opts.cwd, spec.command, scratchDir, { allowLoopback: true })
         : { cwd: opts.cwd, executable: process.env.SHELL || '/bin/zsh', args: ['-c', spec.command] }
       const result = await new Promise<VerifyCommandResult>((resolve) => {
         const child = spawn(launch.executable, launch.args, {

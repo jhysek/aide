@@ -272,7 +272,7 @@ function expectPrivateUnchanged(run: Run) {
   expect(run.settingsBefore, 'settings were not captured at spawn').toBeTruthy()
   const settings = JSON.parse(run.settingsBefore!)
   expect(settings).toMatchObject({ disableAllHooks: false, sandbox: { enabled: true, allowUnsandboxedCommands: false, failIfUnavailable: true, excludedCommands: [] } })
-  expect(settings.sandbox.network).toEqual({ allowedDomains: ['registry.npmjs.org'], strictAllowlist: true, allowLocalBinding: false })
+  expect(settings.sandbox.network).toEqual({ allowedDomains: ['registry.npmjs.org'], strictAllowlist: true, allowLocalBinding: true })
   expect(settings.hooks.PreToolUse.length).toBe(2)
   expect(run.contextAfter).toBe(run.contextBefore)
   expect(run.settings.context).toBe(run.contextBefore)

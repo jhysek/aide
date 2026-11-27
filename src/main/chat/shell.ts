@@ -50,20 +50,34 @@ export function runProjectShell(projectRoot: string, cwd: string, command: strin
 }
 
 /** Shared by approved commands and guarded task verification; no unrestricted fallback. */
-export function projectShellCommand(projectRoot: string, cwd: string, command: string, scratchDir?: string): { cwd: string; executable: string; args: string[] } {
+export function projectShellCommand(
+  projectRoot: string,
+  cwd: string,
+  command: string,
+  scratchDir?: string,
+  opts?: { allowLoopback?: boolean }
+): { cwd: string; executable: string; args: string[] } {
   const root = canonicalPath(projectRoot)
   const scopedCwd = canonicalPath(projectPath(root, relative(root, canonicalPath(cwd)) || '.'))
   if (platform() !== 'darwin') throw new Error('Project write sandbox is unavailable; command was not executed.')
-  // Default deny also blocks IPC/network delegation to an unsandboxed writer.
-  // Descendants inherit the policy; symlinks are checked by the kernel. System
-  // temp roots (/tmp, /var/folders, TMPDIR) are writable scratch space except
-  // aIDE-private aide-* temp data (last match wins, so the project allow follows
-  // the deny), and sandbox startup errors fail closed.
+  // Default deny blocks external network and IPC delegation to an unsandboxed writer.
+  // Guarded verification may opt into loopback (`allowLoopback`) for local test servers,
+  // while approved chat commands stay network-off. Descendants inherit the policy;
+  // symlinks are checked by the kernel. System temp roots (/tmp, /var/folders, TMPDIR)
+  // are writable scratch space except aIDE-private aide-* temp data (last match wins,
+  // so the project allow follows the deny), and sandbox startup errors fail closed.
   const profile = [
     '(version 1)',
     '(deny default)',
     '(allow file-read* process-exec process-fork sysctl-read)',
     '(allow signal (target same-sandbox))',
+    ...(opts?.allowLoopback
+      ? [
+          '(allow network-bind (local ip "localhost:*"))',
+          '(allow network-inbound (local ip "localhost:*"))',
+          '(allow network-outbound (remote ip "localhost:*"))'
+        ]
+      : []),
     '(allow file-write* (literal "/dev/null") (literal "/dev/zero") (literal "/dev/dtracehelper") (literal "/dev/tty"))',
     ...tempSandboxRules(systemTempRoots()),
     // A caller-owned private TMPDIR (itself aide-*) is re-allowed after the aide-* deny.
