@@ -196,7 +196,7 @@ describe('Agent turn execution and finalization', () => {
     if (missing === 'empty coverage') vi.mocked(createCheckpoints).mockResolvedValue({ ...manifest, checkpoints: [] })
     if (missing === 'guard') vi.mocked(prepareGuard).mockImplementation(() => { throw Error('Guard unavailable') })
     if (missing === 'lease') vi.spyOn(AgentToolsBridge.prototype, 'lease').mockRejectedValue(new Error('Lease unavailable'))
-    if (missing === 'MCP') vi.spyOn(mcp, 'resolveMcpForRun').mockResolvedValue({ servers: [], skipped: [] })
+    if (missing === 'MCP') vi.spyOn(mcp, 'resolveMcpForRun').mockResolvedValue({ servers: [], skipped: [], agentAllowed: [] })
     sendChat(project.id, 'Inspect')
     await tick()
     expect(calls).toHaveLength(0)
@@ -461,8 +461,8 @@ describe('Agent turn execution and finalization', () => {
 
 describe('project chat lifecycle and persistence', () => {
   it('injects project MCP connections allowed for chat and logs their names', async () => {
-    saveServer({ id: '', name: 'docs', transport: 'http', url: 'https://docs.example/mcp', auth: { kind: 'none' }, enabledByDefault: true, allowReadOnlyRoles: true })
-    saveServer({ id: '', name: 'workers', transport: 'http', url: 'https://workers.example/mcp', auth: { kind: 'none' }, enabledByDefault: true, allowReadOnlyRoles: false })
+    saveServer({ id: '', name: 'docs', transport: 'http', url: 'https://docs.example/mcp', auth: { kind: 'none' }, enabledByDefault: true, allowReadOnlyRoles: true, allowAgent: false })
+    saveServer({ id: '', name: 'workers', transport: 'http', url: 'https://workers.example/mcp', auth: { kind: 'none' }, enabledByDefault: true, allowReadOnlyRoles: false, allowAgent: false })
     sendChat(project.id, 'Look up the docs')
     await tick()
     expect(calls[0].opts.mcpServers?.map((server) => server.name)).toContain('docs')
@@ -473,7 +473,7 @@ describe('project chat lifecycle and persistence', () => {
   })
 
   it('skips per-run MCP and aide_project instructions when chat uses gemini', async () => {
-    saveServer({ id: '', name: 'docs', transport: 'http', url: 'https://docs.example/mcp', auth: { kind: 'none' }, enabledByDefault: true, allowReadOnlyRoles: true })
+    saveServer({ id: '', name: 'docs', transport: 'http', url: 'https://docs.example/mcp', auth: { kind: 'none' }, enabledByDefault: true, allowReadOnlyRoles: true, allowAgent: false })
     repo.updateProject(project.id, { settings: { ...project.settings, chatAgent: { provider: 'gemini', model: 'gemini-4-neon-high' } } })
     sendChat(project.id, 'Look up the docs')
     await tick()

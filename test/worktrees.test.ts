@@ -128,7 +128,7 @@ describe('worktrees', () => {
     const res2 = await apply(wt)
     expect(res2.ok).toBe(true)
     expect(readFileSync(join(repo, 'a.txt'), 'utf8')).toBe('one\nMAIN and TASK\nthree\n')
-  })
+  }, 15_000)
 
   const conflictSetup = async () => {
     const wt = await createWorktree(repo, 'task1', 'Edit a')

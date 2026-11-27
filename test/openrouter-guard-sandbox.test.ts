@@ -951,6 +951,43 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
       expect(mcpEvents).toContainEqual(expect.objectContaining({ type: 'tool', name: 'aide_agent.ping_agent' }))
       expect(mcpEvents).toContainEqual(expect.objectContaining({ type: 'tool_result', output: 'AGENT_PONG:hello', isError: false }))
 
+      // Explicitly agent-allowed user MCP server connects and runs without being denied by the native guard check,
+      // while aide_browser remains blocked even if listed in agentAllowedMcp.
+      const allowedBodies: any[] = []
+      let allowedTurn = 0
+      vi.stubGlobal('fetch', vi.fn(async (_url: string, init: any) => {
+        allowedBodies.push(JSON.parse(init.body))
+        allowedTurn++
+        if (allowedTurn === 1) {
+          return sseTurn({
+            id: 'gen-mcp-user-1',
+            toolCalls: [{ id: 'mu1', name: 'mcp__user_mcp__ping_agent', args: { msg: 'from-user-mcp' } }],
+            cost: 0.0005
+          })
+        }
+        return sseTurn({ id: 'gen-mcp-user-2', content: 'User MCP succeeded.', cost: 0.0005 })
+      }))
+      const allowedEvents: any[] = []
+      const allowedRes = await openrouterAdapter.run(
+        {
+          cwd: fx.project,
+          model: MODEL,
+          prompt: 'Use allowed user MCP',
+          profile: 'agent',
+          readOnly: false,
+          guard: agentGuard,
+          mcpServers,
+          agentAllowedMcp: ['user_mcp', BROWSER_TOOLS_SERVER]
+        },
+        (e) => allowedEvents.push(e)
+      ).result
+      expect(allowedRes.isError).toBe(false)
+      const allowedToolNames = allowedBodies[0].tools.map((t: any) => t.function.name)
+      expect(allowedToolNames).toContain('mcp__aide_agent__ping_agent')
+      expect(allowedToolNames).toContain('mcp__user_mcp__ping_agent')
+      expect(allowedToolNames.some((n: string) => n.includes(BROWSER_TOOLS_SERVER))).toBe(false)
+      expect(allowedEvents).toContainEqual(expect.objectContaining({ type: 'tool_result', output: 'AGENT_PONG:from-user-mcp', isError: false }))
+
       // Required aide_agent failing to initialize must fail closed without calling fetch.
       const fetchBeforeFail = vi.fn()
       vi.stubGlobal('fetch', fetchBeforeFail)

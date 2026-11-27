@@ -187,7 +187,17 @@ export const chat: Service<Omit<AideApi['chat'], 'setViewState'>> = {
     return runScheduleNow(schedule.projectId, schedule.id, optionalId(conversationId, 'conversationId'))
   },
   approvals: (projectId: string) => listApprovals(requireId(projectId, 'projectId')),
-  approve: (id: string) => approve(requireId(id, 'approval id')),
+  approve: (id: string, input?: { secret?: string }) => {
+    const approvalId = requireId(id, 'approval id')
+    if (input !== undefined) {
+      const raw = requirePlainObject(input, 'approval input')
+      assertAllowedKeys(raw, ['secret'], 'approval input')
+      if (raw.secret !== undefined && (typeof raw.secret !== 'string' || raw.secret.length > 8192 || /[\r\n\0]/.test(raw.secret))) {
+        throw new ServiceError('invalid_request', 'Invalid approval secret.')
+      }
+    }
+    return approve(approvalId, input)
+  },
   reject: (id: string, note?: string) => {
     const approvalId = requireId(id, 'approval id')
     if (note !== undefined && (typeof note !== 'string' || note.length > 4000 || note.includes('\0'))) {

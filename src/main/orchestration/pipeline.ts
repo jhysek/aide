@@ -574,7 +574,7 @@ async function runOnce(
       onEvent({ type: 'system', text: `Built-in project tools unavailable for this run: ${prepared.snapshotError}` })
     }
     if (ctl.cancelled) throw new CancelledError()
-    const mcpMessage = mcpRunMessage({ servers: prepared.mcpServers, skipped: prepared.mcpSkipped })
+    const mcpMessage = mcpRunMessage({ servers: prepared.mcpServers, skipped: prepared.mcpSkipped, agentAllowed: prepared.mcpAgentAllowed })
     if (mcpMessage) onEvent({ type: 'system', text: mcpMessage })
 
     const useTools = prepared.useTools
@@ -721,7 +721,8 @@ async function runOnce(
         prompt: agentOpts.prompt,
         ...(accountId ? { accountId } : {}),
         model: agent.model,
-        ...(prepared.mcpServers.length ? { mcpServers: prepared.mcpServers } : {})
+        ...(prepared.mcpServers.length ? { mcpServers: prepared.mcpServers } : {}),
+        ...(prepared.mcpAgentAllowed.length ? { agentAllowedMcp: prepared.mcpAgentAllowed } : {})
       },
       onEvent
     )

@@ -49,7 +49,8 @@ export const serverSchema = z.object({
     z.object({ kind: z.literal('oauth'), clientId: z.string().trim().min(1).optional(), scopes: z.string().trim().optional() })
   ]),
   enabledByDefault: z.boolean(),
-  allowReadOnlyRoles: z.boolean().default(false)
+  allowReadOnlyRoles: z.boolean().default(false),
+  allowAgent: z.boolean().default(false)
 }).superRefine((s, ctx) => {
   if (s.transport === 'stdio') {
     if (!s.command) ctx.addIssue({ code: 'custom', message: 'A stdio server needs a command.' })

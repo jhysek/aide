@@ -14,7 +14,10 @@ const ACTION_LABEL: Record<ChatApprovalAction['kind'], string> = {
   task_copy_to_main: 'Copy to main',
   task_discard: 'Discard task',
   task_remove: 'Remove task',
-  schedule_activate: 'Activate schedule'
+  schedule_activate: 'Activate schedule',
+  mcp_add: 'Add MCP server',
+  mcp_enable: 'Enable MCP server',
+  mcp_disable: 'Disable MCP server'
 }
 
 const STATUS_META: Record<ChatApprovalStatus, { label: string; cls: string }> = {
@@ -34,7 +37,7 @@ export interface ChatApprovalCardProps {
   reloading?: boolean
   highlighted?: boolean
   orphaned?: boolean
-  onApprove: (id: string) => void
+  onApprove: (id: string, input?: { secret?: string }) => void
   onReject: (id: string, note?: string) => void
   onReload: (id: string) => void
 }
@@ -51,6 +54,7 @@ export function ChatApprovalCard({
 }: ChatApprovalCardProps) {
   const [rejectingNoteOpen, setRejectingNoteOpen] = useState(false)
   const [rejectNote, setRejectNote] = useState('')
+  const [secret, setSecret] = useState('')
   // Synchronous click lock prevents double-invocation within the same render frame.
   const lockedRef = useRef(false)
   useEffect(() => {
@@ -61,10 +65,23 @@ export function ChatApprovalCard({
   const actionSubmitting = !!pendingAction?.submitting
   const uncertain = !!pendingAction?.uncertain
   const decisionDisabled = approval.status !== 'pending' || actionSubmitting || uncertain || reloading
+  const requiresSecret =
+    approval.action.kind === 'mcp_add' &&
+    (approval.action.auth.kind === 'bearer' || approval.action.auth.kind === 'header')
+  const showsAgentWarning =
+    (approval.action.kind === 'mcp_add' || approval.action.kind === 'mcp_enable') &&
+    approval.action.allowAgent
+  const approveDisabled = decisionDisabled || (requiresSecret && !secret.trim())
 
   function handleApprove() {
-    if (decisionDisabled || lockedRef.current) return
+    if (approveDisabled || lockedRef.current) return
     lockedRef.current = true
+    if (requiresSecret) {
+      const value = secret.trim()
+      setSecret('')
+      onApprove(approval.id, { secret: value })
+      return
+    }
     onApprove(approval.id)
   }
 
@@ -156,6 +173,40 @@ export function ChatApprovalCard({
             </div>
           )}
 
+          {showsAgentWarning && (
+            <div role="note" className="flex items-start gap-2 rounded-lg border border-waiting/35 bg-waiting/10 px-2.5 py-2 text-[11.5px] text-waiting">
+              <AlertTriangle size={13} className="mt-0.5 shrink-0" />
+              <span>MCP tools can read and write external services without aIDE approval. Only enable Agent mode access for servers you trust.</span>
+            </div>
+          )}
+
+          {requiresSecret && approval.action.kind === 'mcp_add' && (
+            <div className="space-y-1">
+              <label className="block text-[11px] font-medium text-muted" htmlFor={`approval-secret-${approval.id}`}>
+                Token for {approval.action.name}
+                {approval.action.auth.kind === 'header' ? ` (${approval.action.auth.headerName})` : ''}
+              </label>
+              <Input
+                id={`approval-secret-${approval.id}`}
+                type="password"
+                autoComplete="new-password"
+                maxLength={8192}
+                disabled={decisionDisabled}
+                value={secret}
+                onChange={(e) => setSecret(e.target.value)}
+                placeholder="Paste token (stored encrypted; never shown to the agent)"
+                aria-label={`Token for ${approval.action.name}`}
+                className="h-8 text-[12px]"
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' && !approveDisabled) {
+                    e.preventDefault()
+                    handleApprove()
+                  }
+                }}
+              />
+            </div>
+          )}
+
           {rejectingNoteOpen && !decisionDisabled && (
             <div className="flex items-center gap-2">
               <Input
@@ -199,7 +250,7 @@ export function ChatApprovalCard({
               <Button
                 size="sm"
                 variant="primary"
-                disabled={decisionDisabled}
+                disabled={approveDisabled}
                 onClick={handleApprove}
               >
                 <Check size={12} />

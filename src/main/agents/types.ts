@@ -51,6 +51,8 @@ export interface AgentRunOptions {
   /** Private native review reference files readable without being submitted as native image inputs. */
   referenceFiles?: string[]
   mcpServers?: ResolvedMcp[]
+  /** User MCP server names explicitly permitted in guarded/agent runs (resolved by resolveMcpForRun). */
+  agentAllowedMcp?: string[]
   cwd: string
   model: string
   prompt: string

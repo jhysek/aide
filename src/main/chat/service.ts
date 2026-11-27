@@ -360,7 +360,7 @@ async function execute(project: Project, turn: ActiveTurn): Promise<void> {
       if (prepared.snapshotFailed && prepared.snapshotError) {
         publish(repo.addChatActivity(turn.messageId, { kind: 'progress', text: `Built-in project tools unavailable for this chat turn: ${prepared.snapshotError}`, ts: Date.now() }))
       }
-      const mcpMessage = mcpRunMessage({ servers: prepared.mcpServers, skipped: prepared.mcpSkipped })
+      const mcpMessage = mcpRunMessage({ servers: prepared.mcpServers, skipped: prepared.mcpSkipped, agentAllowed: prepared.mcpAgentAllowed })
       if (mcpMessage) publish(repo.addChatActivity(turn.messageId, { kind: 'progress', text: mcpMessage, ts: Date.now() }))
       const policy = resolveLaunchPolicy(agent.provider, turn.mode === 'agent' ? 'agent' : 'chat', {
         useTools: prepared.useTools, codexApps: project.settings.codexApps, webSearch: true
@@ -389,6 +389,7 @@ async function execute(project: Project, turn: ActiveTurn): Promise<void> {
       if (turn.mode === 'agent') authorize()
       turn.process = getAdapter(agent.provider).run({
         ...(prepared.mcpServers.length ? { mcpServers: prepared.mcpServers } : {}),
+        ...(prepared.mcpAgentAllowed.length ? { agentAllowedMcp: prepared.mcpAgentAllowed } : {}),
         cwd: project.path, model: agent.model, prompt, profile: policy.profile, codexApps: policy.codexApps,
         ...(policy.effort ? { effort: policy.effort } : {}), ...(guard ? { guard } : {}),
         ...(systemAppend ? { systemAppend } : {}), ...(policy.skipProjectDocs ? { skipProjectDocs: true } : {}),

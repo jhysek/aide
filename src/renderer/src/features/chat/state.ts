@@ -1343,7 +1343,7 @@ export function createChatStore(api: ChatStoreApi) {
         })
       }
     },
-    async approve(id: string, approvalId: string) {
+    async approve(id: string, approvalId: string, input?: { secret?: string }) {
       const before = get(id)
       const current = before.approvals.find((a) => a.id === approvalId)
       const pendingAction = before.approvalActions[approvalId]
@@ -1357,7 +1357,7 @@ export function createChatStore(api: ChatStoreApi) {
         }
       })
       try {
-        const updated = await api.chat.approve(approvalId)
+        const updated = input !== undefined ? await api.chat.approve(approvalId, input) : await api.chat.approve(approvalId)
         const latest = get(id)
         const nextActions = { ...latest.approvalActions }
         delete nextActions[approvalId]

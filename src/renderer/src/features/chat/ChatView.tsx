@@ -437,7 +437,7 @@ export function ChatView({ project, chatStore }: { project: Project; chatStore?:
                   reloadingApprovals={state.reloadingApprovals}
                   highlightedApprovalId={highlightedApprovalId}
                   registerApprovalRef={registerApprovalRef}
-                  onApprove={(id) => void chat.approve(project.id, id)}
+                  onApprove={(id, input) => void chat.approve(project.id, id, input)}
                   onReject={(id, note) => void chat.reject(project.id, id, note)}
                   onReload={(id) => void chat.refreshApprovals(project.id, id)}
                 />
@@ -475,7 +475,7 @@ export function ChatView({ project, chatStore }: { project: Project; chatStore?:
                   onJumpApproval={jumpToApproval}
                   onOpenSchedules={() => setSchedulesOpen(true)}
                   onRequestUndo={() => setUndoConfirmMessageId(message.id)}
-                  onApprove={(id) => void chat.approve(project.id, id)}
+                  onApprove={(id, input) => void chat.approve(project.id, id, input)}
                   onReject={(id, note) => void chat.reject(project.id, id, note)}
                   onReloadApproval={(id) => void chat.refreshApprovals(project.id, id)}
                 />
@@ -883,7 +883,7 @@ export function OrphanApprovalsSection({
   reloadingApprovals: boolean
   highlightedApprovalId: string | null
   registerApprovalRef?: (id: string, node: HTMLElement | null) => void
-  onApprove: (id: string) => void
+  onApprove: (id: string, input?: { secret?: string }) => void
   onReject: (id: string, note?: string) => void
   onReload: (id: string) => void
 }) {
@@ -953,7 +953,7 @@ export function ChatMessageCard({
   onJumpApproval: (id: string) => void
   onOpenSchedules: () => void
   onRequestUndo: () => void
-  onApprove: (id: string) => void
+  onApprove: (id: string, input?: { secret?: string }) => void
   onReject: (id: string, note?: string) => void
   onReloadApproval: (id: string) => void
 }) {

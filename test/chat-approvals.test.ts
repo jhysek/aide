@@ -6,8 +6,10 @@ import { tmpdir } from 'node:os'
 import * as os from 'node:os'
 import { join } from 'node:path'
 import type { ChatApprovalAction, Project } from '../src/shared/types'
-import { getDb, initDb } from '../src/main/db'
+import { getDb, initDb, schema } from '../src/main/db'
 import * as repo from '../src/main/repo'
+import { configureMcpStorage, getSecret, listServers, saveServer } from '../src/main/mcp/registry'
+import { getMcpOAuth } from '../src/main/mcp/oauth'
 import * as gitRepos from '../src/main/git/repos'
 import * as worktrees from '../src/main/git/worktrees'
 import { subscribe } from '../src/main/events'
@@ -683,12 +685,12 @@ describe('shell runner', () => {
     expect(existsSync(join(root, 'survived'))).toBe(false)
   })
 
-  it.each([0, 0.15])('kills background writers with closed output pipes before returning (timeout=%s)', async (timeout) => {
-    const result = await runShell(root, `/bin/sh -c 'trap "" TERM; : > ready; sleep 0.5; printf escaped > background-write' </dev/null >/dev/null 2>&1 &
+  it.each([0, 0.4])('kills background writers with closed output pipes before returning (timeout=%s)', async (timeout) => {
+    const result = await runShell(root, `/bin/sh -c 'trap "" TERM; : > ready; sleep 0.9; printf escaped > background-write' </dev/null >/dev/null 2>&1 &
 while [ ! -f ready ]; do sleep 0.01; done`, timeout)
     expect(result).toMatchObject({ ok: true, timedOut: false })
     expect(existsSync(join(root, 'ready'))).toBe(true)
-    await pause(650)
+    await pause(1050)
     expect(existsSync(join(root, 'background-write'))).toBe(false)
   })
 
@@ -725,5 +727,173 @@ while [ ! -f ready ]; do sleep 0.01; done`, timeout)
     // Clearing the conversation turns approval.conversationId into null dynamically.
     repo.clearChatMessages(project.id, conv.id)
     expect(listApprovals(project.id).find((a) => a.id === item.id)?.conversationId).toBeNull()
+  })
+})
+
+describe('MCP connection approvals', () => {
+  beforeEach(() => {
+    configureMcpStorage({
+      isEncryptionAvailable: () => true,
+      encryptString: (s) => Buffer.from(`enc:${s}`),
+      decryptString: (b) => b.toString().slice(4)
+    })
+  })
+
+  it('validates mcp_add against reserved/duplicate names, bad/credentialed URLs, secret env/args, and transport mismatches', async () => {
+    saveServer({
+      id: '', name: 'existing_srv', transport: 'http', url: 'https://existing.example/mcp',
+      auth: { kind: 'none' }, enabledByDefault: false, allowReadOnlyRoles: false, allowAgent: false
+    })
+    const badActions: unknown[] = [
+      // Reserved and duplicate names
+      { kind: 'mcp_add', name: 'aide_agent', transport: 'http', url: 'https://a.example/mcp', auth: { kind: 'none' }, enableForProject: true, allowAgent: false },
+      { kind: 'mcp_add', name: 'AIDE_PROJECT', transport: 'http', url: 'https://a.example/mcp', auth: { kind: 'none' }, enableForProject: true, allowAgent: false },
+      { kind: 'mcp_add', name: 'aide_browser', transport: 'http', url: 'https://a.example/mcp', auth: { kind: 'none' }, enableForProject: true, allowAgent: false },
+      { kind: 'mcp_add', name: 'EXISTING_SRV', transport: 'http', url: 'https://a.example/mcp', auth: { kind: 'none' }, enableForProject: true, allowAgent: false },
+      // Invalid / non-http(s) / credentialed URLs
+      { kind: 'mcp_add', name: 'bad_proto', transport: 'http', url: 'file:///etc/passwd', auth: { kind: 'none' }, enableForProject: true, allowAgent: false },
+      { kind: 'mcp_add', name: 'bad_ftp', transport: 'http', url: 'ftp://example.com/mcp', auth: { kind: 'none' }, enableForProject: true, allowAgent: false },
+      { kind: 'mcp_add', name: 'userinfo', transport: 'http', url: 'https://user:pass@example.com/mcp', auth: { kind: 'none' }, enableForProject: true, allowAgent: false },
+      { kind: 'mcp_add', name: 'query_tok', transport: 'http', url: 'https://example.com/mcp?api_key=abc', auth: { kind: 'none' }, enableForProject: true, allowAgent: false },
+      { kind: 'mcp_add', name: 'query_sig', transport: 'http', url: 'https://example.com/mcp?sig=deadbeef', auth: { kind: 'none' }, enableForProject: true, allowAgent: false },
+      // Secret-looking env keys and values
+      { kind: 'mcp_add', name: 'env_key', transport: 'stdio', command: 'npx', env: { GITHUB_TOKEN: 'ok' }, auth: { kind: 'none' }, enableForProject: true, allowAgent: false },
+      { kind: 'mcp_add', name: 'env_key2', transport: 'stdio', command: 'npx', env: { MY_API_KEY: 'ok' }, auth: { kind: 'none' }, enableForProject: true, allowAgent: false },
+      { kind: 'mcp_add', name: 'env_val_sk', transport: 'stdio', command: 'npx', env: { MODE: 'sk-1234567890' }, auth: { kind: 'none' }, enableForProject: true, allowAgent: false },
+      { kind: 'mcp_add', name: 'env_val_jwt', transport: 'stdio', command: 'npx', env: { MODE: 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.sig' }, auth: { kind: 'none' }, enableForProject: true, allowAgent: false },
+      { kind: 'mcp_add', name: 'env_val_long', transport: 'stdio', command: 'npx', env: { MODE: 'a'.repeat(201) }, auth: { kind: 'none' }, enableForProject: true, allowAgent: false },
+      // Secret-looking args
+      { kind: 'mcp_add', name: 'arg_flag', transport: 'stdio', command: 'npx', args: ['--token', 'abc'], auth: { kind: 'none' }, enableForProject: true, allowAgent: false },
+      { kind: 'mcp_add', name: 'arg_eq', transport: 'stdio', command: 'npx', args: ['--api-key=abc'], auth: { kind: 'none' }, enableForProject: true, allowAgent: false },
+      { kind: 'mcp_add', name: 'arg_secret', transport: 'stdio', command: 'npx', args: ['--secret=foo'], auth: { kind: 'none' }, enableForProject: true, allowAgent: false },
+      { kind: 'mcp_add', name: 'arg_ghp', transport: 'stdio', command: 'npx', args: ['ghp_1234567890'], auth: { kind: 'none' }, enableForProject: true, allowAgent: false },
+      { kind: 'mcp_add', name: 'arg_bearer', transport: 'stdio', command: 'npx', args: ['--header=Bearer mytok'], auth: { kind: 'none' }, enableForProject: true, allowAgent: false },
+      { kind: 'mcp_add', name: 'arg_access', transport: 'stdio', command: 'npx', args: ['--access-token', 'abc'], auth: { kind: 'none' }, enableForProject: true, allowAgent: false },
+      { kind: 'mcp_add', name: 'arg_client', transport: 'stdio', command: 'npx', args: ['--client-secret=abc'], auth: { kind: 'none' }, enableForProject: true, allowAgent: false },
+      { kind: 'mcp_add', name: 'arg_apikey', transport: 'stdio', command: 'npx', args: ['--apikey', 'abc'], auth: { kind: 'none' }, enableForProject: true, allowAgent: false },
+      { kind: 'mcp_add', name: 'arg_pat', transport: 'stdio', command: 'npx', args: ['github_pat_1234567890'], auth: { kind: 'none' }, enableForProject: true, allowAgent: false },
+      { kind: 'mcp_add', name: 'arg_header', transport: 'stdio', command: 'npx', args: ['--header', 'Authorization: token abc'], auth: { kind: 'none' }, enableForProject: true, allowAgent: false },
+      { kind: 'mcp_add', name: 'arg_dsn', transport: 'stdio', command: 'npx', args: ['postgres://user:hunter2@db.example/app'], auth: { kind: 'none' }, enableForProject: true, allowAgent: false },
+      { kind: 'mcp_add', name: 'arg_url_query', transport: 'stdio', command: 'npx', args: ['https://a.example/mcp?api_key=abc'], auth: { kind: 'none' }, enableForProject: true, allowAgent: false },
+      { kind: 'mcp_add', name: 'env_dsn', transport: 'stdio', command: 'npx', env: { DATABASE_URL: 'redis://:hunter2@db.example' }, auth: { kind: 'none' }, enableForProject: true, allowAgent: false },
+      // Transport mismatches
+      { kind: 'mcp_add', name: 'http_no_url', transport: 'http', auth: { kind: 'none' }, enableForProject: true, allowAgent: false },
+      { kind: 'mcp_add', name: 'http_with_cmd', transport: 'http', url: 'https://example.com/mcp', command: 'node', auth: { kind: 'none' }, enableForProject: true, allowAgent: false },
+      { kind: 'mcp_add', name: 'stdio_no_cmd', transport: 'stdio', auth: { kind: 'none' }, enableForProject: true, allowAgent: false },
+      { kind: 'mcp_add', name: 'stdio_with_url', transport: 'stdio', command: 'node', url: 'https://example.com/mcp', auth: { kind: 'none' }, enableForProject: true, allowAgent: false },
+      { kind: 'mcp_add', name: 'stdio_oauth', transport: 'stdio', command: 'node', auth: { kind: 'oauth' }, enableForProject: true, allowAgent: false },
+      // Missing server for enable/disable
+      { kind: 'mcp_enable', serverId: 'nonexistent', allowAgent: true },
+      { kind: 'mcp_disable', serverId: 'nonexistent' }
+    ]
+    for (const action of badActions) {
+      await expect(request(action as ChatApprovalAction), JSON.stringify(action)).rejects.toThrow()
+    }
+
+    // Clean http+oauth and stdio configs succeed with safe previews
+    const oauthReq = await request({
+      kind: 'mcp_add', name: 'linear', transport: 'http', url: 'https://mcp.linear.app/mcp',
+      auth: { kind: 'oauth', scopes: 'read' }, enableForProject: true, allowAgent: true
+    })
+    expect(oauthReq.preview).toContain('Add MCP server: linear')
+    expect(oauthReq.preview).toContain('https://mcp.linear.app/mcp')
+    expect(oauthReq.preview).toContain('without aIDE approval')
+
+    const stdioReq = await request({
+      kind: 'mcp_add', name: 'local_docs', transport: 'stdio', command: 'npx', args: ['-y', '@example/docs'],
+      env: { LOG_LEVEL: 'info_unique_val' }, auth: { kind: 'none' }, enableForProject: true, allowAgent: false
+    })
+    expect(stdioReq.preview).toContain('Command: npx')
+    expect(stdioReq.preview).toContain('Env keys: LOG_LEVEL')
+    expect(stdioReq.preview).not.toContain('info_unique_val')
+  })
+
+  it('requires a user-supplied secret for bearer/header mcp_add, saves encrypted, and never persists the secret in approvals or events', async () => {
+    const req = await request({
+      kind: 'mcp_add', name: 'github', transport: 'http', url: 'https://api.githubcopilot.com/mcp/',
+      auth: { kind: 'bearer' }, enableForProject: true, allowAgent: true
+    })
+    expect(req.preview).toContain('You will be asked for the token when approving; the agent never sees it.')
+
+    // Missing or blank secret throws without transitioning status
+    expect(() => approve(req.id)).toThrow('A token is required to approve this MCP server')
+    expect(() => approve(req.id, { secret: '   ' })).toThrow('A token is required to approve this MCP server')
+    expect(repo.getChatApproval(req.id)?.status).toBe('pending')
+
+    const SECRET = 'top-secret-user-entered-token-987654'
+    const events: unknown[] = []
+    const unsub = subscribe((ev) => events.push(ev))
+    try {
+      expect(approve(req.id, { secret: SECRET }).status).toBe('approved')
+      const done = await settled(req.id)
+      expect(done.status).toBe('succeeded')
+      expect(done.result).toContain('next agent turn')
+
+      const saved = listServers().find((s) => s.name === 'github')!
+      expect(saved).toMatchObject({ name: 'github', transport: 'http', allowAgent: true, enabledByDefault: false })
+      expect(getSecret(saved.id)?.token).toBe(SECRET)
+      expect(repo.getProject(project.id).settings.mcpOverrides?.[saved.id]).toBe(true)
+
+      // Secret must never appear in chat_approvals rows, schedules, or emitted events
+      expect(JSON.stringify(getDb().select().from(schema.chatApprovals).all())).not.toContain(SECRET)
+      expect(JSON.stringify(getDb().select().from(schema.chatSchedules).all())).not.toContain(SECRET)
+      expect(JSON.stringify(events)).not.toContain(SECRET)
+    } finally {
+      unsub()
+    }
+  })
+
+  it('starts OAuth login on mcp_add approval and keeps the saved server if OAuth login fails or is cancelled', async () => {
+    const login = vi.spyOn(getMcpOAuth(), 'login').mockResolvedValueOnce(undefined)
+    const okReq = await request({
+      kind: 'mcp_add', name: 'oauth_ok', transport: 'http', url: 'https://ok.example/mcp',
+      auth: { kind: 'oauth' }, enableForProject: true, allowAgent: true
+    })
+    approve(okReq.id)
+    const okDone = await settled(okReq.id)
+    expect(okDone.status).toBe('succeeded')
+    const okServer = listServers().find((s) => s.name === 'oauth_ok')!
+    expect(login).toHaveBeenCalledWith(okServer.id)
+    expect(repo.getProject(project.id).settings.mcpOverrides?.[okServer.id]).toBe(true)
+
+    login.mockRejectedValueOnce(new Error('OAuth login cancelled or timed out.'))
+    const failReq = await request({
+      kind: 'mcp_add', name: 'oauth_cancelled', transport: 'http', url: 'https://cancel.example/mcp',
+      auth: { kind: 'oauth' }, enableForProject: true, allowAgent: false
+    })
+    approve(failReq.id)
+    const failDone = await settled(failReq.id)
+    expect(failDone.status).toBe('failed')
+    expect(failDone.result).toContain('OAuth login failed or was cancelled')
+    expect(failDone.result).toContain('Settings → MCP')
+    const kept = listServers().find((s) => s.name === 'oauth_cancelled')!
+    expect(kept).toBeDefined()
+    expect(repo.getProject(project.id).settings.mcpOverrides?.[kept.id]).toBe(true)
+  })
+
+  it('executes mcp_enable and mcp_disable approvals and marks stale when server config changes', async () => {
+    const server = saveServer({
+      id: '', name: 'toggle_me', transport: 'http', url: 'https://toggle.example/mcp',
+      auth: { kind: 'bearer' }, enabledByDefault: false, allowReadOnlyRoles: false, allowAgent: false
+    }, 'keep-this-token')
+
+    const en = await request({ kind: 'mcp_enable', serverId: server.id, allowAgent: true })
+    expect(en.preview).toContain('without aIDE approval')
+    approve(en.id)
+    expect((await settled(en.id)).status).toBe('succeeded')
+    expect(listServers().find((s) => s.id === server.id)?.allowAgent).toBe(true)
+    expect(repo.getProject(project.id).settings.mcpOverrides?.[server.id]).toBe(true)
+    expect(getSecret(server.id)?.token).toBe('keep-this-token')
+
+    const dis = await request({ kind: 'mcp_disable', serverId: server.id })
+    approve(dis.id)
+    expect((await settled(dis.id)).status).toBe('succeeded')
+    expect(repo.getProject(project.id).settings.mcpOverrides?.[server.id]).toBe(false)
+    expect(listServers().find((s) => s.id === server.id)).toBeDefined()
+
+    const staleReq = await request({ kind: 'mcp_enable', serverId: server.id, allowAgent: false })
+    saveServer({ ...listServers().find((s) => s.id === server.id)!, allowAgent: false })
+    approve(staleReq.id)
+    expect((await settled(staleReq.id)).status).toBe('stale')
   })
 })

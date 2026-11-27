@@ -4,14 +4,20 @@ import { isAbsolute, relative, resolve } from 'node:path'
 import { and, eq, sql } from 'drizzle-orm'
 import { z } from 'zod'
 import { WORKSPACE_TARGET, type ChatApproval, type ChatApprovalAction, type ChatApprovalStatus, type ChatSchedule } from '@shared/types'
-import { APPROVAL_TTL_MS, MAX_PENDING_APPROVALS_PER_PROJECT } from '@shared/agentTools'
+import { AGENT_TOOLS_SERVER, APPROVAL_TTL_MS, MAX_PENDING_APPROVALS_PER_PROJECT } from '@shared/agentTools'
+import { BROWSER_TOOLS_SERVER } from '@shared/browserTools'
 import { getDeployCommand } from '@shared/deployCommands'
+import type { McpServerConfig } from '@shared/mcp'
+import { PROJECT_TOOLS_SERVER } from '@shared/projectTools'
 import { getDb, schema } from '../db'
 import { emit } from '../events'
 import * as repo from '../repo'
 import { canonicalPath, projectPath } from '../git/paths'
 import { assertWorktree, git, GitError, isRepositoryRoot } from '../git/worktrees'
 import { repoStatus } from '../git/repos'
+import { getServer, listServers, saveServer, validateServer } from '../mcp/registry'
+import { getMcpOAuth } from '../mcp/oauth'
+import { projects as projectService } from '../services/projects'
 import { assertRepoFile, executeRepoApproval, resolveRepo } from '../services/repos'
 import { assertTaskInProject, executeTaskApproval } from '../services/tasks'
 import { withRepositoryLock } from '../services/taskLock'
@@ -22,6 +28,12 @@ import { authorizeOperation, operationsStopping } from '../services/operationCon
 
 const nonempty = (max: number) => z.string().min(1).max(max).refine((s) => !!s.trim())
 const id = nonempty(200)
+const mcpAuthSchema = z.discriminatedUnion('kind', [
+  z.strictObject({ kind: z.literal('none') }),
+  z.strictObject({ kind: z.literal('oauth'), clientId: nonempty(500).optional(), scopes: nonempty(1000).optional() }),
+  z.strictObject({ kind: z.literal('bearer') }),
+  z.strictObject({ kind: z.literal('header'), headerName: nonempty(200) })
+])
 const actionSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('command'), command: nonempty(4000), cwd: z.string().max(4000).default(''), timeoutSec: z.number().int().min(10).max(3600).default(600) }),
   z.strictObject({ kind: z.literal('repo_commit'), repo: id, message: nonempty(2000), files: z.array(nonempty(4000)).min(1).max(500) }),
@@ -31,7 +43,21 @@ const actionSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('task_copy_to_main'), taskId: id, stash: z.boolean().default(false) }),
   z.strictObject({ kind: z.literal('task_discard'), taskId: id }),
   z.strictObject({ kind: z.literal('task_remove'), taskId: id }),
-  z.strictObject({ kind: z.literal('schedule_activate'), scheduleId: id })
+  z.strictObject({ kind: z.literal('schedule_activate'), scheduleId: id }),
+  z.strictObject({
+    kind: z.literal('mcp_add'),
+    name: z.string().regex(/^[A-Za-z0-9_-]{1,40}$/),
+    transport: z.enum(['http', 'sse', 'stdio']),
+    url: z.string().url().max(4096).optional(),
+    command: nonempty(4000).optional(),
+    args: z.array(z.string().max(4000)).max(64).optional(),
+    env: z.record(z.string().max(200), z.string().max(4000)).refine((r) => Object.keys(r).length <= 32, 'At most 32 env entries').optional(),
+    auth: mcpAuthSchema,
+    enableForProject: z.boolean().default(true),
+    allowAgent: z.boolean().default(false)
+  }),
+  z.strictObject({ kind: z.literal('mcp_enable'), serverId: id, allowAgent: z.boolean().default(false) }),
+  z.strictObject({ kind: z.literal('mcp_disable'), serverId: id })
 ])
 const requestSchema = z.strictObject({
   title: nonempty(120), reason: nonempty(1000), action: actionSchema, continueAfter: z.boolean().default(true)
@@ -48,6 +74,172 @@ const hash = (value: unknown) => createHash('sha256').update(JSON.stringify(valu
 const errorText = (error: unknown) => error instanceof Error ? error.message : String(error)
 class StaleApproval extends Error {}
 class ChatConflict extends Error {}
+
+type McpApprovalAction = Extract<ChatApprovalAction, { kind: 'mcp_add' | 'mcp_enable' | 'mcp_disable' }>
+const RESERVED_MCP_NAMES = new Set([AGENT_TOOLS_SERVER, PROJECT_TOOLS_SERVER, BROWSER_TOOLS_SERVER])
+const SECRET_URL_PARAM_RE = /token|key|secret|password|auth|sig/i
+const SECRET_ENV_KEY_RE = /token|secret|password|passwd|api[_-]?key|auth|credential|private/i
+const SECRET_ARG_FLAG_RE = /^--?(?:[\w-]*[-_])?(?:token|api[-_]?key|password|passwd|secret)(?:=.*)?$/i
+const AGENT_MCP_WARNING = 'Warning: MCP tools can read and write external services without aIDE approval. Only enable for servers you trust in Agent mode.'
+
+function isMcpAction(action: ChatApprovalAction): action is McpApprovalAction {
+  return action.kind === 'mcp_add' || action.kind === 'mcp_enable' || action.kind === 'mcp_disable'
+}
+
+function looksLikeSecret(value: string): boolean {
+  const trimmed = value.trim()
+  return (
+    /^(?:sk|ghp|gho|ghs|ghu|github_pat|xox[abp]|glpat)[-_]/i.test(trimmed) ||
+    /(?:^|\s)Bearer\s+\S/i.test(trimmed) ||
+    /\bauthorization\s*:/i.test(trimmed) ||
+    /^eyJ[\w-]+\.[\w-]+\./.test(trimmed) ||
+    // Connection strings with a password, and URLs carrying a credential query parameter.
+    /:\/\/[^/?#\s:@]*:[^/?#\s@]+@/.test(trimmed) ||
+    /[?&](?:access_token|token|api[-_]?key|key|client_secret|secret|password|sig)=[^&\s]/i.test(trimmed)
+  )
+}
+
+/** URLs saved in Settings may carry credentials in the query; never show that part to the agent. */
+export function redactMcpUrl(url: string): string {
+  try {
+    const parsed = new URL(url)
+    if (!parsed.search && !parsed.username && !parsed.password && !parsed.hash) return url
+    return `${parsed.origin}${parsed.pathname}${parsed.search ? '?<redacted>' : ''}`
+  } catch { return '<invalid URL>' }
+}
+
+export function validateMcpAction(projectId: string, action: McpApprovalAction): void {
+  repo.getProject(projectId)
+  const servers = listServers()
+  if (action.kind === 'mcp_enable' || action.kind === 'mcp_disable') {
+    if (!servers.some((s) => s.id === action.serverId)) throw new Error('MCP server not found.')
+    return
+  }
+  if (RESERVED_MCP_NAMES.has(action.name.toLowerCase())) {
+    throw new Error(`MCP server name "${action.name}" is reserved by aIDE.`)
+  }
+  if (servers.some((s) => s.name.toLowerCase() === action.name.toLowerCase())) {
+    throw new Error(`An MCP server named "${action.name}" already exists.`)
+  }
+  if (action.transport === 'stdio') {
+    if (!action.command?.trim()) throw new Error('A stdio MCP server requires a command.')
+    if (action.url !== undefined) throw new Error('A stdio MCP server must not specify a URL.')
+  } else {
+    if (!action.url?.trim()) throw new Error('An HTTP/SSE MCP server requires a URL.')
+    if (action.command !== undefined || action.args !== undefined || action.env !== undefined) {
+      throw new Error('An HTTP/SSE MCP server must not specify command, args, or env.')
+    }
+  }
+  if (action.url !== undefined) {
+    let parsed: URL
+    try { parsed = new URL(action.url) } catch { throw new Error('Invalid MCP server URL.') }
+    if (!['https:', 'http:'].includes(parsed.protocol)) {
+      throw new Error('MCP server URL must use http or https.')
+    }
+    if (parsed.username || parsed.password) {
+      throw new Error('MCP server URL must not include embedded credentials.')
+    }
+    if (parsed.hash) {
+      throw new Error('MCP server URL must not include a URL fragment.')
+    }
+    for (const [key, val] of parsed.searchParams.entries()) {
+      if (SECRET_URL_PARAM_RE.test(key) || looksLikeSecret(val)) {
+        throw new Error(`MCP server URL must not include secret query parameters ("${key}").`)
+      }
+    }
+  }
+  if (action.env !== undefined) {
+    const entries = Object.entries(action.env)
+    if (entries.length > 32) throw new Error('MCP server env supports at most 32 entries.')
+    for (const [key, val] of entries) {
+      if (SECRET_ENV_KEY_RE.test(key)) {
+        throw new Error(`MCP server env key "${key}" looks like a secret; never pass secrets in env.`)
+      }
+      if (val.length > 200 || looksLikeSecret(val)) {
+        throw new Error(`MCP server env value for "${key}" looks like a secret or exceeds 200 characters.`)
+      }
+    }
+  }
+  if (action.args !== undefined) {
+    for (const arg of action.args) {
+      if (SECRET_ARG_FLAG_RE.test(arg)) {
+        throw new Error('MCP server args must not include credential flags (--token, --api-key, --password, --secret).')
+      }
+      if (looksLikeSecret(arg) || (arg.includes('=') && looksLikeSecret(arg.slice(arg.indexOf('=') + 1)))) {
+        throw new Error('MCP server args must not include tokens or credentials.')
+      }
+    }
+  }
+  const candidate: McpServerConfig = {
+    id: randomUUID(),
+    name: action.name,
+    transport: action.transport,
+    ...(action.url !== undefined ? { url: action.url } : {}),
+    ...(action.command !== undefined ? { command: action.command } : {}),
+    ...(action.args !== undefined ? { args: action.args } : {}),
+    ...(action.env !== undefined ? { env: action.env } : {}),
+    auth: action.auth,
+    enabledByDefault: false,
+    allowReadOnlyRoles: false,
+    allowAgent: action.allowAgent
+  }
+  validateServer(candidate)
+}
+
+function describeMcpAction(projectId: string, action: McpApprovalAction): { preview: string; fingerprint: string } {
+  validateMcpAction(projectId, action)
+  const project = repo.getProject(projectId)
+  const servers = listServers()
+  if (action.kind === 'mcp_add') {
+    const authSummary =
+      action.auth.kind === 'header'
+        ? `header (${action.auth.headerName})`
+        : action.auth.kind === 'oauth'
+          ? `oauth${action.auth.clientId ? ` (clientId: ${action.auth.clientId})` : ''}${action.auth.scopes ? ` (scopes: ${action.auth.scopes})` : ''}`
+          : action.auth.kind
+    const lines = [
+      `Add MCP server: ${action.name}`,
+      `Transport: ${action.transport}`,
+      ...(action.transport === 'stdio'
+        ? [
+            `Command: ${action.command}`,
+            ...(action.args?.length ? [`Args: ${action.args.join(' ')}`] : []),
+            ...(action.env && Object.keys(action.env).length ? [`Env keys: ${Object.keys(action.env).sort().join(', ')}`] : [])
+          ]
+        : [`URL: ${action.url}`]),
+      `Auth: ${authSummary}`,
+      `Enable for this project: ${action.enableForProject ? 'yes' : 'no'}`,
+      `Allow in Agent mode: ${action.allowAgent ? 'yes' : 'no'}`
+    ]
+    if (action.auth.kind === 'bearer' || action.auth.kind === 'header') {
+      lines.push('You will be asked for the token when approving; the agent never sees it.')
+    } else if (action.auth.kind === 'oauth') {
+      lines.push('Approving will open your browser to complete OAuth login.')
+    }
+    if (action.allowAgent) lines.push(AGENT_MCP_WARNING)
+    const nameExists = servers.some((s) => s.name.toLowerCase() === action.name.toLowerCase())
+    return { preview: lines.join('\n'), fingerprint: hash({ action, nameExists }) }
+  }
+  const server = servers.find((s) => s.id === action.serverId)!
+  const override = project.settings.mcpOverrides?.[server.id] ?? null
+  if (action.kind === 'mcp_enable') {
+    const lines = [
+      `Enable MCP server: ${server.name} (${server.id})`,
+      `Transport: ${server.transport}`,
+      ...(server.url ? [`URL: ${redactMcpUrl(server.url)}`] : server.command ? [`Command: ${server.command}`] : []),
+      'Enable for this project: yes',
+      `Allow in Agent mode: ${action.allowAgent ? 'yes' : 'no'} (server setting, applies to all projects; currently ${server.allowAgent ? 'yes' : 'no'})`
+    ]
+    if (action.allowAgent) lines.push(AGENT_MCP_WARNING)
+    return { preview: lines.join('\n'), fingerprint: hash({ action, server, override }) }
+  }
+  const lines = [
+    `Disable MCP server for this project: ${server.name} (${server.id})`,
+    `Transport: ${server.transport}`,
+    'The server configuration is kept; only this project override is disabled.'
+  ]
+  return { preview: lines.join('\n'), fingerprint: hash({ action, server, override }) }
+}
 
 // T09 can use this same gate for an agent turn's complete write lifetime. The
 // current chat is read-only; also wait for its active turn before running actions.
@@ -210,6 +402,8 @@ async function describeAction(projectId: string, action: ChatApprovalAction): Pr
     state = { action, task, source, target, strategy: project.settings.applyStrategy }
     const diffstat = source ? await git(source.cwd, ['diff', '--no-ext-diff', '--stat', target?.head?.trim() || 'HEAD']) : '(no worktree changes)'
     preview = `${task.title}\nBranch: ${task.branch ?? '(none)'}\nRun state: ${task.runState}\nWorktree: ${source?.cwd ?? '(none)'}\nStrategy: ${project.settings.applyStrategy}\nStash: ${'stash' in action ? action.stash : false}\nChanges:\n${diffstat}\nWorktree status:\n${source?.status.replaceAll('\0', '\n') ?? ''}`
+  } else if (isMcpAction(action)) {
+    return describeMcpAction(projectId, action)
   } else {
     return describeSchedule(projectId, action)
   }
@@ -221,6 +415,7 @@ async function createRequest(projectId: string, messageId: string, input: unknow
   if (!internal && value.action.kind === 'schedule_activate') throw new Error('Schedule activation is internal only')
   const message = repo.getChatMessage(messageId)
   if (!message || message.projectId !== projectId || message.role !== 'assistant') throw new Error('Approval turn does not belong to the project')
+  if (isMcpAction(value.action)) validateMcpAction(projectId, value.action)
   const description = value.action.kind === 'schedule_activate' ? undefined : await describeAction(projectId, value.action)
   authorizeOperation()
   expireApprovals()
@@ -307,15 +502,26 @@ function finishApproval(id: string, from: ChatApprovalStatus, status: 'succeeded
   return finished
 }
 
-export function approve(id: string): ChatApproval {
+export function approve(id: string, input?: { secret?: string }): ChatApproval {
   authorizeOperation()
   const approval = repo.getChatApproval(id)
   if (!approval) throw new Error('Approval not found')
   if (approval.status === 'pending' && approval.expiresAt <= Date.now()) {
     return repo.transitionChatApproval(id, 'pending', 'expired', { finishedAt: Date.now() }) ?? repo.getChatApproval(id)!
   }
+  let secret: string | undefined
+  const needsSecret =
+    approval.action.kind === 'mcp_add' &&
+    (approval.action.auth.kind === 'bearer' || approval.action.auth.kind === 'header')
+  if (needsSecret && approval.status === 'pending') {
+    const raw = input?.secret
+    if (typeof raw !== 'string' || !raw.trim() || raw.length > 8192 || /[\r\n\0]/.test(raw)) {
+      throw new Error('A token is required to approve this MCP server')
+    }
+    secret = raw.trim()
+  }
   const accepted = repo.transitionChatApproval(id, 'pending', 'approved', { decidedAt: Date.now() })
-  if (accepted) setImmediate(() => { void executeApproval(accepted).catch((error) => {
+  if (accepted) setImmediate(() => { void executeApproval(accepted, secret).catch((error) => {
     // A persistence failure must leave the uncertain execution for recovery;
     // never rerun its side effect or publish a non-durable completion.
     console.error('Approval executor failed', error)
@@ -348,7 +554,7 @@ export function reject(id: string, note?: string): ChatApproval {
   }) ?? repo.getChatApproval(id)!
 }
 
-async function executeApproval(approval: ChatApproval): Promise<void> {
+async function executeApproval(approval: ChatApproval, secret?: string): Promise<void> {
   for (;;) {
     if (operationsStopping()) return
     if (repo.getChatApproval(approval.id)?.status !== 'approved') return
@@ -385,6 +591,81 @@ async function executeApproval(approval: ChatApproval): Promise<void> {
             authorizeOperation()
             return runProjectShell(repo.getProject(approval.projectId).path, cwd, action.command, action.timeoutSec)
           })
+        } else if (action.kind === 'mcp_add') {
+          await validate()
+          authorizeOperation()
+          const saved = saveServer({
+            id: '',
+            name: action.name,
+            transport: action.transport,
+            ...(action.url !== undefined ? { url: action.url } : {}),
+            ...(action.command !== undefined ? { command: action.command } : {}),
+            ...(action.args !== undefined ? { args: action.args } : {}),
+            ...(action.env !== undefined ? { env: action.env } : {}),
+            auth: action.auth,
+            enabledByDefault: false,
+            allowReadOnlyRoles: false,
+            allowAgent: action.allowAgent
+          }, secret)
+          if (action.enableForProject) {
+            const currentProject = repo.getProject(approval.projectId)
+            projectService.update(approval.projectId, {
+              settings: {
+                ...currentProject.settings,
+                mcpOverrides: { ...(currentProject.settings.mcpOverrides ?? {}), [saved.id]: true }
+              }
+            })
+          }
+          if (action.auth.kind === 'oauth') {
+            try {
+              await getMcpOAuth().login(saved.id)
+              result = {
+                ok: true,
+                message: `MCP server "${saved.name}" saved, logged in via OAuth${action.enableForProject ? ', and enabled for this project' : ''}. It becomes available from the next agent turn.`
+              }
+            } catch (error) {
+              result = {
+                ok: false,
+                message: `Saved "${saved.name}"${action.enableForProject ? ' and enabled for this project' : ''}; OAuth login failed or was cancelled: ${errorText(error)}. Log in from Settings → MCP.`
+              }
+            }
+          } else {
+            result = {
+              ok: true,
+              message: `MCP server "${saved.name}" saved${action.enableForProject ? ' and enabled for this project' : ''}. It becomes available from the next agent turn.`
+            }
+          }
+        } else if (action.kind === 'mcp_enable') {
+          await validate()
+          authorizeOperation()
+          const existing = getServer(action.serverId)
+          const updated = saveServer({ ...existing, allowAgent: action.allowAgent })
+          const currentProject = repo.getProject(approval.projectId)
+          projectService.update(approval.projectId, {
+            settings: {
+              ...currentProject.settings,
+              mcpOverrides: { ...(currentProject.settings.mcpOverrides ?? {}), [updated.id]: true }
+            }
+          })
+          result = {
+            ok: true,
+            message: `MCP server "${updated.name}" enabled for this project${action.allowAgent ? ' and allowed in Agent mode' : ''}. It becomes available from the next agent turn.`
+          }
+        } else if (action.kind === 'mcp_disable') {
+          await validate()
+          authorizeOperation()
+          const existing = getServer(action.serverId)
+          const currentProject = repo.getProject(approval.projectId)
+          projectService.update(approval.projectId, {
+            settings: {
+              ...currentProject.settings,
+              mcpOverrides: { ...(currentProject.settings.mcpOverrides ?? {}), [existing.id]: false }
+            }
+          })
+          result = {
+            ok: true,
+            message: `MCP server "${existing.name}" disabled for this project. It will no longer be supplied from the next agent turn.`
+          }
         } else {
           const schedule = repo.getChatSchedule(action.scheduleId)
           await validate()
@@ -401,6 +682,7 @@ async function executeApproval(approval: ChatApproval): Promise<void> {
         status = error instanceof StaleApproval || !started ? 'stale' : 'failed'
         message = errorText(error)
       }
+      if (secret) message = message.split(secret).join('[redacted]')
       finishApproval(approval.id, started ? 'running' : 'approved', status, message)
       return true
     })

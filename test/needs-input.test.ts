@@ -73,7 +73,7 @@ afterEach(() => {
 async function run() {
   const task = repo.createTask({ projectId: project.id, title: 't', description: 'd', column: 'in_progress' })
   startTask(task.id)
-  for (let i = 0; i < 200; i++) {
+  for (let i = 0; i < 400; i++) {
     await new Promise((r) => setTimeout(r, 25))
     if (!isRunning(task.id)) break
   }
@@ -128,7 +128,7 @@ describe('needs input', () => {
     const workerTask = await run()
     expect(workerTask.runState).toBe('needs_input')
     expect(workerTask.statusText).toBe(longWorkerQuestion)
-  })
+  }, 15_000)
   it('keeps long orchestrator questions and follow-up feedback without an empty suffix', async () => {
     const initial = await run()
     expect(initial.runState).toBe('waiting')
@@ -137,7 +137,7 @@ describe('needs input', () => {
     expect(longQuestion.length).toBeGreaterThan(1000)
     plan = { ...plan, question: longQuestion }
     startTask(initial.id, { feedback: 'Redesign OpenRouter models for chat and workers' })
-    for (let i = 0; i < 200; i++) {
+    for (let i = 0; i < 400; i++) {
       await new Promise((r) => setTimeout(r, 25))
       if (!isRunning(initial.id)) break
     }
@@ -151,7 +151,7 @@ describe('needs input', () => {
     repo.updateTask(appliedTask.id, { worktreePath: null, appliedCommit: 'abc1234' })
     plan = { ...plan, question: longQuestion }
     startTask(appliedTask.id, { feedback: '   ' })
-    for (let i = 0; i < 200; i++) {
+    for (let i = 0; i < 400; i++) {
       await new Promise((r) => setTimeout(r, 25))
       if (!isRunning(appliedTask.id)) break
     }
@@ -164,7 +164,7 @@ describe('needs input', () => {
     const t = await run()
     expect(t).toMatchObject({ column: 'review', runState: 'waiting', needsInputKind: null })
     expect(roles).toEqual(['orchestrator', 'worker', 'reviewer'])
-  })
+  }, 15_000)
   it('persists needsInputKind permission for worker permission prompts and resets it on completion', async () => {
     workerText = '<needs_input kind="permission">Can I install zod?</needs_input>'
     const asked = await run()

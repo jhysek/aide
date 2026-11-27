@@ -98,7 +98,7 @@ export interface AideApi {
     removeSchedule(id: string): Promise<void>
     runScheduleNow(id: string, conversationId?: string): Promise<ChatSnapshot>
     approvals(projectId: string): Promise<ChatApproval[]>
-    approve(id: string): Promise<ChatApproval>
+    approve(id: string, input?: { secret?: string }): Promise<ChatApproval>
     reject(id: string, note?: string): Promise<ChatApproval>
     undoTurn(messageId: string): Promise<ChatMessage>
     setViewState(projectId: string | null, conversationId?: string | null): Promise<void>

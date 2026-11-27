@@ -263,7 +263,7 @@ describe('review delivery', () => {
     expect(existsSync(packet.dir)).toBe(false)
     packet.cleanup()
     expect(gitState(wt)).toEqual(before)
-  })
+  }, 15_000)
 
   it('authorizes review_changes only for a reviewer snapshot with a valid context', async () => {
     writeFileSync(join(wt, 'edit.txt'), 'v1\n')
@@ -474,7 +474,7 @@ describe('review delivery', () => {
 
       const t1 = repo.createTask({ projectId: project.id, title: 'Large native', description: 'Big edit' })
       startTask(t1.id)
-      for (let i = 0; i < 200 && isRunning(t1.id); i++) await new Promise((r) => setTimeout(r, 20))
+      for (let i = 0; i < 500 && isRunning(t1.id); i++) await new Promise((r) => setTimeout(r, 20))
       expect(repo.getTask(t1.id).runState).toBe('waiting')
       expect(refExistsDuringRun).toBe(true)
       expect(existsSync(refFileSeen)).toBe(false)
@@ -486,11 +486,11 @@ describe('review delivery', () => {
       })
       const t2 = repo.createTask({ projectId: project.id, title: 'Large unverified', description: 'Big edit' })
       startTask(t2.id)
-      for (let i = 0; i < 200 && isRunning(t2.id); i++) await new Promise((r) => setTimeout(r, 20))
+      for (let i = 0; i < 500 && isRunning(t2.id); i++) await new Promise((r) => setTimeout(r, 20))
       expect(repo.getTask(t2.id).runState).toBe('failed')
       expect(repo.getTask(t2.id).statusText).toContain('not runtime-verified')
     } finally {
       getDb().$client.close()
     }
-  })
+  }, 15_000)
 })

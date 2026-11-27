@@ -91,22 +91,24 @@ export async function resolveMcpForRun({ projectId, readOnly, provider, projectT
   /** Adds the built-in `aide_browser` server (worker profile only). */
   browserTools?: { outputDir: string; script: string; execPath?: string; imageResponses?: 'allow' | 'omit' }
   agentTools?: { file: string; script: string; execPath?: string }
-  /** Agent runs only receive the explicit built-ins above; never user MCP or apps.
+  /** Agent runs receive the explicit built-ins above plus user servers opted in with `allowAgent`.
    * The launch profile separately enforces codexApps:false. */
   agent?: boolean
-}): Promise<{ servers: ResolvedMcp[]; skipped: string[] }> {
+}): Promise<{ servers: ResolvedMcp[]; skipped: string[]; agentAllowed: string[] }> {
   const settings = getProject(projectId).settings
   const enabled = enabledServers(listServers(), settings, readOnly)
   if (provider === 'gemini') {
     return {
       servers: [],
-      skipped: enabled.map((s) => `MCP server "${s.name}" skipped: Antigravity CLI (agy) does not support per-run MCP injection; configure it in agy instead.`)
+      skipped: enabled.map((s) => `MCP server "${s.name}" skipped: Antigravity CLI (agy) does not support per-run MCP injection; configure it in agy instead.`),
+      agentAllowed: []
     }
   }
   if (provider === 'cursor') {
     return {
       servers: [],
-      skipped: enabled.map((s) => `MCP server "${s.name}" skipped: Cursor Agent (cursor-agent) does not support per-run MCP injection; configure it in ~/.cursor/mcp.json instead.`)
+      skipped: enabled.map((s) => `MCP server "${s.name}" skipped: Cursor Agent (cursor-agent) does not support per-run MCP injection; configure it in ~/.cursor/mcp.json instead.`),
+      agentAllowed: []
     }
   }
   const servers: ResolvedMcp[] = [
@@ -117,21 +119,23 @@ export async function resolveMcpForRun({ projectId, readOnly, provider, projectT
       : [])
   ]
   const skipped: string[] = []
+  const agentAllowed: string[] = []
+  const isAgentRun = Boolean(agent || agentTools)
   for (const server of enabled) {
     if (server.name.toLowerCase() === AGENT_TOOLS_SERVER) {
       skipped.push(`MCP server "${server.name}" skipped: the name is reserved for aIDE's built-in agent tools; rename the server.`)
       continue
     }
-    if (agent || agentTools) {
-      skipped.push(`MCP server "${server.name}" skipped: Agent runs only allow explicitly supplied built-in MCP servers.`)
-      continue
-    }
-    if (projectTools && server.name === PROJECT_TOOLS_SERVER) {
+    if ((projectTools || isAgentRun) && server.name.toLowerCase() === PROJECT_TOOLS_SERVER) {
       skipped.push(`MCP server "${server.name}" skipped: the name is reserved for aIDE's built-in project tools; rename the server.`)
       continue
     }
-    if (browserTools && server.name.toLowerCase() === BROWSER_TOOLS_SERVER) {
+    if ((browserTools || isAgentRun) && server.name.toLowerCase() === BROWSER_TOOLS_SERVER) {
       skipped.push(`MCP server "${server.name}" skipped: the name is reserved for aIDE's built-in browser tools; rename the server.`)
+      continue
+    }
+    if (isAgentRun && !server.allowAgent) {
+      skipped.push(`MCP server "${server.name}" skipped: Agent runs only allow explicitly supplied built-in MCP servers. Enable "Allow in Agent mode" for this server to use it.`)
       continue
     }
     if (provider !== 'claude' && server.transport === 'sse') {
@@ -143,14 +147,18 @@ export async function resolveMcpForRun({ projectId, readOnly, provider, projectT
       const headers = await resolveHeaders(server)
       if (!headers) { skipped.push(`MCP server "${server.name}" skipped: login required.`); continue }
       servers.push({ name: server.name, transport: server.transport, url: server.url, command: server.command, args: server.args, env: server.env, headers })
+      if (isAgentRun) agentAllowed.push(server.name)
     } catch {
       skipped.push(`MCP server "${server.name}" skipped: credentials unavailable; log in again.`)
     }
   }
-  return { servers, skipped }
+  return { servers, skipped, agentAllowed }
 }
-export function mcpRunMessage(resolved: Awaited<ReturnType<typeof resolveMcpForRun>>): string | null {
+export function mcpRunMessage(resolved: { servers: ResolvedMcp[]; skipped: string[]; agentAllowed?: string[] }): string | null {
   const lines = resolved.servers.length ? [`MCP servers: ${resolved.servers.map((s) => s.name).join(', ')}.`] : []
+  if (resolved.agentAllowed?.length) {
+    lines.push(`Agent-allowed MCP servers: ${resolved.agentAllowed.join(', ')} (tools act without aIDE approval).`)
+  }
   lines.push(...resolved.skipped)
   return lines.join('\n') || null
 }

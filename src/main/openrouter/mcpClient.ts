@@ -1,6 +1,7 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
 import { StringDecoder } from 'node:string_decoder'
 import { AGENT_TOOLS_SERVER } from '@shared/agentTools'
+import { BROWSER_TOOLS_SERVER } from '@shared/browserTools'
 import { PROJECT_TOOLS_SERVER } from '@shared/projectTools'
 import type { ResolvedMcp } from '../mcp/inject'
 import { agentEnv } from '../env'
@@ -89,11 +90,20 @@ function formatMcpCallResult(raw: any, allowImages: boolean): McpToolResult {
   return { output, isError, ...(images.length ? { images } : {}) }
 }
 
-/** Filters MCP servers to the guarded built-in allowlist (only aide_project and aide_agent). */
-export function filterPermittedMcpServers(servers: ResolvedMcp[] | undefined, guarded: boolean): ResolvedMcp[] {
+const RESERVED_MCP_NAMES = new Set([PROJECT_TOOLS_SERVER, AGENT_TOOLS_SERVER, BROWSER_TOOLS_SERVER])
+
+/** Filters MCP servers in guarded runs to built-ins (aide_project, aide_agent) plus explicitly allowed user servers. */
+export function filterPermittedMcpServers(
+  servers: ResolvedMcp[] | undefined,
+  guarded: boolean,
+  allowedUserServers: readonly string[] = []
+): ResolvedMcp[] {
   const list = servers ?? []
   if (!guarded) return list
-  return list.filter((s) => s.name === PROJECT_TOOLS_SERVER || s.name === AGENT_TOOLS_SERVER)
+  const allowed = new Set(allowedUserServers.filter((name) => !RESERVED_MCP_NAMES.has(name.toLowerCase())))
+  return list.filter(
+    (s) => s.name === PROJECT_TOOLS_SERVER || s.name === AGENT_TOOLS_SERVER || allowed.has(s.name)
+  )
 }
 
 class StdioMcpConnection implements McpConnection {

@@ -317,7 +317,7 @@ export async function runOpenRouter({
 
     if (!isTitle) {
       const browserAdjusted = withBrowserImagePolicy(opts.mcpServers, allowImages)
-      const permittedMcp = filterPermittedMcpServers(browserAdjusted, guarded)
+      const permittedMcp = filterPermittedMcpServers(browserAdjusted, guarded, opts.agentAllowedMcp)
       const requireAgentTools = permittedMcp.some((s) => s.name === AGENT_TOOLS_SERVER)
       if (permittedMcp.length) {
         await mcpHub.connect(permittedMcp, {

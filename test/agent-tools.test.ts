@@ -18,6 +18,7 @@ import { withTaskLock } from '../src/main/services/taskLock'
 import { operationContext } from '../src/main/services/operationContext'
 import { tasks, executeGuardedTask as guardedTaskService } from '../src/main/services/tasks'
 import * as approvalRequests from '../src/main/chat/approvals'
+import { configureMcpStorage, saveServer, setSecret } from '../src/main/mcp/registry'
 import { subscribe } from '../src/main/events'
 import { isRunning, startTask, steerTask } from '../src/main/orchestration/pipeline'
 
@@ -357,6 +358,76 @@ describe('agent action scope, protection and durable continuation', () => {
     valid = false
     await expect(pending).rejects.toMatchObject({ code: 'revoked' })
     expect(repo.listChatApprovals(project.id)).toEqual([])
+  })
+
+  it('lists MCP servers with strict safe fields and no secrets, env values, or raw args', async () => {
+    configureMcpStorage({
+      isEncryptionAvailable: () => true,
+      encryptString: (s) => Buffer.from(`enc:${s}`),
+      decryptString: (b) => b.toString().slice(4)
+    })
+    const bearer = saveServer({
+      id: '', name: 'github', transport: 'http', url: 'https://gh.example/mcp',
+      auth: { kind: 'bearer' }, enabledByDefault: true, allowReadOnlyRoles: false, allowAgent: true
+    }, 'SUPER_SECRET_BEARER')
+    const header = saveServer({
+      id: '', name: 'custom_hdr', transport: 'http', url: 'https://hdr.example/mcp',
+      auth: { kind: 'header', headerName: 'X-Api-Key' }, enabledByDefault: false, allowReadOnlyRoles: false, allowAgent: false
+    }, 'SUPER_SECRET_HEADER')
+    const local = saveServer({
+      id: '', name: 'local_cli', transport: 'stdio', command: 'npx', args: ['-y', 'secret-arg-value'],
+      env: { CONFIG_MODE: 'secret-env-value' }, auth: { kind: 'none' }, enabledByDefault: true, allowReadOnlyRoles: true, allowAgent: false
+    })
+    const oauth = saveServer({
+      id: '', name: 'oauth_srv', transport: 'http', url: 'https://oauth.example/mcp?api_key=SUPER_SECRET_QUERY',
+      auth: { kind: 'oauth', clientId: 'public-client', scopes: 'read' }, enabledByDefault: false, allowReadOnlyRoles: false, allowAgent: false
+    })
+    setSecret(oauth.id, {
+      accessToken: 'SUPER_SECRET_ACCESS', refreshToken: 'SUPER_SECRET_REFRESH', clientSecret: 'SUPER_SECRET_CLIENT'
+    })
+    repo.updateProject(project.id, { settings: { ...project.settings, mcpOverrides: { [header.id]: true, [local.id]: false } } })
+
+    const res = await call('list_mcp_servers')
+    expect(res.servers).toHaveLength(4)
+    const serialized = JSON.stringify(res)
+    // Covers stored tokens, OAuth secrets and credentials in a URL query saved from Settings.
+    expect(serialized).not.toContain('SUPER_SECRET')
+    expect(res.servers.find((s: any) => s.id === oauth.id)).toMatchObject({ url: 'https://oauth.example/mcp?<redacted>', authStatus: 'ok' })
+
+    // The agent also reads approval previews (list_approvals), so they are redacted too.
+    const enable = await call('request_approval', {
+      title: 'Enable OAuth server', reason: 'Test', action: { kind: 'mcp_enable', serverId: oauth.id }
+    })
+    expect(JSON.stringify(enable)).not.toContain('SUPER_SECRET')
+    expect(JSON.stringify(await call('list_approvals'))).not.toContain('SUPER_SECRET')
+    delete session.counters.request_approval
+    expect(serialized).not.toContain('SUPER_SECRET_BEARER')
+    expect(serialized).not.toContain('SUPER_SECRET_HEADER')
+    expect(serialized).not.toContain('secret-env-value')
+    expect(serialized).not.toContain('secret-arg-value')
+
+    const byName = Object.fromEntries(res.servers.map((s: any) => [s.name, s]))
+    expect(Object.keys(byName.github).sort()).toEqual(['allowAgent', 'authKind', 'authStatus', 'enabledForProject', 'id', 'name', 'transport', 'url'])
+    expect(byName.github).toMatchObject({ id: bearer.id, authKind: 'bearer', authStatus: 'ok', enabledForProject: true, allowAgent: true })
+
+    expect(Object.keys(byName.custom_hdr).sort()).toEqual(['allowAgent', 'authKind', 'authStatus', 'enabledForProject', 'headerName', 'id', 'name', 'transport', 'url'])
+    expect(byName.custom_hdr).toMatchObject({ id: header.id, authKind: 'header', headerName: 'X-Api-Key', authStatus: 'ok', enabledForProject: true, allowAgent: false })
+
+    expect(Object.keys(byName.local_cli).sort()).toEqual(['allowAgent', 'argCount', 'authKind', 'authStatus', 'command', 'enabledForProject', 'id', 'name', 'transport'])
+    expect(byName.local_cli).toMatchObject({ id: local.id, command: 'npx', argCount: 2, authKind: 'none', authStatus: 'n/a', enabledForProject: false, allowAgent: false })
+
+    for (const entry of res.servers) {
+      for (const forbidden of ['env', 'args', 'hasSecret', 'token', 'headers', 'secret', 'clientSecret', 'tokenExpiresAt']) {
+        expect(entry).not.toHaveProperty(forbidden)
+      }
+    }
+
+    // Invalid mcp_add returns invalid_request without burning turn quota
+    await expect(call('request_approval', {
+      title: 'Bad MCP', reason: 'Test',
+      action: { kind: 'mcp_add', name: 'aide_agent', transport: 'http', url: 'https://a.example/mcp', auth: { kind: 'none' } }
+    })).rejects.toMatchObject({ code: 'invalid_request' })
+    expect(session.counters.request_approval).toBeUndefined()
   })
 })
 

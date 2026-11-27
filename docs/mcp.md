@@ -31,6 +31,71 @@ Explicitly enable **Allow chat, orchestrator and reviewer** for a server to give
 those roles access too. MCP tools can change external services even during a run
 that cannot edit local files.
 
+## Agent mode access
+
+Agent-mode chat turns and guarded tasks (`task.agentGuard`) do not receive user MCP
+servers by default. Enable **Allow in Agent mode** (`allowAgent`) on a server in
+**Settings → MCP servers** to opt it in; the server must also be enabled for the
+project (via global default or per-project `mcpOverrides`) and satisfy transport,
+reserved-name, and credential checks.
+
+> **Warning:** MCP tools can read and write external services without aIDE approval.
+> Only enable **Allow in Agent mode** for servers you trust in Agent mode.
+
+When an agent run receives user servers, activity logs both the supplied server list
+and an explicit `Agent-allowed MCP servers: … (tools act without aIDE approval).` note.
+Per-provider behavior in guarded runs:
+
+- **Claude Code:** keeps `--strict-mcp-config` and `--setting-sources ''` so only
+  aIDE's resolved config is loaded. Guarded read-only runs (`dontAsk`) allowlist
+  `mcp__<name>` for every supplied server (built-ins plus agent-allowed user servers).
+  Guarded auto-mode runs (Agent chat and guarded workers) keep only built-in servers
+  in `--allowedTools` and leave user MCP servers to Claude's auto-mode classifier.
+  The Agent Guard `PreToolUse` hook matches only native file/shell tools and never
+  covers `mcp__*` tools.
+- **Codex:** keeps `--disable apps` in the `agent` profile and guarded runs while
+  injecting resolved agent-allowed user servers via `-c mcp_servers.<name>=...`.
+- **OpenRouter:** guarded runs filter MCP connections to `aide_project`, `aide_agent`,
+  and only the explicitly resolved `agentAllowed` user server names (never `aide_browser`).
+- **Gemini (`agy`) and Cursor (`cursor-agent`):** unchanged; neither supports per-run
+  MCP injection, so enabled aIDE servers continue to be logged as skipped.
+
+## Agent-requested MCP connections
+
+In Agent mode, `aide_agent` exposes:
+
+- `list_mcp_servers` (read-only): returns each configured server's id, name,
+  transport, endpoint (`url` or `command` + `argCount`), auth kind/status,
+  `enabledForProject`, and `allowAgent`. Never exposes `env` values, raw `args`,
+  tokens, headers, `hasSecret`, or OAuth client secrets. A URL query (which may
+  carry a key when the server was added in Settings) is shown as `?<redacted>`,
+  here and in `mcp_enable` approval previews.
+- `request_approval` actions `mcp_add`, `mcp_enable`, and `mcp_disable`:
+  - `mcp_add` proposes a new server (`name`, `transport`, `url` or `command`/`args`/`env`,
+    `auth`, `enableForProject`, `allowAgent`). Validation rejects reserved names,
+    duplicate names, non-http(s) or credentialed URLs, secret-looking query parameters,
+    env keys/values, and credential CLI flags/values in `args` (including
+    `Authorization:` headers and connection strings with a password). These checks
+    are heuristics, so review the command and arguments before approving.
+  - `mcp_enable` sets the project override to enabled and updates the server's `allowAgent`.
+    `allowAgent` is a server setting that applies to all projects, and it defaults to
+    `false`, so omitting it revokes existing Agent mode access.
+  - `mcp_disable` sets the project override to disabled without deleting the server.
+
+The agent never sees or sends secrets:
+
+- For `bearer` or `header` auth on `mcp_add`, the desktop approval card requires the
+  user to enter the token before approving. The token is kept only in memory during
+  approval execution, encrypted directly into `app_settings.mcpSecrets`, and never
+  persisted in approval rows, previews, results, events, or follow-up prompts.
+- For `oauth` on `mcp_add`, approving saves the server, applies the project override if
+  requested, and launches the browser OAuth flow (`McpOAuth.login`). If login fails or
+  is cancelled, the saved server and override are kept and the approval settles as
+  `failed` with a note directing the user to finish login from **Settings → MCP**.
+- Because MCP servers are snapshotted at the start of each run, a newly added or
+  enabled server becomes usable starting from the **next** agent turn (keep
+  `continueAfter: true` or use `schedule_follow_up`).
+
 Each new run (including resumed workers) gets a snapshot of its enabled servers.
 Existing CLI MCP configurations continue to work; aIDE's same-named entries take
 precedence for that run. Title generation does not receive aIDE's MCP servers.

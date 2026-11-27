@@ -19,17 +19,23 @@ import type { AgentAdapter, AgentProcess, AgentRunOptions } from './types'
 const STDERR_NOISE = /^Reading (additional )?(input|prompt) from stdin/i
 
 function permittedCodexMcpServers(
-  opts: Pick<AgentRunOptions, 'mcpServers' | 'profile' | 'readOnly'>,
+  opts: Pick<AgentRunOptions, 'mcpServers' | 'profile' | 'readOnly' | 'agentAllowedMcp'>,
   guarded: boolean
 ) {
   const servers = opts.mcpServers ?? []
   if (!guarded) return servers
   const allowBrowser = (opts.profile ?? 'agent') !== 'agent' && !opts.readOnly
+  const allowedUser = new Set(
+    (opts.agentAllowedMcp ?? []).filter(
+      (name) => ![PROJECT_TOOLS_SERVER, AGENT_TOOLS_SERVER, BROWSER_TOOLS_SERVER].includes(name.toLowerCase())
+    )
+  )
   return servers.filter(
     (s) =>
       s.name === PROJECT_TOOLS_SERVER ||
       s.name === AGENT_TOOLS_SERVER ||
-      (allowBrowser && s.name === BROWSER_TOOLS_SERVER)
+      (allowBrowser && s.name === BROWSER_TOOLS_SERVER) ||
+      allowedUser.has(s.name)
   )
 }
 

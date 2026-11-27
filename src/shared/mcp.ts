@@ -17,6 +17,8 @@ export interface McpServerConfig {
   auth: McpAuth
   enabledByDefault: boolean
   allowReadOnlyRoles: boolean
+  /** Allow Agent-mode chat and guarded tasks to use this server's tools without aIDE approval. */
+  allowAgent: boolean
 }
 export interface McpServerView extends McpServerConfig {
   hasSecret: boolean

@@ -237,6 +237,9 @@ describe('Claude hook protocol', () => {
       JSON.stringify(event('Bash', { command: 'git status', dangerouslyDisableSandbox: true }))]) {
       expect(output(runHook(contextFile, input)).permissionDecision).toBe('deny')
     }
+    const mcpVerdict = checkGuardTool(event('mcp__github__create_issue', { title: 'Test' }), ctx)
+    expect(mcpVerdict.allow).toBe(false)
+    if (!mcpVerdict.allow) expect(mcpVerdict.reason).toContain('Tool is not covered by the agent guard')
   })
 
   it('denies Bash fields that could widen the sandbox, such as per-command allowed_domains', () => {

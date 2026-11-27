@@ -15,6 +15,7 @@ export const AGENT_TOOL_NAMES = [
   'schedule_follow_up',
   'request_approval',
   'list_approvals',
+  'list_mcp_servers',
   'notify_user'
 ] as const
 

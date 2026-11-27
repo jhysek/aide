@@ -287,6 +287,63 @@ describe('ChatApprovalCard', () => {
     expect(rejectedHtml).toContain('Rejected by you.')
     expect(rejectedHtml).toContain('Wait for QA first')
   })
+
+  it('renders MCP approval kinds with required password input for bearer/header and Agent-mode warning', () => {
+    const bearerHtml = renderToStaticMarkup(
+      createElement(ChatApprovalCard, {
+        approval: makeApproval({
+          title: 'Connect GitHub MCP',
+          action: {
+            kind: 'mcp_add',
+            name: 'github',
+            transport: 'http',
+            url: 'https://api.githubcopilot.com/mcp/',
+            auth: { kind: 'bearer' },
+            enableForProject: true,
+            allowAgent: true
+          },
+          preview: 'Add MCP server: github\nAuth: bearer'
+        }),
+        onApprove: noop,
+        onReject: noop,
+        onReload: noop
+      })
+    )
+    expect(bearerHtml).toContain('Add MCP server')
+    expect(bearerHtml).toContain('type="password"')
+    expect(bearerHtml).toContain('Token for github')
+    expect(bearerHtml).toContain('without aIDE approval')
+    expect(bearerHtml).toMatch(/disabled=""[^>]*>.*Approve/)
+
+    const enableHtml = renderToStaticMarkup(
+      createElement(ChatApprovalCard, {
+        approval: makeApproval({
+          action: { kind: 'mcp_enable', serverId: 'srv-1', allowAgent: true },
+          preview: 'Enable MCP server: github'
+        }),
+        onApprove: noop,
+        onReject: noop,
+        onReload: noop
+      })
+    )
+    expect(enableHtml).toContain('Enable MCP server')
+    expect(enableHtml).not.toContain('type="password"')
+    expect(enableHtml).toContain('without aIDE approval')
+
+    const disableHtml = renderToStaticMarkup(
+      createElement(ChatApprovalCard, {
+        approval: makeApproval({
+          action: { kind: 'mcp_disable', serverId: 'srv-1' },
+          preview: 'Disable MCP server: github'
+        }),
+        onApprove: noop,
+        onReject: noop,
+        onReload: noop
+      })
+    )
+    expect(disableHtml).toContain('Disable MCP server')
+    expect(disableHtml).not.toContain('type="password"')
+  })
 })
 
 describe('ChatSchedules', () => {

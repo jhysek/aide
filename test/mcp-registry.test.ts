@@ -4,10 +4,10 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { initDb, getDb, schema } from '../src/main/db'
 import { createProject, getProject, updateProject } from '../src/main/repo'
-import { configureMcpStorage, deleteServer, getSecret, listServerViews, saveServer, validateServer } from '../src/main/mcp/registry'
+import { configureMcpStorage, deleteServer, getSecret, listServers, listServerViews, saveServer, validateServer } from '../src/main/mcp/registry'
 import { enabledServers, resolveMcpForRun } from '../src/main/mcp/inject'
 
-const config = (patch = {}) => ({ id: '', name: 'tools', transport: 'http', url: 'https://example.com/mcp', auth: { kind: 'bearer' }, enabledByDefault: true, allowReadOnlyRoles: false, ...patch })
+const config = (patch = {}) => ({ id: '', name: 'tools', transport: 'http', url: 'https://example.com/mcp', auth: { kind: 'bearer' }, enabledByDefault: true, allowReadOnlyRoles: false, allowAgent: false, ...patch })
 let dir: string
 beforeEach(() => {
   dir = mkdtempSync(join(tmpdir(), 'aide-mcp-registry-'))
@@ -89,5 +89,19 @@ describe('MCP registry', () => {
     expect(result.skipped).toEqual([
       'MCP server "tools" skipped: Antigravity CLI (agy) does not support per-run MCP injection; configure it in agy instead.'
     ])
+  })
+  it('defaults allowAgent to false when parsing stored configs written before the field existed', () => {
+    const legacy = {
+      id: '11111111-1111-4111-8111-111111111111',
+      name: 'legacy_stored',
+      transport: 'http',
+      url: 'https://legacy.example/mcp',
+      auth: { kind: 'none' },
+      enabledByDefault: true,
+      allowReadOnlyRoles: false
+    }
+    getDb().insert(schema.appSettings).values({ key: 'mcpServers', value: [legacy] }).run()
+    expect(listServers()).toEqual([{ ...legacy, allowAgent: false }])
+    expect(listServerViews()[0].allowAgent).toBe(false)
   })
 })

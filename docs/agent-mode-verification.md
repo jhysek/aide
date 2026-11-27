@@ -22,7 +22,7 @@ a macOS `sandbox-exec` SBPL profile (workspace write roots, private scratch `TMP
 trailing `deny file-write*` on git metadata and `uncoveredPaths`, trailing
 `deny file-read* file-write*` on `forbiddenRoots`, and outbound network restricted
 exclusively to a per-run loopback allowlist proxy for `registry.npmjs.org:443`),
-and an in-process MCP client restricted to `aide_project` and `aide_agent` in guarded runs.
+and an in-process MCP client restricted to `aide_project`, `aide_agent`, and user servers explicitly opted in with `allowAgent` in guarded runs.
 OpenRouter profiles `agent`, `worker`, and `read-only` at built-in runtime version `api-1`
 are verified by real execution in `test/openrouter-guard-sandbox.test.ts` and are
 admitted only when macOS `sandbox-exec` is available (failing closed otherwise).
@@ -161,7 +161,7 @@ claude -p --output-format stream-json --verbose --model sonnet \
 
 `read-only`: `--tools Read,Grep,Glob --permission-mode dontAsk`, no shell/edit tools.
 Smoke uses `webSearch:false`. Production uses the existing scoped MCP configuration
-for `aide_agent`/`aide_project`; these are absent in this CLI-only smoke.
+for `aide_agent`/`aide_project` plus any user servers explicitly opted in with `allowAgent`; these are absent in this CLI-only smoke.
 Private settings (`$TMPDIR/aide-claude-settings-*/settings.json`, 0600 in a 0700 dir):
 
 ```json

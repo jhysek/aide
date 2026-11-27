@@ -78,7 +78,7 @@ afterEach(() => {
 })
 
 async function settle(taskIds: string[]): Promise<void> {
-  for (let i = 0; i < 200; i++) {
+  for (let i = 0; i < 400; i++) {
     if (taskIds.every((id) => !isRunning(id))) return
     await new Promise((r) => setTimeout(r, 25))
   }

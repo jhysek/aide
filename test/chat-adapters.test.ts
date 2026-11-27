@@ -373,6 +373,109 @@ describe('guarded agent launch profiles and adapters', () => {
     expect(offlineArgs[offlineArgs.indexOf('--allowedTools') + 1].split(',')).toContain('mcp__aide_agent')
   })
 
+  it('handles agent-allowed user MCP servers in Claude guarded read-only vs auto runs and keeps guard hooks off mcp__* tools', async () => {
+    vi.spyOn(compatibility, 'requireRuntimeGuardCompatibility').mockImplementation(() => {})
+    const guard = guardSpec()
+    const mcpServers = [
+      { name: PROJECT_TOOLS_SERVER, transport: 'stdio' as const, command: '/app/Electron', args: ['/app/projectTools.js'], headers: {} },
+      { name: AGENT_TOOLS_SERVER, transport: 'stdio' as const, command: '/app/Electron', args: ['/app/agentTools.js'], headers: {} },
+      { name: BROWSER_TOOLS_SERVER, transport: 'stdio' as const, command: '/app/Electron', args: ['/app/browserTools.js'], headers: {} },
+      { name: 'github', transport: 'http' as const, url: 'https://gh.example/mcp', headers: { Authorization: 'Bearer GH_TOK' } },
+      { name: 'unlisted', transport: 'http' as const, url: 'https://unlisted.example/mcp', headers: {} }
+    ]
+
+    let readOnlyMcp: any = null
+    let readOnlySettings: any = null
+    vi.mocked(spawnLines).mockImplementation((_cmd, args) => {
+      readOnlyMcp = JSON.parse(readFileSync(args[args.indexOf('--mcp-config') + 1], 'utf8'))
+      readOnlySettings = JSON.parse(readFileSync(args[args.indexOf('--settings') + 1], 'utf8'))
+      return { exit: Promise.resolve(0), wasKilled: () => false, kill: vi.fn() }
+    })
+
+    // (a) Guarded read-only run: --strict-mcp-config present, --allowedTools includes mcp__github.
+    await claudeAdapter.run({
+      cwd: '/project',
+      model: 'claude-sonnet-5-5',
+      prompt: 'inspect issues',
+      profile: 'read-only',
+      readOnly: true,
+      webSearch: false,
+      mcpServers,
+      agentAllowedMcp: ['github', BROWSER_TOOLS_SERVER],
+      guard
+    }, () => {}).result
+    const readOnlyArgs = vi.mocked(spawnLines).mock.calls[0][1]
+    expect(readOnlyArgs).toContain('--strict-mcp-config')
+    expect(readOnlyArgs[readOnlyArgs.indexOf('--setting-sources') + 1]).toBe('')
+    expect(Object.keys(readOnlyMcp.mcpServers)).toEqual([PROJECT_TOOLS_SERVER, AGENT_TOOLS_SERVER, 'github'])
+    const readOnlyAllowed = readOnlyArgs[readOnlyArgs.indexOf('--allowedTools') + 1].split(',')
+    expect(readOnlyAllowed).toContain('mcp__github')
+    expect(readOnlyAllowed).toContain('mcp__aide_agent')
+    expect(readOnlyAllowed).not.toContain('mcp__unlisted')
+    expect(readOnlyAllowed).not.toContain('mcp__aide_browser')
+
+    // PreToolUse hook matchers never match mcp__* tools.
+    for (const entry of readOnlySettings.hooks.PreToolUse) {
+      expect(new RegExp(entry.matcher).test('mcp__github__create_issue')).toBe(false)
+      expect(new RegExp(`^(?:${entry.matcher})$`).test('mcp__github__create_issue')).toBe(false)
+    }
+
+    // (b) Guarded auto run: --mcp-config includes github, but --allowedTools excludes mcp__github (classifier decides) while keeping mcp__aide_agent.
+    let autoMcp: any = null
+    vi.mocked(spawnLines).mockReset().mockImplementation((_cmd, args) => {
+      autoMcp = JSON.parse(readFileSync(args[args.indexOf('--mcp-config') + 1], 'utf8'))
+      return { exit: Promise.resolve(0), wasKilled: () => false, kill: vi.fn() }
+    })
+    await claudeAdapter.run({
+      cwd: '/project',
+      model: 'claude-sonnet-5-5',
+      prompt: 'edit with github',
+      profile: 'agent',
+      readOnly: false,
+      webSearch: false,
+      mcpServers,
+      agentAllowedMcp: ['github'],
+      guard
+    }, () => {}).result
+    const autoArgs = vi.mocked(spawnLines).mock.calls[0][1]
+    expect(autoArgs).toContain('--strict-mcp-config')
+    expect(autoArgs).toContain('auto')
+    expect(Object.keys(autoMcp.mcpServers)).toEqual([PROJECT_TOOLS_SERVER, AGENT_TOOLS_SERVER, 'github'])
+    const autoAllowed = autoArgs[autoArgs.indexOf('--allowedTools') + 1].split(',')
+    expect(autoAllowed).toContain('mcp__aide_agent')
+    expect(autoAllowed).toContain('mcp__aide_project')
+    expect(autoAllowed).not.toContain('mcp__github')
+    expect(autoAllowed).not.toContain('mcp__unlisted')
+  })
+
+  it('injects agent-allowed user MCP servers in Codex agent profile while keeping --disable apps', async () => {
+    vi.spyOn(compatibility, 'requireRuntimeGuardCompatibility').mockImplementation(() => {})
+    const guard = guardSpec()
+    await codexAdapter.run({
+      cwd: '/project',
+      model: 'gpt-6.1-sol',
+      prompt: 'use github',
+      profile: 'agent',
+      readOnly: false,
+      mcpServers: [
+        { name: AGENT_TOOLS_SERVER, transport: 'stdio', command: '/app/Electron', args: ['/app/agentTools.js'], headers: {} },
+        { name: BROWSER_TOOLS_SERVER, transport: 'stdio', command: '/app/Electron', args: ['/app/browserTools.js'], headers: {} },
+        { name: 'github', transport: 'http', url: 'https://gh.example/mcp', headers: { Authorization: 'Bearer GH_SECRET' } },
+        { name: 'unlisted', transport: 'http', url: 'https://other.example/mcp', headers: {} }
+      ],
+      agentAllowedMcp: ['github', BROWSER_TOOLS_SERVER],
+      guard
+    }, () => {}).result
+    const [, args, spawnOpts] = vi.mocked(spawnLines).mock.calls[0]
+    expect(args[args.indexOf('apps') - 1]).toBe('--disable')
+    expect(args.join(' ')).toContain('mcp_servers.github=')
+    expect(args.join(' ')).toContain(`mcp_servers.${AGENT_TOOLS_SERVER}=`)
+    expect(args.join(' ')).not.toContain('mcp_servers.unlisted=')
+    expect(args.join(' ')).not.toContain(BROWSER_TOOLS_SERVER)
+    expect(args.join(' ')).not.toContain('GH_SECRET')
+    expect(Object.values(spawnOpts.env ?? {})).toContain('Bearer GH_SECRET')
+  })
+
   it('rejects root paths in sandboxAllowWrite', async () => {
     vi.spyOn(compatibility, 'requireRuntimeGuardCompatibility').mockImplementation(() => {})
     for (const bad of ['/', '//', '/.', '/tmp/..']) {

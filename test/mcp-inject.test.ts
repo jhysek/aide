@@ -5,11 +5,13 @@ vi.mock('../src/main/agents/process', () => ({ spawnLines: vi.fn() }))
 vi.mock('../src/main/repo', () => ({ getProject: vi.fn(() => ({ settings: {} })) }))
 vi.mock('../src/main/mcp/registry', () => ({ listServers: vi.fn(() => []), getSecret: vi.fn(() => null) }))
 import { spawnLines } from '../src/main/agents/process'
+import { getProject } from '../src/main/repo'
 import { listServers } from '../src/main/mcp/registry'
-import { builtinAgentTools, builtinBrowserTools, builtinProjectTools, resolveMcpForRun } from '../src/main/mcp/inject'
+import { builtinAgentTools, builtinBrowserTools, builtinProjectTools, mcpRunMessage, resolveMcpForRun } from '../src/main/mcp/inject'
 import { codexMcpConfig } from '../src/main/mcp/config'
 import { claudeAdapter } from '../src/main/agents/claudeAdapter'
 import { codexAdapter } from '../src/main/agents/codexAdapter'
+import { filterPermittedMcpServers } from '../src/main/openrouter/mcpClient'
 
 const options = { cwd: '/project', model: 'model', prompt: 'hello', readOnly: true }
 const servers: ResolvedMcp[] = [
@@ -19,11 +21,15 @@ const servers: ResolvedMcp[] = [
 beforeEach(() => {
   vi.mocked(spawnLines).mockReset().mockReturnValue({ exit: Promise.resolve(0), wasKilled: () => false, kill: vi.fn() })
   vi.mocked(listServers).mockReset().mockReturnValue([])
+  vi.mocked(getProject).mockReset().mockReturnValue({ settings: {} } as any)
 })
 describe('MCP agent injection', () => {
   describe('built-in agent tools', () => {
     const agentTools = { file: '/tmp/private/context.json', script: '/app/out/main/agentTools.js', execPath: '/app/Electron' }
-    const user = (name: string) => ({ id: name, name, transport: 'stdio' as const, command: 'node', auth: { kind: 'none' as const }, enabledByDefault: true, allowReadOnlyRoles: true })
+    const user = (name: string, patch: Record<string, unknown> = {}) => ({
+      id: name, name, transport: 'stdio' as const, command: 'node', auth: { kind: 'none' as const },
+      enabledByDefault: true, allowReadOnlyRoles: true, allowAgent: false, ...patch
+    })
 
     it('reserves aide_agent case-insensitively without projectTools or an agent lease', async () => {
       vi.mocked(listServers).mockReturnValue([user('aide_agent'), user('AIDE_AGENT'), user('custom')])
@@ -59,6 +65,60 @@ describe('MCP agent injection', () => {
     it('never injects agent tools for unsupported Gemini', async () => {
       const resolved = await resolveMcpForRun({ projectId: 'p', readOnly: false, provider: 'gemini', agentTools })
       expect(resolved.servers).toEqual([])
+      expect(resolved.agentAllowed).toEqual([])
+    })
+
+    it('includes allowAgent user servers in agent runs, skips non-allowAgent/reserved/overridden/SSE servers, and logs agentAllowed', async () => {
+      vi.mocked(listServers).mockReturnValue([
+        user('github', { allowAgent: true }),
+        user('blocked_user', { allowAgent: false }),
+        user('overridden_off', { allowAgent: true }),
+        user('aide_agent', { allowAgent: true }),
+        user('AIDE_PROJECT', { allowAgent: true }),
+        user('aide_browser', { allowAgent: true }),
+        user('legacy_sse', { transport: 'sse', url: 'https://sse.example/mcp', command: undefined, allowAgent: true })
+      ])
+      vi.mocked(getProject).mockReturnValue({ settings: { mcpOverrides: { overridden_off: false } } } as any)
+
+      const codexRes = await resolveMcpForRun({
+        projectId: 'p', readOnly: false, provider: 'codex', agentTools,
+        projectTools: { file: '/tmp/project.json', script: '/app/out/main/projectTools.js' }
+      })
+      expect(codexRes.servers.map((s) => s.name)).toEqual(['aide_project', 'aide_agent', 'github'])
+      expect(codexRes.agentAllowed).toEqual(['github'])
+      expect(codexRes.skipped).toEqual(expect.arrayContaining([
+        expect.stringContaining('"blocked_user" skipped: Agent runs only allow explicitly supplied built-in MCP servers. Enable "Allow in Agent mode"'),
+        expect.stringContaining('"aide_agent" skipped: the name is reserved'),
+        expect.stringContaining('"AIDE_PROJECT" skipped: the name is reserved'),
+        expect.stringContaining('"aide_browser" skipped: the name is reserved'),
+        expect.stringContaining('"legacy_sse" skipped: Codex requires Streamable HTTP')
+      ]))
+      expect(codexRes.skipped.some((s) => s.includes('overridden_off'))).toBe(false)
+      const msg = mcpRunMessage(codexRes)
+      expect(msg).toContain('MCP servers: aide_project, aide_agent, github.')
+      expect(msg).toContain('Agent-allowed MCP servers: github (tools act without aIDE approval).')
+
+      const orRes = await resolveMcpForRun({ projectId: 'p', readOnly: false, provider: 'openrouter', agent: true })
+      expect(orRes.servers.map((s) => s.name)).toEqual(['github'])
+      expect(orRes.agentAllowed).toEqual(['github'])
+      expect(orRes.skipped).toContainEqual(expect.stringContaining('"legacy_sse" skipped: OpenRouter API requires Streamable HTTP'))
+
+      const claudeRes = await resolveMcpForRun({ projectId: 'p', readOnly: false, provider: 'claude', agent: true })
+      expect(claudeRes.servers.map((s) => s.name)).toEqual(['github', 'legacy_sse'])
+      expect(claudeRes.agentAllowed).toEqual(['github', 'legacy_sse'])
+    })
+
+    it('filters OpenRouter guarded MCP servers to built-ins plus explicitly allowed user names only', () => {
+      const all: ResolvedMcp[] = [
+        { name: 'aide_project', transport: 'stdio', command: 'node', headers: {} },
+        { name: 'aide_agent', transport: 'stdio', command: 'node', headers: {} },
+        { name: 'aide_browser', transport: 'stdio', command: 'node', headers: {} },
+        { name: 'github', transport: 'http', url: 'https://gh.example/mcp', headers: {} },
+        { name: 'other', transport: 'http', url: 'https://other.example/mcp', headers: {} }
+      ]
+      expect(filterPermittedMcpServers(all, false).map((s) => s.name)).toEqual(['aide_project', 'aide_agent', 'aide_browser', 'github', 'other'])
+      expect(filterPermittedMcpServers(all, true).map((s) => s.name)).toEqual(['aide_project', 'aide_agent'])
+      expect(filterPermittedMcpServers(all, true, ['github', 'aide_browser']).map((s) => s.name)).toEqual(['aide_project', 'aide_agent', 'github'])
     })
   })
   it('writes a private Claude config, expands env references and allows read-only MCP tools', async () => {
@@ -111,7 +171,7 @@ describe('MCP agent injection', () => {
   })
   describe('built-in project tools', () => {
     const projectTools = { file: '/tmp/aide-ptools-x/context.json', script: '/app/out/main/projectTools.js', execPath: '/app/Electron' }
-    const user = (name: string, allowReadOnlyRoles: boolean) => ({ id: name, name, transport: 'stdio' as const, command: 'node', args: ['x.js'], auth: { kind: 'none' as const }, enabledByDefault: true, allowReadOnlyRoles })
+    const user = (name: string, allowReadOnlyRoles: boolean) => ({ id: name, name, transport: 'stdio' as const, command: 'node', args: ['x.js'], auth: { kind: 'none' as const }, enabledByDefault: true, allowReadOnlyRoles, allowAgent: false })
     it.each([true, false])('is merged for read-only=%s roles, and a same-name user server is skipped', async (readOnly) => {
       vi.mocked(listServers).mockReturnValue([user('aide_project', true), user('other', true)])
       const resolved = await resolveMcpForRun({ projectId: 'p', readOnly, provider: 'codex', projectTools })
@@ -155,7 +215,7 @@ describe('MCP agent injection', () => {
   describe('built-in browser tools', () => {
     const browserTools = { outputDir: '/tmp/aide-browser-x/output', script: '/app/out/main/browserTools.js', execPath: '/app/Electron' }
     const user = (name: string, allowReadOnlyRoles = false) => ({
-      id: name, name, transport: 'stdio' as const, command: 'node', args: ['x.js'], auth: { kind: 'none' as const }, enabledByDefault: true, allowReadOnlyRoles
+      id: name, name, transport: 'stdio' as const, command: 'node', args: ['x.js'], auth: { kind: 'none' as const }, enabledByDefault: true, allowReadOnlyRoles, allowAgent: false
     })
 
     it('defaults to the Electron binary run as Node with isolated output dir', () => {

@@ -4,7 +4,7 @@ import type { McpAuth, McpServerConfig, McpServerView } from '@shared/mcp'
 import { Button, Input, Label, Select, Textarea } from '@/components/ui'
 
 const api = () => window.aide.mcp
-const newServer = (): McpServerConfig => ({ id: '', name: '', transport: 'http', url: '', auth: { kind: 'oauth' }, enabledByDefault: true, allowReadOnlyRoles: false })
+const newServer = (): McpServerConfig => ({ id: '', name: '', transport: 'http', url: '', auth: { kind: 'oauth' }, enabledByDefault: true, allowReadOnlyRoles: false, allowAgent: false })
 const statusLabel = { ok: 'Connected', needs_login: 'Credentials needed', expired: 'Token expired', 'n/a': 'No authentication' }
 
 export function McpSettingsPanel() {
@@ -110,6 +110,7 @@ export function McpSettingsPanel() {
         </>}
         <label className="flex items-center gap-2"><input type="checkbox" checked={draft.enabledByDefault} onChange={(e) => setDraft({ ...draft, enabledByDefault: e.target.checked })} />Enable for projects by default</label>
         <div><label className="flex items-center gap-2"><input type="checkbox" checked={draft.allowReadOnlyRoles} onChange={(e) => setDraft({ ...draft, allowReadOnlyRoles: e.target.checked })} />Allow chat, orchestrator and reviewer to use this server</label><p className="mt-1 text-xs text-muted">MCP tools can change external services even when the agent cannot edit local files.</p></div>
+        <div><label className="flex items-center gap-2"><input type="checkbox" checked={draft.allowAgent} onChange={(e) => setDraft({ ...draft, allowAgent: e.target.checked })} />Allow in Agent mode</label><p className="mt-1 text-xs text-muted">MCP tools can read and write external services without aIDE approval. Only enable for servers you trust in Agent mode.</p></div>
         <div className="flex gap-2">
           <Button type="submit" variant="primary" disabled={busy}>Save</Button>
           {draft.auth.kind === 'oauth' && <Button type="button" disabled={busy || !draft.name || !draft.url} onClick={() => void save(true)}>Save and log in</Button>}

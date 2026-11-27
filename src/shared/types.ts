@@ -446,6 +446,24 @@ export type ChatApprovalAction =
   | { kind: 'task_discard'; taskId: string }
   | { kind: 'task_remove'; taskId: string }
   | { kind: 'schedule_activate'; scheduleId: string }
+  | {
+      kind: 'mcp_add'
+      name: string
+      transport: 'http' | 'sse' | 'stdio'
+      url?: string
+      command?: string
+      args?: string[]
+      env?: Record<string, string>
+      auth:
+        | { kind: 'none' }
+        | { kind: 'oauth'; clientId?: string; scopes?: string }
+        | { kind: 'bearer' }
+        | { kind: 'header'; headerName: string }
+      enableForProject: boolean
+      allowAgent: boolean
+    }
+  | { kind: 'mcp_enable'; serverId: string; allowAgent: boolean }
+  | { kind: 'mcp_disable'; serverId: string }
 
 export type ChatApprovalStatus =
   | 'pending'

@@ -209,6 +209,7 @@ export interface PreparedContext<TMcp extends { name: string }> {
   snapshot: ProjectToolsContext | null
   mcpServers: TMcp[]
   mcpSkipped: string[]
+  mcpAgentAllowed: string[]
   cleanup: () => void
 }
 
@@ -221,7 +222,7 @@ export async function prepareEffectiveContext<TMcp extends { name: string }>(opt
   wantProjectTools: boolean
   getScript: () => string | null
   createSnapshot: () => Promise<{ snapshot: ProjectToolsContext; file: string; cleanup: () => void }>
-  resolveMcp: (projectTools?: { file: string; script: string }) => Promise<{ servers: TMcp[]; skipped: string[] }>
+  resolveMcp: (projectTools?: { file: string; script: string }) => Promise<{ servers: TMcp[]; skipped: string[]; agentAllowed?: string[] }>
 }): Promise<PreparedContext<TMcp>> {
   const capabilities = adapterCapabilities(opts.provider)
   let snapshot: ProjectToolsContext | null = null
@@ -241,7 +242,7 @@ export async function prepareEffectiveContext<TMcp extends { name: string }>(opt
     }
   }
 
-  let mcp: { servers: TMcp[]; skipped: string[] }
+  let mcp: { servers: TMcp[]; skipped: string[]; agentAllowed?: string[] }
   try {
     mcp = await opts.resolveMcp(toolsHandle && script ? { file: toolsHandle.file, script } : undefined)
   } catch (error) {
@@ -264,6 +265,7 @@ export async function prepareEffectiveContext<TMcp extends { name: string }>(opt
     snapshot,
     mcpServers: mcp.servers,
     mcpSkipped: mcp.skipped,
+    mcpAgentAllowed: mcp.agentAllowed ?? [],
     cleanup: () => toolsHandle?.cleanup()
   }
 }

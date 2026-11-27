@@ -10,7 +10,8 @@ import { watchChatTask } from '../remote/watches'
 import { resolveRepo, assertRepoFile } from '../services/repos'
 import { projectPath } from '../git/paths'
 import { createSchedule, enqueueFollowUp, enqueueTaskFollowUp, listSchedules, pauseSchedule, removeSchedule } from '../chat/schedules'
-import { listApprovals, requestApproval, requestScheduleApproval } from '../chat/approvals'
+import { listApprovals, requestApproval, requestScheduleApproval, validateMcpAction, redactMcpUrl } from '../chat/approvals'
+import { listServerViews } from '../mcp/registry'
 import { inputSchemas, READ_ONLY_TOOLS } from './definitions'
 import { AgentToolError, type AgentToolHandler, type BridgeSession } from './types'
 
@@ -84,6 +85,12 @@ export function createAgentToolActions(deps: AgentActionDependencies): AgentTool
         if (action.kind === 'command') {
           if (isAbsolute(action.cwd)) throw new AgentToolError('forbidden', 'Command cwd must be relative to this project')
           projectPath(repo.getProject(session.projectId).path, action.cwd || '.')
+        }
+        if (action.kind === 'mcp_add' || action.kind === 'mcp_enable' || action.kind === 'mcp_disable') {
+          try { validateMcpAction(session.projectId, action) } catch (error) {
+            const msg = error instanceof Error ? error.message : 'Invalid MCP approval action'
+            throw new AgentToolError(msg === 'MCP server not found.' ? 'not_found' : 'invalid_request', msg)
+          }
         }
       }
     }
@@ -223,6 +230,25 @@ export function createAgentToolActions(deps: AgentActionDependencies): AgentTool
         case 'list_approvals': {
           const a = inputSchemas.list_approvals.parse(input)
           return { approvals: listApprovals(session.projectId).filter((approval) => !a.status || approval.status === a.status).slice(-50) }
+        }
+        case 'list_mcp_servers': {
+          inputSchemas.list_mcp_servers.parse(input)
+          const overrides = repo.getProject(session.projectId).settings.mcpOverrides ?? {}
+          return {
+            servers: listServerViews().map((s) => ({
+              id: s.id,
+              name: s.name,
+              transport: s.transport,
+              ...(s.transport === 'stdio'
+                ? { command: s.command, argCount: s.args?.length ?? 0 }
+                : { url: s.url && redactMcpUrl(s.url) }),
+              authKind: s.auth.kind,
+              ...(s.auth.kind === 'header' ? { headerName: s.auth.headerName } : {}),
+              authStatus: s.authStatus,
+              enabledForProject: overrides[s.id] ?? s.enabledByDefault,
+              allowAgent: s.allowAgent
+            }))
+          }
         }
         case 'notify_user': {
           const a = inputSchemas.notify_user.parse(input)
