@@ -3,7 +3,9 @@ import { existsSync, mkdtempSync, realpathSync, rmSync, statSync, writeFileSync 
 import { tmpdir } from 'node:os'
 import { dirname, isAbsolute, join, relative, sep, win32 } from 'node:path'
 import type { ReviewChangeKind, ReviewContext, ReviewFile, ReviewRange } from '@shared/projectTools'
+import type { Provider } from '@shared/types'
 import { reviewGit, reviewGitToFile, reviewGitUpTo, reviewRange } from '../git/worktrees'
+import { supportsProjectTools } from './runContext'
 
 export const INLINE_DIFF_THRESHOLD = 12_000
 
@@ -235,11 +237,23 @@ export async function nativeReviewPacket(
  * Runtime-verified native review reference readability per provider.
  * Remains false for any runtime until an installed-runtime read-access check confirms support.
  */
-export const NATIVE_REVIEW_VERIFIED: Record<string, boolean> = {
+export const NATIVE_REVIEW_VERIFIED: Record<Provider, boolean> = {
   codex: false,
   claude: false,
   gemini: true,
+  cursor: false,
   openrouter: false
+}
+
+/**
+ * Whether a reviewer on this provider can be given the complete review: inline in the prompt, through
+ * built-in project tools, or as a native review packet.
+ */
+export function canDeliverReview(
+  provider: Provider,
+  { wantProjectTools, inlineFits }: { wantProjectTools: boolean; inlineFits: boolean }
+): boolean {
+  return inlineFits || (wantProjectTools && supportsProjectTools(provider)) || NATIVE_REVIEW_VERIFIED[provider]
 }
 
 /**

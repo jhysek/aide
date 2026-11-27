@@ -135,6 +135,28 @@ export function quotaExhaustedProviders(
   })
 }
 
+/**
+ * Earliest time one of the given quota pools (exhaustion keys) becomes usable again, from fully used cached
+ * windows. A pool is usable once all its full windows have reset. Null when no reset time is known.
+ */
+export function quotaResetAt(
+  usage: Partial<Record<SubscriptionProvider, Pick<ProviderUsage, 'status' | 'fiveHour' | 'weekly' | 'quotaGroups'>>> | null | undefined,
+  keys: readonly string[],
+  now: number
+): number | null {
+  if (!usage) return null
+  const resets = keys.flatMap((key) => {
+    const isAgyClaude = key === AGY_CLAUDE_QUOTA_KEY
+    const u = usage[(isAgyClaude ? 'gemini' : key) as SubscriptionProvider]
+    if (!u || u.status !== 'ok') return []
+    const group = isAgyClaude ? u.quotaGroups?.find((g) => g.id === 'claude') : u
+    const full = [group?.fiveHour, group?.weekly].filter((w): w is UsageWindow => !!w && w.usedPercent >= 100)
+    const times = full.map((w) => w.resetsAt).filter((t): t is number => t !== null && t > now)
+    return times.length && times.length === full.length ? [Math.max(...times)] : []
+  })
+  return resets.length ? Math.min(...resets) : null
+}
+
 /** The analogous model on the next subscription provider, or null for unknown/OpenRouter models. */
 export function fallbackAgent(agent: AgentConfig): AgentConfig | null {
   if (agent.provider === 'openrouter') return null

@@ -433,7 +433,7 @@ describe('review delivery', () => {
     }
   })
 
-  it('delivers and cleans up native review packets on verified gemini when projectTools is off, and fails visibly on unverified claude', async () => {
+  it('delivers and cleans up native review packets on verified gemini when projectTools is off, and never sends them to unverified claude', async () => {
     const dbDir = join(dir, 'db-native')
     initDb(dbDir)
     initAttachments(join(dir, 'att-native'))
@@ -479,7 +479,22 @@ describe('review delivery', () => {
       expect(refExistsDuringRun).toBe(true)
       expect(existsSync(refFileSeen)).toBe(false)
 
-      // Unverified provider (claude) with projectTools off and large diff fails visibly without approving.
+      // Unverified providers with projectTools off are skipped; with every capable reviewer unusable the task fails without approving.
+      vi.mocked(getAdapter).mockImplementation((provider) => ({
+        provider,
+        run(opts) {
+          const props = (opts.jsonSchema as any)?.properties ?? {}
+          if (props.tier) {
+            return { result: Promise.resolve({ exitCode: 0, sessionId: 'o', finalText: '', structured: { tier: 'standard', workerIndex: 0, summary: 'p', instructions: 'big change', images: [], question: '' }, isError: false, cancelled: false }), cancel: vi.fn() }
+          }
+          if (props.verdict) {
+            expect(provider).toBe('gemini')
+            return { result: Promise.resolve({ exitCode: 1, sessionId: null, finalText: '', structured: null, isError: true, cancelled: false, errorMessage: 'usage limit reached' }), cancel: vi.fn() }
+          }
+          for (let i = 0; i < 40; i++) writeFileSync(join(opts.cwd, `gen-${String(i).padStart(2, '0')}.txt`), 'filler line\n'.repeat(400))
+          return { result: Promise.resolve({ exitCode: 0, sessionId: 'w', finalText: 'done', structured: null, isError: false, cancelled: false }), cancel: vi.fn() }
+        }
+      }))
       const claude = { provider: 'claude' as const, model: 'claude-opus-5-5' }
       repo.updateProject(project.id, {
         settings: { ...project.settings, agents: { ...project.settings.agents, orchestrator: claude, reviewer: claude, workers: [{ ...claude, tier: 'standard' }] } }
@@ -488,7 +503,7 @@ describe('review delivery', () => {
       startTask(t2.id)
       for (let i = 0; i < 500 && isRunning(t2.id); i++) await new Promise((r) => setTimeout(r, 20))
       expect(repo.getTask(t2.id).runState).toBe('failed')
-      expect(repo.getTask(t2.id).statusText).toContain('not runtime-verified')
+      expect(repo.getTask(t2.id).statusText).toContain('Reviewers are out of usage')
     } finally {
       getDb().$client.close()
     }

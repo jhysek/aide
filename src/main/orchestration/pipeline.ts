@@ -9,7 +9,7 @@ import { getRepoDescription } from '@shared/repoDescriptions'
 import { isImageAttachment, MAX_ATTACHMENTS_PER_TASK, normalizeAttachmentMimeType, TIERS, WORKSPACE_TARGET, repoScanDepth, type AgentConfig, type AgentEvent, type AgentRole, type AttemptMetrics, type FileAnchor, type ImageRequest, type ModelOption, type NeedsInputKind, type Project, type Provider, type Task, type TaskAttachment, type Tier } from '@shared/types'
 import { isPermissionQuestionText } from '@shared/needsInput'
 import { classifyFallbackFailure, exhaustionKey, failureExhaustionKey, fallbackChain, isExhausted } from '../agents/fallback'
-import { cachedQuotaExhausted } from '../agents/quota'
+import { cachedQuotaExhausted, cachedQuotaResetAt } from '../agents/quota'
 import { resolveWorkers } from '../agents/workers'
 import { canUseOpenRouterModel, openRouterFallbacks } from '../openrouter/catalog'
 import { setting as openRouterSetting } from '../openrouter/settings'
@@ -39,6 +39,7 @@ import { createTestToolsRunDir, type TestToolsRunDir } from '../testTools/runDir
 import { testToolsScript } from '../testTools/script'
 import type { ReviewContext } from '@shared/projectTools'
 import {
+  canDeliverReview,
   captureReviewContext,
   INLINE_DIFF_THRESHOLD,
   NATIVE_REVIEW_VERIFIED,
@@ -107,6 +108,24 @@ import {
 } from './prompts'
 
 class CancelledError extends Error {}
+
+/** The prepared run has no way to read the complete review; raised before the agent is launched. */
+export class ReviewDeliveryUnsupportedError extends Error {
+  /** The run record of the rejected attempt. */
+  runId?: string
+
+  constructor(readonly provider: Provider) {
+    super(`Complete native review references are not runtime-verified for ${provider}. Enable built-in project tools or verify native read access for ${provider}; worker changes were kept.`)
+  }
+}
+
+const NO_CAPABLE_REVIEWER_MESSAGE = 'No available reviewer can read the full review (patch too large to inline and no project tools / verified native read access); worker changes were kept.'
+
+async function reviewersOutOfUsageError(chain: AgentConfig[]): Promise<Error> {
+  const resetsAt = await cachedQuotaResetAt([...new Set(chain.map(exhaustionKey))])
+  const reset = resetsAt === null ? '' : ` (resets ${new Date(resetsAt).toLocaleString()})`
+  return new Error(`Reviewers are out of usage${reset}; worker changes were kept.`)
+}
 
 const MAX_VERIFY_RETRIES = 2
 
@@ -370,16 +389,24 @@ async function runAgent(
   const orReq = { structuredOutput: !!opts.jsonSchema, imageInput: !!opts.images?.length }
   const admitted = memoByProvider((provider) => !!checkRuntimeGuardCompatibility(provider, opts.launchProfile))
   const workers = resolveWorkers(repo.getProject(task.projectId).settings.agents.workers)
-  const chain = fallbackChain(agent, role, (tier) => openRouterFallbacks(tier, orReq), {
+  const guardedChain = fallbackChain(agent, role, (tier) => openRouterFallbacks(tier, orReq), {
     workers,
     canUseOpenRouter: (model) => canUseOpenRouterModel(model, orReq),
     pinned: !!opts.pinnedAgent
   }).filter((candidate) => !task.agentGuard || admitted(candidate.provider))
+  // A review too large to inline only goes to candidates that can retrieve it.
+  const largeReview = role === 'reviewer' && !!opts.reviewContext && !!opts.reviewInline && !opts.reviewInline.inline
+  const deliverable = memoByProvider((provider) => !largeReview || canDeliverReview(provider, { wantProjectTools: opts.wantProjectTools, inlineFits: false }))
+  const chain = guardedChain.filter((candidate) => deliverable(candidate.provider))
   const describe = (a: AgentConfig) => a.provider === 'openrouter' ? `${label(a)} (OpenRouter${a.tier ? `, ${a.tier}` : ''})` : label(a)
   const original = agent
-  if (!chain.length) throw new Error(GUARD_UNAVAILABLE_MESSAGE)
+  if (!guardedChain.length) throw new Error(GUARD_UNAVAILABLE_MESSAGE)
+  if (!chain.length) throw new Error(NO_CAPABLE_REVIEWER_MESSAGE)
   let idx = 0
-  const nextIndex = (from: number) => { let i = from; while (i < chain.length && isExhausted(ctl.exhausted, chain[i])) i++; return i }
+  /** Providers whose prepared run turned out unable to receive the review. */
+  const undeliverable = new Set<Provider>()
+  let hitUsageLimit = false
+  const nextIndex = (from: number) => { let i = from; while (i < chain.length && (isExhausted(ctl.exhausted, chain[i]) || undeliverable.has(chain[i].provider))) i++; return i }
   // Skip providers whose cached usage already shows a full window; if that leaves nothing, run the original anyway.
   const quotaFull = await cachedQuotaExhausted()
   const proactive = quotaFull.filter((p) => !ctl.exhausted.has(p))
@@ -395,13 +422,33 @@ async function runAgent(
       ? isUnguardedProvider(chain[idx].provider)
         ? `${describe(original)} is unavailable — using ${describe(chain[idx])} without a task guard`
         : `Using ${describe(chain[idx])} with a task guard`
-      : chain[0] !== original && chain[idx].provider !== 'openrouter'
-        ? `Subscription available: using ${describe(chain[idx])} instead of ${describe(original)}`
-        : `${label(original)} is out of usage — using ${describe(chain[idx])} instead`
+      : !deliverable(original.provider)
+        ? `${label(original)} can't read the full review — using ${describe(chain[idx])}`
+        : chain[0] !== original && chain[idx].provider !== 'openrouter'
+          ? `Subscription available: using ${describe(chain[idx])} instead of ${describe(original)}`
+          : `${label(original)} is out of usage — using ${describe(chain[idx])} instead`
     agent = switchTo(chain[idx], note)
   }
   for (;;) {
-    const r = await runOnce(ctl, task, role, agent, opts)
+    let r: Awaited<ReturnType<typeof runOnce>>
+    try {
+      r = await runOnce(ctl, task, role, agent, opts)
+    } catch (error) {
+      if (!(error instanceof ReviewDeliveryUnsupportedError)) throw error
+      // Not a usage failure: skip the provider for this review only.
+      undeliverable.add(agent.provider)
+      const n = nextIndex(idx + 1)
+      if (n >= chain.length) {
+        if (hitUsageLimit || chain.some((c) => isExhausted(ctl.exhausted, c))) throw await reviewersOutOfUsageError(chain.filter((c) => !undeliverable.has(c.provider)))
+        throw new Error(NO_CAPABLE_REVIEWER_MESSAGE)
+      }
+      const msg = `${label(agent)} can't read the full review — skipping to ${describe(chain[n])}`
+      if (error.runId) repo.addRunEvent(error.runId, task.id, { type: 'system', text: msg })
+      setStatus(task.id, `${roleTitle(role)} · ${msg}`.slice(0, 160))
+      agent = switchTo(chain[n], msg)
+      idx = n
+      continue
+    }
     if (r.interrupted) return { res: r.res, agent, interrupted: true, resumed: r.resumed }
     const failure = r.res.isError ? classifyFallbackFailure(r.res) : null
     if (!failure) {
@@ -409,8 +456,11 @@ async function runAgent(
       return { ...done, resumed: r.resumed }
     }
     ctl.exhausted.add(failureExhaustionKey(failure, agent))
+    const usageFailure = failure.scope === 'openrouter' || failure.reason === 'hit its usage limit'
+    hitUsageLimit ||= usageFailure
     const n = nextIndex(idx + 1)
     if (n >= chain.length) {
+      if (largeReview && usageFailure) throw await reviewersOutOfUsageError(chain.filter((c) => !undeliverable.has(c.provider)))
       const done = finish(r, role, agent, agent === original ? undefined : original)
       return { ...done, resumed: r.resumed }
     }
@@ -673,9 +723,7 @@ async function runOnce(
       const effectiveInline = effectiveRange === 'fix' && reviewFixInline ? reviewFixInline : reviewInline
       if (effectiveRange === 'fix' && effectiveInline?.inline) {
         if (!useTools && reviewInline && !reviewInline.inline) {
-          if (!NATIVE_REVIEW_VERIFIED[agent.provider]) {
-            throw Error(`Complete native review references are not runtime-verified for ${agent.provider}. Enable built-in project tools or verify native read access for ${agent.provider}; worker changes were kept.`)
-          }
+          if (!NATIVE_REVIEW_VERIFIED[agent.provider]) throw new ReviewDeliveryUnsupportedError(agent.provider)
           reference = await nativeReviewPacket(reviewContext, 'cumulative')
           agentOpts.referenceFiles = [reference.file]
           mode.review = `${effectiveInline.patch}\n\nCumulative patch exceeds inline threshold; full cumulative review packet is at ${reference.file} (read via native file tools if needed).`
@@ -686,9 +734,7 @@ async function runOnce(
         if (useTools) {
           mode.review = `Captured review ${reviewContext.id}: ${fileCount} files in ${effectiveRange} range (${commits.baseCommit}..${commits.headCommit}; cumulative ${reviewContext.cumulative.baseCommit}..${reviewContext.cumulative.headCommit} always available). Call review_changes with kind="manifest" (range="${effectiveRange}") and page until complete, then retrieve every semantic change via kind="patch" using captured fileId values until complete. Generated/lockfiles and binary/mode/rename entries remain discoverable and accessible. Any retrieval failure must fail review visibly, never approve.`
         } else {
-          if (!NATIVE_REVIEW_VERIFIED[agent.provider]) {
-            throw Error(`Complete native review references are not runtime-verified for ${agent.provider}. Enable built-in project tools or verify native read access for ${agent.provider}; worker changes were kept.`)
-          }
+          if (!NATIVE_REVIEW_VERIFIED[agent.provider]) throw new ReviewDeliveryUnsupportedError(agent.provider)
           reference = await nativeReviewPacket(reviewContext, effectiveRange)
           agentOpts.referenceFiles = [reference.file]
           mode.review = `Read the complete private review packet at ${reference.file} using native file tools, paging through to EOF. It contains the captured immutable ranges, full manifest, all textual patches, and nontextual metadata. Fail visibly if unreadable or incomplete.`
@@ -803,6 +849,7 @@ async function runOnce(
     metrics.deliveryConfirmed = false
     // A rejected CLI process must not leave a running phase behind.
     repo.updateRun(run.id, { status: ctl.cancelled || error instanceof CancelledError ? 'cancelled' : 'failed', endedAt: Date.now() })
+    if (error instanceof ReviewDeliveryUnsupportedError) error.runId = run.id
     throw error
   } finally {
     repo.addRunEvent(run.id, task.id, metrics)

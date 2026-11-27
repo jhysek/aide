@@ -1,4 +1,4 @@
-import { quotaExhaustedProviders } from '@shared/fallback'
+import { quotaExhaustedProviders, quotaResetAt } from '@shared/fallback'
 import { getSubscriptionUsage } from '../usage'
 
 /**
@@ -6,15 +6,23 @@ import { getSubscriptionUsage } from '../usage'
  * Never blocks long and never throws: on timeout or error nothing is reported.
  */
 export async function cachedQuotaExhausted(timeoutMs = 1500): Promise<string[]> {
+  return quotaExhaustedProviders(await cachedUsage(timeoutMs), Date.now())
+}
+
+/** Earliest known reset among the given quota pools, or null. Never blocks long and never throws. */
+export async function cachedQuotaResetAt(keys: string[], timeoutMs = 1500): Promise<number | null> {
+  return quotaResetAt(await cachedUsage(timeoutMs), keys, Date.now())
+}
+
+async function cachedUsage(timeoutMs: number) {
   let timer: NodeJS.Timeout | undefined
   try {
-    const usage = await Promise.race([
+    return await Promise.race([
       getSubscriptionUsage(),
       new Promise<null>((resolve) => { timer = setTimeout(() => resolve(null), timeoutMs) })
     ])
-    return quotaExhaustedProviders(usage, Date.now())
   } catch {
-    return []
+    return null
   } finally {
     if (timer) clearTimeout(timer)
   }
