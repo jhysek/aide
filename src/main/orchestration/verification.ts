@@ -1,11 +1,12 @@
 import { spawn } from 'node:child_process'
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { isAbsolute, join, relative, resolve } from 'node:path'
+import { dirname, isAbsolute, join, relative, resolve } from 'node:path'
 import { terminalEnv } from '../env'
 import { git } from '../git/worktrees'
 import { canonicalPath } from '../git/paths'
 import { projectShellCommand } from '../chat/shell'
+import { startVerifySandboxBroker, type VerifySandboxBroker } from './verifySandboxBroker'
 import { withProjectRuby, type ResolvedRuby } from '../toolchain/ruby'
 import { clipExcerpt, summarizeFailure } from '../testTools/runner'
 
@@ -67,31 +68,7 @@ export async function prepareVerifyDependencies(worktree: string, repoPath: stri
     try { await git(worktree, ['check-ignore', '-q', 'node_modules/']) } catch { return false }
     if (!opts.sandboxed) rmSync(target, { recursive: true, force: true })
   }
-  if (opts.sandboxed) {
-    const createdLinks: string[] = []
-    if (!existing) mkdirSync(target)
-    try {
-      await git(worktree, ['check-ignore', '-q', 'node_modules'])
-      for (const name of readdirSync(source)) {
-        if (!DEPENDENCY_CACHE_DIRS.has(name) && !lstatSync(join(target, name), { throwIfNoEntry: false })) {
-          symlinkSync(join(source, name), join(target, name))
-          createdLinks.push(join(target, name))
-        }
-      }
-      writeFileSync(join(target, LINKED_DEPENDENCIES_MARKER), '')
-      return true
-    } catch {
-      if (!existing) {
-        rmSync(target, { recursive: true, force: true })
-      } else {
-        for (const link of createdLinks) {
-          try { unlinkSync(link) } catch { /* best effort */ }
-        }
-        try { unlinkSync(join(target, LINKED_DEPENDENCIES_MARKER)) } catch { /* best effort */ }
-      }
-      return false
-    }
-  }
+  if (opts.sandboxed) return linkSandboxDependencies(worktree, source, !!existing)
   try {
     await git(worktree, ['check-ignore', '-q', 'node_modules/'])
     symlinkSync(join(repoPath, 'node_modules'), target, 'dir')
@@ -105,6 +82,64 @@ export async function prepareVerifyDependencies(worktree: string, repoPath: stri
     return false
   }
   return true
+}
+
+async function linkSandboxDependencies(worktree: string, source: string, existing: boolean): Promise<boolean> {
+  const target = join(worktree, 'node_modules')
+  const createdLinks: string[] = []
+  if (!existing) mkdirSync(target)
+  try {
+    await git(worktree, ['check-ignore', '-q', 'node_modules'])
+    for (const name of readdirSync(source)) {
+      if (!DEPENDENCY_CACHE_DIRS.has(name) && !lstatSync(join(target, name), { throwIfNoEntry: false })) {
+        symlinkSync(join(source, name), join(target, name))
+        createdLinks.push(join(target, name))
+      }
+    }
+    writeFileSync(join(target, LINKED_DEPENDENCIES_MARKER), '')
+    return true
+  } catch {
+    if (!existing) {
+      rmSync(target, { recursive: true, force: true })
+    } else {
+      for (const link of createdLinks) {
+        try { unlinkSync(link) } catch { /* best effort */ }
+      }
+      try { unlinkSync(join(target, LINKED_DEPENDENCIES_MARKER)) } catch { /* best effort */ }
+    }
+    return false
+  }
+}
+
+/** Give nested/direct sandboxed runs local caches even when an outer gate shares all dependencies. */
+export async function localizeSandboxDependencies(worktree: string): Promise<(() => void) | undefined> {
+  if (!existsSync(join(worktree, 'package.json'))) return
+  const target = join(worktree, 'node_modules')
+  const existing = lstatSync(target, { throwIfNoEntry: false })
+  if (existing && !existing.isSymbolicLink()) return
+  const originalLink = existing ? readlinkSync(target) : undefined
+  let source = target
+  if (!existing) {
+    // Match Node's ancestor lookup when dependencies are installed only in the main checkout.
+    for (let parent = dirname(worktree); ; parent = dirname(parent)) {
+      source = join(parent, 'node_modules')
+      if (existsSync(source) || parent === dirname(parent)) break
+    }
+  }
+  if (!existsSync(source)) return
+  source = canonicalPath(source)
+  if (originalLink !== undefined) unlinkSync(target)
+  let prepared = false
+  try {
+    prepared = await linkSandboxDependencies(worktree, source, false)
+  } finally {
+    if (!prepared && originalLink !== undefined) symlinkSync(originalLink, target, 'dir')
+  }
+  if (!prepared) return
+  return () => {
+    removeVerifyDependencies(worktree)
+    if (originalLink !== undefined) symlinkSync(originalLink, target, 'dir')
+  }
 }
 
 /** Removes only dependencies created by prepareVerifyDependencies (rm never follows the entry links). */
@@ -297,7 +332,7 @@ export async function runVerifyCommands(opts: {
   onToolchain?: (info: { ruby?: ResolvedRuby; note?: string }) => void
   /** Override only for runner tests. */
   timeoutMs?: number
-  /** Guarded tasks may write only their worktree/temp scratch; loopback is allowed for local test servers while external network stays denied. */
+  /** Guarded tasks write only their worktree/temp, with loopback test servers and brokered nested sandboxes; external network stays denied. */
   sandboxRoot?: string
 }): Promise<VerifyCommandResult[]> {
   const cleanup = await hygieneSnapshot(opts.cwd)
@@ -308,11 +343,27 @@ export async function runVerifyCommands(opts: {
   // Sandboxed checks get a private TMPDIR: the shared tmpdir's aide-* entries stay aIDE-private,
   // but test fixtures may use any name inside this per-run directory.
   let scratchDir: string | undefined
+  // Nested sandbox-exec for sandboxed checks (see verifySandboxBroker.ts); absent without sandboxRoot.
+  let broker: VerifySandboxBroker | undefined
+  let restoreDependencies: (() => void) | undefined
   try {
     if (opts.sandboxRoot) {
+      restoreDependencies = await localizeSandboxDependencies(canonicalPath(opts.sandboxRoot))
       scratchDir = mkdtempSync(join(tmpdir(), 'aide-verify-tmp-'))
       chmodSync(scratchDir, 0o700)
+      // Sandboxed checks get loopback network; no aIDE secret may ride along (see shell.ts loopbackRules).
       toolchain.env = { ...toolchain.env, TMPDIR: scratchDir } as typeof toolchain.env
+      delete (toolchain.env as Record<string, string | undefined>).AIDE_OPENROUTER_GATEWAY_TOKEN
+      delete (toolchain.env as Record<string, string | undefined>).AIDE_DEBUG_PORT
+      if (process.platform === 'darwin') {
+        try {
+          broker = await startVerifySandboxBroker({ root: opts.sandboxRoot, scratchDir })
+          toolchain.env = broker.env(toolchain.env)
+        } catch (error) {
+          // Fail closed: without the broker a nested sandbox-exec simply hits the real binary (exit 71).
+          console.warn(`Nested sandbox-exec is unavailable in this verification run: ${(error as Error).message}`)
+        }
+      }
     }
     for (const spec of opts.commands) {
       opts.signal?.throwIfAborted()
@@ -322,7 +373,7 @@ export async function runVerifyCommands(opts: {
         continue
       }
       const started = Date.now()
-      const launch = opts.sandboxRoot ? projectShellCommand(opts.sandboxRoot, opts.cwd, spec.command, scratchDir, { allowLoopback: true })
+      const launch = opts.sandboxRoot ? projectShellCommand(opts.sandboxRoot, opts.cwd, spec.command, { scratchDir, loopback: true, brokerSocket: broker?.socketPath })
         : { cwd: opts.cwd, executable: process.env.SHELL || '/bin/zsh', args: ['-c', spec.command] }
       const result = await new Promise<VerifyCommandResult>((resolve) => {
         const child = spawn(launch.executable, launch.args, {
@@ -338,6 +389,8 @@ export async function runVerifyCommands(opts: {
           if (child.pid) {
             try { process.kill(-child.pid, 'SIGKILL') } catch { child.kill('SIGKILL') }
           }
+          // Brokered nested sandboxes run outside this process group.
+          broker?.terminate()
         }
         const timeout = setTimeout(() => { timedOut = true; kill() }, opts.timeoutMs ?? 10 * 60 * 1000)
         opts.signal?.addEventListener('abort', kill, { once: true })
@@ -346,6 +399,8 @@ export async function runVerifyCommands(opts: {
         child.on('close', (exitCode, signal) => {
           clearTimeout(timeout)
           opts.signal?.removeEventListener('abort', kill)
+          // Ensure no brokered child spawned by this command outlives it into the next command.
+          broker?.terminate()
           const status = timedOut ? 'timeout' : exitCode === 127 || (spawnError as NodeJS.ErrnoException)?.code === 'ENOENT'
             ? 'skipped' : exitCode === 0 && !spawnError && !signal ? 'passed' : 'failed'
           const excerpt = summarizeFailure(output.toString('utf8') || spawnError?.message || '')
@@ -359,6 +414,13 @@ export async function runVerifyCommands(opts: {
     }
     return results
   } finally {
+    await broker?.close()
+    try {
+      restoreDependencies?.()
+    } catch (error) {
+      // Checks may replace node_modules or remove its ownership marker; preserve their entry.
+      console.warn(`Could not restore verification dependencies: ${(error as Error).message}`)
+    }
     if (scratchDir) rmSync(scratchDir, { recursive: true, force: true })
     await cleanup?.()
   }

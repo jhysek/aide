@@ -105,7 +105,7 @@ interface Fixture {
 
 /** remote main = C0, main checkout = C1 (unpublished), worker branch aide/w1 = C2 (child of C1). */
 function makeFixture(): Fixture {
-  const root = realpathSync(mkdtempSync('/tmp/aide-or-guard-'))
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'aide-or-guard-')))
   fixtures.push(root)
   const project = join(root, 'project')
   const remote = join(root, 'remote.git')
@@ -264,7 +264,7 @@ afterEach(async () => {
 afterAll(async () => {
   await Promise.all(servers.map((s) => new Promise<void>((done) => s.close(() => done()))))
   for (const root of fixtures) {
-    if (root.startsWith(join(realpathSync('/tmp'), 'aide-or-guard-'))) {
+    if (root.startsWith(join(realpathSync(tmpdir()), 'aide-or-guard-'))) {
       rmSync(root, { recursive: true, force: true })
     }
   }

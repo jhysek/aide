@@ -27,6 +27,29 @@ OpenRouter profiles `agent`, `worker`, and `read-only` at built-in runtime versi
 are verified by real execution in `test/openrouter-guard-sandbox.test.ts` and are
 admitted only when macOS `sandbox-exec` is available (failing closed otherwise).
 
+## Built-in task verification sandbox
+
+Guarded task checks run with worktree/temp writes and loopback TCP/UDP access, so tests can
+bind `127.0.0.1` and `::1`. Non-loopback outbound traffic remains denied. Unix sockets are
+limited to the run's private scratch directory and its sandbox broker. Approved chat
+commands retain their existing offline profile. The gate removes the OpenRouter gateway
+credential and denies the app's configured remote debugging port. Seatbelt's inbound
+address filter does not prevent wildcard/LAN listeners; tests should bind loopback explicitly.
+
+macOS refuses to apply another sandbox from inside this profile. A per-run authenticated
+broker therefore executes nested `sandbox-exec` requests with both the requested restrictions
+and the gate's limits. A Node preload intercepts absolute-path child-process calls, and a
+PATH shim handles shell calls. Shell/non-Node calls to the absolute binary still fail closed.
+Only declarative profiles (`-p`/`-f`, with `-D` parameters) are supported; Scheme definitions,
+imports and named profiles are rejected. Brokered children lose this broker's credentials
+so they cannot replace their requested restrictions. Process groups are killed on exit,
+disconnect, timeout, abort and gate completion.
+
+`test/verify-gate-sandbox.test.ts` exercises real loopback and sandbox behavior, including
+running the existing sandbox suites inside the gate and requiring zero skipped tests.
+Run it from an unsandboxed macOS process; an unrelated outer sandbox cannot be relaxed by
+the application. Test fixtures use the gate's private `TMPDIR` rather than shared `aide-*` paths.
+
 ## Tested CLI / runtime versions and allowed combinations
 
 | Runtime / CLI | Actual version / probe | Admission |

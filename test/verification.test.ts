@@ -1,12 +1,12 @@
 import { execFileSync } from 'node:child_process'
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { delimiter, join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { getVerifyCommands } from '../src/shared/deployCommands'
 import { ORCHESTRATOR_SCHEMA, dispatchSchema, parseDispatch, parseVerificationCommands, repoTaskDescription, reviewerFixPrompt, reviewerPrompt, verificationFailurePrompt } from '../src/main/orchestration/prompts'
 import { parsePlan } from '../src/main/orchestration/pipeline'
-import { detectDefaultVerifyCommands, prepareVerifyDependencies, removeVerifyDependencies, runVerifyCommands, summarizeFailure, type VerifyCommandResult } from '../src/main/orchestration/verification'
+import { detectDefaultVerifyCommands, localizeSandboxDependencies, prepareVerifyDependencies, removeVerifyDependencies, runVerifyCommands, summarizeFailure, type VerifyCommandResult } from '../src/main/orchestration/verification'
 import { clearRubyCache, type ResolvedRuby } from '../src/main/toolchain/ruby'
 import type { Task } from '../src/shared/types'
 
@@ -309,6 +309,59 @@ describe('stack detection', () => {
     expect(lstatSync(nm).isSymbolicLink()).toBe(true)
     removeVerifyDependencies(dir)
     expect(existsSync(nm)).toBe(false)
+  })
+
+  it('temporarily localizes caches behind a whole-directory dependency link and restores that link', async () => {
+    initRepo()
+    file('package.json', '{}')
+    file('.gitignore', 'node_modules\nmain\n')
+    const source = join(dir, 'main/node_modules')
+    mkdirSync(join(source, 'pkg'), { recursive: true })
+    mkdirSync(join(source, '.vite-temp'))
+    writeFileSync(join(source, 'pkg/index.js'), 'original')
+    symlinkSync('main/node_modules', join(dir, 'node_modules'), 'dir')
+    const restore = await localizeSandboxDependencies(dir)
+    expect(restore).toBeTypeOf('function')
+    try {
+      expect(lstatSync(join(dir, 'node_modules')).isSymbolicLink()).toBe(false)
+      expect(lstatSync(join(dir, 'node_modules/pkg')).isSymbolicLink()).toBe(true)
+      mkdirSync(join(dir, 'node_modules/.vite-temp'))
+      writeFileSync(join(dir, 'node_modules/.vite-temp/config.mjs'), 'compiled config')
+      expect(existsSync(join(source, '.vite-temp/config.mjs'))).toBe(false)
+      expect(readFileSync(join(dir, 'node_modules/pkg/index.js'), 'utf8')).toBe('original')
+    } finally { restore?.() }
+    expect(readlinkSync(join(dir, 'node_modules'))).toBe('main/node_modules')
+    expect(readFileSync(join(source, 'pkg/index.js'), 'utf8')).toBe('original')
+  })
+
+  it('localizes inherited ancestor dependencies and removes only the temporary layout', async () => {
+    initRepo()
+    file('.gitignore', 'node_modules\n')
+    mkdirSync(join(dir, 'node_modules/pkg'), { recursive: true })
+    writeFileSync(join(dir, 'node_modules/pkg/index.js'), 'original')
+    const nested = join(dir, 'nested')
+    mkdirSync(nested)
+    writeFileSync(join(nested, 'package.json'), '{}')
+    const restore = await localizeSandboxDependencies(nested)
+    expect(restore).toBeTypeOf('function')
+    try {
+      expect(lstatSync(join(nested, 'node_modules')).isDirectory()).toBe(true)
+      mkdirSync(join(nested, 'node_modules/.vite-temp'))
+      writeFileSync(join(nested, 'node_modules/.vite-temp/config.mjs'), 'compiled config')
+      expect(existsSync(join(dir, 'node_modules/.vite-temp'))).toBe(false)
+      expect(readFileSync(join(nested, 'node_modules/pkg/index.js'), 'utf8')).toBe('original')
+    } finally { restore?.() }
+    expect(existsSync(join(nested, 'node_modules'))).toBe(false)
+    expect(readFileSync(join(dir, 'node_modules/pkg/index.js'), 'utf8')).toBe('original')
+  })
+
+  it('preserves the original dependency link when a local layout would not be ignored', async () => {
+    initRepo()
+    file('package.json', '{}')
+    mkdirSync(join(dir, 'main/node_modules'), { recursive: true })
+    symlinkSync('main/node_modules', join(dir, 'node_modules'), 'dir')
+    expect(await localizeSandboxDependencies(dir)).toBeUndefined()
+    expect(readlinkSync(join(dir, 'node_modules'))).toBe('main/node_modules')
   })
 })
 
