@@ -99,8 +99,8 @@ export function representativePrompts() {
 }
 
 function boilerplateChars(kind: 'orchestrator' | 'worker' | 'reviewer' | 'dispatcher' | 'planner', text: string): number {
-  // Compare the original boilerplate budget independently of the new required verification contract.
-  const comparable = text.replace(/\nverificationCommands: [^\n]*/g, '')
+  // Compare the original boilerplate budget independently of the later verification and worker task-creation contracts.
+  const comparable = text.replace(/\n(?:verificationCommands: |You may create new aIDE tasks )[^\n]*/g, '')
   const normalized = kind === 'planner'
     ? comparable.replace(/\nCreating tasks:[\s\S]*?(?=\nIf blocked on a user decision)/, '')
     : comparable

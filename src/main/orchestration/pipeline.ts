@@ -100,6 +100,7 @@ import {
   repoTaskDescription,
   workerPrompt,
   type DispatchPlan,
+  type TaskRequest,
   type RepoContext,
   type RepoDescription,
   type PromptMode,
@@ -128,6 +129,7 @@ async function reviewersOutOfUsageError(chain: AgentConfig[]): Promise<Error> {
 }
 
 const MAX_VERIFY_RETRIES = 2
+const MAX_WORKER_CREATED_TASKS = 20
 
 interface Control {
   cancelled: boolean
@@ -1290,6 +1292,8 @@ async function runPipeline(ctl: Control, taskId: string, opts: StartOptions): Pr
     let workerIsVerificationRetry = false
     let workerReport = ''
     let noChecksReported = false
+    // Later fix, verification and steering turns may repeat a block; each title is created once per run.
+    const createdTitles = new Set<string>()
     const findingsHistory: string[][] = []
     for (;;) {
       if (!isWorkspace) await assertWorktree(repoPath, cwd, task.branch)
@@ -1343,13 +1347,18 @@ async function runPipeline(ctl: Control, taskId: string, opts: StartOptions): Pr
         return
       }
 
+      const requests = extractTaskRequests(res.finalText)
+      await createWorkerTasks(ctl, task, project, requests, createdTitles)
+      const report = requests.markdown
+
       workerReport = isVerificationRetry
-        ? [workerReport, `Verification retry ${verifyRetries}:\n${res.finalText}`].filter(Boolean).join('\n\n')
-        : res.finalText
+        ? [workerReport, `Verification retry ${verifyRetries}:\n${report}`].filter(Boolean).join('\n\n')
+        : report
 
       const captured = isWorkspace ? undefined : await captureReviewContext(repoPath, cwd, previousReview, findings)
       if (captured && !captured.files.length) {
-        finishWaiting(taskId, 'Worker finished without changing any files.')
+        const count = createdTitles.size
+        finishWaiting(taskId, count ? `Worker finished without changing any files · Created ${count} task${count === 1 ? '' : 's'}` : 'Worker finished without changing any files.')
         return
       }
       let verificationResults: VerifyCommandResult[] = []
@@ -1421,7 +1430,7 @@ async function runPipeline(ctl: Control, taskId: string, opts: StartOptions): Pr
         }
         return
       }
-      const changedFiles = isWorkspace ? workspaceChangedFiles(res.finalText, project.path, repoCtx?.others ?? []) : undefined
+      const changedFiles = isWorkspace ? workspaceChangedFiles(report, project.path, repoCtx?.others ?? []) : undefined
       const reviewerAgent = reviewerFor(agents.reviewer, worker, workers, project.settings.crossFamilyReview !== false)
       if (reviewerAgent !== agents.reviewer) {
         repo.addRunEvent(repo.listRuns(taskId).at(-1)!.id, taskId, {
@@ -1597,6 +1606,68 @@ async function runPipeline(ctl: Control, taskId: string, opts: StartOptions): Pr
   }
 }
 
+/**
+ * Creates Backlog implementation tasks requested by an agent's <create_tasks> block; they are never started.
+ * A request with a tier and a known repo is preplanned. `defaultRepo` applies when the requested repo is
+ * missing or invalid. `bindRepo` also stores the resolved repo on the task, so it survives without a
+ * dispatch plan; planner tasks leave it unset.
+ */
+export async function createChildTasks(
+  task: Task,
+  project: Project,
+  requests: TaskRequest[],
+  opts: { repos: string[]; isGitRepo: boolean; defaultRepo: string | null; bindRepo?: boolean; ensureActive?: () => void }
+): Promise<Task[]> {
+  const targets = await taskTargets(project.path, { hidden: project.settings.hiddenRepos ?? [], depth: repoScanDepth(project.settings) })
+  opts.ensureActive?.()
+  return repo.createTasks(requests.map((t) => {
+    const target = targets.kind === 'single' ? targets.repo
+      : t.repo && (opts.repos.includes(t.repo) || (t.repo === WORKSPACE_TARGET && !opts.isGitRepo)) ? t.repo : opts.defaultRepo
+    const dispatchPlan: DispatchPlan | null = t.tier && target ? {
+      summary: t.title,
+      question: '',
+      assignments: [{ repo: target, newRepo: false, title: t.title, tier: t.tier, workerIndex: -1, review: t.review !== false, executor: 'worker', summary: t.title, instructions: '', acceptanceCriteria: [], verificationCommands: [], targetFiles: [], referenceFiles: [], images: [] }]
+    } : null
+    return { title: t.title, description: t.description, projectId: task.projectId, mode: 'implement' as const, parentId: task.id, dispatchPlan, ...(opts.bindRepo ? { repo: target } : {}) }
+  }))
+}
+
+function createdTaskList(created: Task[]): string {
+  return created.map((t) => {
+    const a = t.dispatchPlan?.assignments[0]
+    return `- ${t.title}${a ? ` (${a.repo} · ${a.tier}, preplanned)` : ''}`
+  }).join('\n')
+}
+
+/** Creates the follow-up tasks a worker turn asked for, skipping titles already created in this run. */
+async function createWorkerTasks(
+  ctl: Control,
+  task: Task,
+  project: Project,
+  requests: ReturnType<typeof extractTaskRequests>,
+  createdTitles: Set<string>
+): Promise<void> {
+  if (!requests.tasks && !requests.error) return
+  const log = (text: string) => repo.addRunEvent(repo.listRuns(task.id).at(-1)!.id, task.id, { type: 'system', text })
+  if (!requests.tasks) {
+    log(`Task request ignored: ${requests.error}. No tasks were created.`)
+    return
+  }
+  const fresh = [...new Map(requests.tasks.filter((t) => !createdTitles.has(t.title)).map((t) => [t.title, t])).values()]
+  const accepted = fresh.slice(0, MAX_WORKER_CREATED_TASKS - createdTitles.size)
+  const ignored = fresh.slice(accepted.length)
+  if (accepted.length) {
+    const ctx = await loadProjectContext(project.path, { withRepos: true, scanDepth: repoScanDepth(project.settings) })
+    const repos = (ctx.repos ?? []).filter((path) => !(project.settings.hiddenRepos ?? []).includes(path))
+    const created = await createChildTasks(task, project, accepted, { repos, isGitRepo: ctx.isGitRepo, defaultRepo: task.repo, bindRepo: true, ensureActive: () => { if (ctl.cancelled) throw new CancelledError() } })
+    for (const t of accepted) createdTitles.add(t.title)
+    log(`Worker created ${created.length} task${created.length === 1 ? '' : 's'}:\n${createdTaskList(created)}`)
+  }
+  if (ignored.length) {
+    log(`Task request ignored: a run can create at most ${MAX_WORKER_CREATED_TASKS} tasks. Not created:\n${ignored.map((t) => `- ${t.title}`).join('\n')}`)
+  }
+}
+
 /** Planning stays in the project folder and never enters the implementation pipeline. */
 async function runPlanPipeline(
   ctl: Control,
@@ -1677,21 +1748,8 @@ async function runPlanPipeline(
       if (!verdict.allow) throw new Error(verdict.reason)
     } : undefined)
     if (ctl.cancelled) throw new CancelledError()
-    const targets = requests.tasks?.length
-      ? await taskTargets(project.path, { hidden: project.settings.hiddenRepos ?? [], depth: repoScanDepth(project.settings) })
-      : null
-    if (ctl.cancelled) throw new CancelledError()
     const created = requests.tasks?.length
-      ? repo.createTasks(requests.tasks.map((t) => {
-        const target = targets?.kind === 'single' ? targets.repo
-          : t.repo && (repos.includes(t.repo) || (t.repo === WORKSPACE_TARGET && !ctx.isGitRepo)) ? t.repo : null
-        const dispatchPlan: DispatchPlan | null = t.tier && target ? {
-          summary: t.title,
-          question: '',
-          assignments: [{ repo: target, newRepo: false, title: t.title, tier: t.tier, workerIndex: -1, review: t.review !== false, executor: 'worker', summary: t.title, instructions: '', acceptanceCriteria: [], verificationCommands: [], targetFiles: [], referenceFiles: [], images: [] }]
-        } : null
-        return { title: t.title, description: t.description, projectId: task.projectId, mode: 'implement' as const, parentId: task.id, dispatchPlan }
-      }))
+      ? await createChildTasks(task, project, requests.tasks, { repos, isGitRepo: ctx.isGitRepo, defaultRepo: null, ensureActive: () => { if (ctl.cancelled) throw new CancelledError() } })
       : []
     if (created.length) {
       for (const c of created) {
@@ -1703,10 +1761,7 @@ async function runPlanPipeline(
     repo.updateTask(task.id, { documentPath, column: 'done', runState: 'idle', statusText: text })
     const runId = repo.listRuns(task.id).at(-1)!.id
     repo.addRunEvent(runId, task.id, { type: 'system', text })
-    if (created.length) repo.addRunEvent(runId, task.id, { type: 'system', text: `Created tasks:\n${created.map((t) => {
-      const a = t.dispatchPlan?.assignments[0]
-      return `- ${t.title}${a ? ` (${a.repo} · ${a.tier}, preplanned)` : ''}`
-    }).join('\n')}` })
+    if (created.length) repo.addRunEvent(runId, task.id, { type: 'system', text: `Created tasks:\n${createdTaskList(created)}` })
     if (requests.error) repo.addRunEvent(runId, task.id, { type: 'system', text: `Task request ignored: ${requests.error}. No tasks were created.` })
     return
   }

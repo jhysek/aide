@@ -209,10 +209,13 @@ export function extractQuestion(text: string): string | null {
 
 export const CREATE_TASKS_TAG = 'create_tasks'
 
+const WORKER_CREATE_TASKS =
+  `You may create new aIDE tasks only when the task explicitly asks for it, or for necessary follow-up work you discover outside this task's scope; never for this task's own work. To do so, end your reply with <${CREATE_TASKS_TAG}>[{"title": "…", "description": "…", "repo": "path (optional)", "tier": "trivial|light|standard|hard (optional)", "review": true}]</${CREATE_TASKS_TAG}> (a JSON array of at most 20 tasks; repo defaults to the current repo). Each description must be implementation-complete for an agent that has not seen this conversation. aIDE validates the block and creates the tasks in Backlog, so never claim they already exist.`
+
 export interface TaskRequest { title: string; description: string; repo?: string; tier?: Tier; review?: boolean }
 
 /**
- * Splits an optional trailing <create_tasks>[…]</create_tasks> block from a plan reply. The last block is
+ * Splits an optional trailing <create_tasks>[…]</create_tasks> block from a planner or worker reply. The last block is
  * parsed; every block is removed from the Markdown. Invalid blocks yield tasks: null plus an error.
  */
 export function extractTaskRequests(text: string): { markdown: string; tasks: TaskRequest[] | null; error?: string } {
@@ -489,6 +492,7 @@ ${repoBlock(repoCtx)}
 ${taskBlock(task, feedback)}${descriptionFor(repoDescription, mode)}${followup(feedback, feedbackImages, feedbackDocuments)}
 ${planBlock(plan, true)}${contextGuidance(mode)}
 ${WORKER_ASK}
+${WORKER_CREATE_TASKS}
 Reply with concise evidence of changes and verification.`
 }
 
@@ -581,6 +585,7 @@ export function humanFeedbackPrompt(
 ${comment}${urlNote}${atts}
 ${planBlock(plan)}
 ${WORKER_ASK}
+${WORKER_CREATE_TASKS}
 Apply the follow-up and reply with concise evidence of changes and verification.`
   }
 
@@ -593,6 +598,7 @@ ${repoBlock(repoCtx)}${notes.length ? `\n${notes.join('\n')}\n` : ''}
 ${comment}${attachmentsBlock(partitioned.images, docs, FOLLOWUP_IMAGES_LABEL, FOLLOWUP_DOCUMENTS_LABEL)}
 ${planBlock(plan)}${contextGuidance(mode)}
 ${WORKER_ASK}
+${WORKER_CREATE_TASKS}
 Apply the follow-up and reply with concise evidence of changes and verification.`
 }
 
