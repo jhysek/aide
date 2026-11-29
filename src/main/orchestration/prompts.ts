@@ -128,7 +128,7 @@ const ANCHOR_PLANNING = 'targetFiles: real paths to edit/create + change; refere
 
 const CRITERIA_PLANNING = 'acceptanceCriteria: 2-8 checkable items (behavior, edge cases, tests) the reviewer verifies; [] if trivial.'
 
-const VERIFICATION_PLANNING = 'verificationCommands: 0-4 fast shell commands run by aIDE in the repo root after the worker (typecheck/build/targeted tests; exit 0 = pass); [] to rely on project defaults.'
+const VERIFICATION_PLANNING = 'verificationCommands: 0-4 fast shell commands, only checks the project defaults miss (build, lint, separate test script; exit 0 = pass), usually []. aIDE always runs the defaults after each worker turn (settings commands, else typecheck + full test script): never repeat typecheck, the full suite or subsets.'
 
 const IMAGE_PLANNING =
   'Images: image generator runs first. List needed PNG/JPG/WebP bitmaps in "images" (worktree-relative path + subject, style, size/aspect, transparency prompt); [] if none, no SVG/code graphics. Workspace paths stay outside repos.'
@@ -489,11 +489,15 @@ export function workerPrompt(
   repoCtx?: RepoContext | null,
   repoDescription?: RepoDescription | null,
   mode?: PromptMode,
-  feedbackDocuments?: string[]
+  feedbackDocuments?: string[],
+  gate?: boolean
 ): string {
+  const verify = gate
+    ? 'Implement and verify with targeted checks only (related tests; typecheck if types changed): aIDE runs the project checks (typecheck + full tests) after your turn and returns failures, so do not rerun the full suite to confirm.'
+    : 'Implement and verify.'
   const intro = repoCtx?.repo === WORKSPACE_TARGET
     ? 'Role: workspace coding agent. Edit files in place without git; changes are reviewed directly.'
-    : 'Role: coding agent in a dedicated git worktree. Implement and verify. Never commit, switch branches, push, or create .git; aIDE commits and reviews.'
+    : `Role: coding agent in a dedicated git worktree. ${verify} Never commit, switch branches, push, or create .git; aIDE commits and reviews.`
   return `${intro}
 ${repoBlock(repoCtx)}
 ${taskBlock(task, feedback)}${descriptionFor(repoDescription, mode)}${followup(feedback, feedbackImages, feedbackDocuments)}
@@ -657,7 +661,7 @@ function harnessVerification(commands: ReviewerVerification[] = []): string {
 export function verificationFailurePrompt(results: VerifyCommandResult[], images?: string[], documents?: string[]): string {
   const partitioned = partitionAttachmentPaths(images ?? [])
   const docs = [...new Set([...partitioned.documents, ...(documents ?? [])])]
-  return `aIDE ran these checks in the worktree and they failed. Fix the root cause in the code (do not weaken, skip or delete tests/checks unless the task requires it), rerun the failing command yourself, then reply briefly. aIDE commits automatically.
+  return `aIDE ran these checks in the worktree and they failed. Fix the root cause in the code (do not weaken, skip or delete tests/checks unless the task requires it), rerun only the failing tests/command to confirm the fix (aIDE reruns all checks afterwards), then reply briefly. aIDE commits automatically.
 
 <verification_failures>
 ${results.map((r) => `Command: ${r.command} (${r.status === 'timeout' ? 'timeout' : `exit ${r.exitCode}`})\n${r.summary}\n${r.output}`).join('\n\n')}

@@ -325,6 +325,60 @@ describe('deterministic verification before review', () => {
     expect(done.runState).toBe('waiting')
     expect(readFileSync(join(done.worktreePath!, 'node_modules', 'worker-owned'), 'utf8')).toBe('local dependencies')
   }, 15_000)
+  const verificationEvents = (taskId: string) => repo.listRuns(taskId).flatMap((r) => repo.listRunEvents(r.id))
+    .flatMap(({ event: e }) => e.type === 'system' && e.text.startsWith('Verification') ? [e.text] : [])
+  it('runs each project check once when the plan repeats it, applying the cap after dedupe', async () => {
+    writeFileSync(join(main, 'package.json'), JSON.stringify({ scripts: { typecheck: 'true', test: 'true', build: 'true' } }))
+    writeFileSync(join(main, 'pnpm-lock.yaml'), '')
+    sh(main, 'add', 'package.json', 'pnpm-lock.yaml')
+    sh(main, 'commit', '-qm', 'Node fixture')
+    // Settings commands stand in for the detected defaults without needing pnpm on PATH.
+    configure('pnpm -s run typecheck\npnpm -s run test')
+    plannedVerification = ['pnpm typecheck', 'pnpm test', 'pnpm vitest run', 'pnpm build']
+    onReviewerRun = () => ok({ verdict: 'approve', summary: 'OK', comments: [] })
+    const task = repo.createTask({ projectId: project.id, title: 'Dedupe', description: 'Fix bug' })
+    startTask(task.id)
+    await wait(task.id)
+    const events = verificationEvents(task.id)
+    expect(events[0]).toContain('pnpm typecheck (covered by pnpm -s run typecheck), pnpm test (covered by pnpm -s run test)')
+    expect(events[1].match(/pnpm -s run test/g)).toHaveLength(1)
+    expect(events[1]).not.toMatch(/[✓✗–] pnpm (test|typecheck) /)
+    expect(events[1]).toContain('pnpm build')
+    expect(workerCalls[0].prompt).toContain('runs the project checks (typecheck + full tests) after your turn')
+  }, 60_000)
+  it('reuses results while HEAD is unchanged and still terminates verify retries', async () => {
+    const counter = join(dir, 'gate-runs')
+    configure(`echo run >> '${counter}'; exit 3`)
+    const adapterFor = vi.mocked(getAdapter).getMockImplementation()!
+    vi.mocked(getAdapter).mockImplementation((provider) => {
+      const adapter = adapterFor(provider)
+      return { provider, run(opts, event) {
+        const run = adapter.run(opts, event)
+        const props = (opts.jsonSchema as any)?.properties ?? {}
+        // Every worker turn leaves the same tree behind, so retries commit nothing.
+        if (!props.tier && !props.verdict) writeFileSync(join(opts.cwd, 'app.ts'), 'export const v = 1\n')
+        return run
+      } }
+    })
+    onReviewerRun = () => ok({ verdict: 'approve', summary: 'OK', comments: [] })
+    const task = repo.createTask({ projectId: project.id, title: 'Unchanged', description: 'Fix bug' })
+    startTask(task.id)
+    const done = await wait(task.id)
+    expect(done.runState).toBe('waiting')
+    expect(workerCalls).toHaveLength(3)
+    expect(readFileSync(counter, 'utf8')).toBe('run\n')
+    expect(verificationEvents(task.id).filter((text) => text === 'Verification: unchanged since last check, reusing results')).toHaveLength(2)
+    expect(reviewerCalls).toHaveLength(1)
+    expect(reviewerCalls[0].opts.prompt).toContain('exit 3 (failed')
+  }, 15_000)
+  it('keeps the plain worker instruction when gates are disabled', async () => {
+    configure('exit 3', false)
+    onReviewerRun = () => ok({ verdict: 'approve', summary: 'OK', comments: [] })
+    const task = repo.createTask({ projectId: project.id, title: 'No gate', description: 'Fix bug' })
+    startTask(task.id)
+    await wait(task.id)
+    expect(workerCalls[0].prompt).toContain('Implement and verify. Never commit')
+  }, 15_000)
   it('fixes failures in the warm worker session before the first reviewer and reviews the final commit', async () => {
     configure("grep -q 'v = 2' app.ts")
     onReviewerRun = () => ok({ verdict: 'approve', summary: 'OK', comments: [] })

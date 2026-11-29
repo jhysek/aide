@@ -17,6 +17,6 @@ export function testCliInstructions(opts: { execPath: string; script: string; co
   const baseCommand = `ELECTRON_RUN_AS_NODE=1 ${TEST_TOOLS_CONTEXT_ENV}=${shellQuote(opts.contextFile)} ${shellQuote(opts.execPath)} ${shellQuote(opts.script)} run -- <command>`
   return [
     'Test runner (CLI fallback; no test MCP server is attached):',
-    `Run tests, typechecks, linters, and builds via \`${baseCommand}\` (omit \`-- <command>\` for project defaults; optional \`--cwd <rel>\`, \`--timeout <sec>\` for the whole call) so passing runs return one line and failures return only extracted errors plus a full log path. Commands must pass the irreversible-command and path rules; use the normal shell approval flow for rejected commands.`
+    `Run tests, typechecks, linters, and builds via \`${baseCommand}\` (prefer targeted commands; omitting \`-- <command>\` runs project defaults, usually unnecessary as enabled verification gates run the project checks after your turn; optional \`--cwd <rel>\`, \`--timeout <sec>\` for the whole call) so passing runs return one line and failures return only extracted errors plus a full log path. Commands must pass the irreversible-command and path rules; use the normal shell approval flow for rejected commands.`
   ].join('\n')
 }

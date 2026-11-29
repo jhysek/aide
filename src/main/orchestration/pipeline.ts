@@ -3,7 +3,7 @@ import { randomBytes } from 'node:crypto'
 import { existsSync, statSync } from 'node:fs'
 import { basename, dirname, join, relative } from 'node:path'
 import { getVerifyCommands } from '@shared/deployCommands'
-import { detectDefaultVerifyCommands, prepareVerifyDependencies, removeVerifyDependencies, runVerifyCommands, type VerifyCommandResult } from './verification'
+import { dedupeVerifyCommands, detectDefaultVerifyCommands, prepareVerifyDependencies, removeVerifyDependencies, runVerifyCommands, type VerifyCommandResult } from './verification'
 import type { ResolvedRuby } from '../toolchain/ruby'
 import { getRepoDescription } from '@shared/repoDescriptions'
 import { isImageAttachment, MAX_ATTACHMENTS_PER_TASK, normalizeAttachmentMimeType, TIERS, WORKSPACE_TARGET, repoScanDepth, type AgentConfig, type AgentEvent, type AgentRole, type AttemptMetrics, type FileAnchor, type ImageRequest, type ModelOption, type NeedsInputKind, type Project, type Provider, type Task, type TaskAttachment, type Tier } from '@shared/types'
@@ -1112,6 +1112,7 @@ async function runPipeline(ctl: Control, taskId: string, opts: StartOptions): Pr
     let planTargets: FileAnchor[] = []
     let planRefs: string[] = []
     let reviewEnabled = !task.skipReview
+    const gateEnabled = !isWorkspace && project.settings.verifyGates !== false
 
     const previous = lastWorker(taskId, workers)
     // Targeted follow-ups can resume a warm worker; applied work and architectural pivots need planning.
@@ -1158,7 +1159,7 @@ async function runPipeline(ctl: Control, taskId: string, opts: StartOptions): Pr
       orchestratorExecutor = dispatched.executor === 'orchestrator'
       worker = dispatched.executor === 'orchestrator' ? agents.orchestrator : pickWorker(workers, dispatched.tier, dispatched.workerIndex).worker
       reviewEnabled = !task.skipReview && dispatched.review !== false
-      workerTurnPromptFor = (m) => workerPrompt(task, dispatched, opts.feedback, feedbackImages, repoCtx, repoDesc, m, feedbackDocuments)
+      workerTurnPromptFor = (m) => workerPrompt(task, dispatched, opts.feedback, feedbackImages, repoCtx, repoDesc, m, feedbackDocuments, gateEnabled)
       imageRequests = dispatched.images
       planInstructions = dispatched.instructions
       planCriteria = dispatched.acceptanceCriteria ?? []
@@ -1168,11 +1169,11 @@ async function runPipeline(ctl: Control, taskId: string, opts: StartOptions): Pr
     } else if (opts.workerIndex !== undefined && !isFollowUp && workers[opts.workerIndex]) {
       manualWorker = true
       worker = workers[opts.workerIndex]
-      workerTurnPromptFor = (m) => workerPrompt(task, null, opts.feedback, feedbackImages, repoCtx, repoDesc, m, feedbackDocuments)
+      workerTurnPromptFor = (m) => workerPrompt(task, null, opts.feedback, feedbackImages, repoCtx, repoDesc, m, feedbackDocuments, gateEnabled)
       imageRequests = parseImageRequests(opts.imageRequests)
     } else if (task.direct && !isFollowUp && !dispatched) {
       worker = pickWorker(workers, 'light').worker
-      workerTurnPromptFor = (m) => workerPrompt(task, null, opts.feedback, feedbackImages, repoCtx, repoDesc, m, feedbackDocuments)
+      workerTurnPromptFor = (m) => workerPrompt(task, null, opts.feedback, feedbackImages, repoCtx, repoDesc, m, feedbackDocuments, gateEnabled)
       workerRouteNote = `Direct: orchestrator skipped · light → ${label(worker)}`
     } else if (isFollowUp && previous?.sessionId && !wasApplied && questionRole !== 'orchestrator' && followUpRoute(opts.feedback ?? '', feedbackImages.length + feedbackDocuments.length) === 'resume') {
       worker = previous.worker
@@ -1224,7 +1225,7 @@ async function runPipeline(ctl: Control, taskId: string, opts: StartOptions): Pr
         const resumed = !!sessionId
         workerTurnPromptFor = (m) => humanFeedbackPrompt(task, opts.feedback ?? '', { applied: wasApplied, resumed: resumed && !m.fresh }, feedbackImages, repoCtx, repoDesc, plan, m, feedbackDocuments)
       } else {
-        workerTurnPromptFor = (m) => workerPrompt(task, plan, opts.feedback, feedbackImages, repoCtx, repoDesc, m, feedbackDocuments)
+        workerTurnPromptFor = (m) => workerPrompt(task, plan, opts.feedback, feedbackImages, repoCtx, repoDesc, m, feedbackDocuments, gateEnabled)
       }
       imageRequests = plan.images
       planInstructions = plan.instructions
@@ -1281,7 +1282,8 @@ async function runPipeline(ctl: Control, taskId: string, opts: StartOptions): Pr
         repoCtx,
         repoDesc,
         m,
-        [...feedbackDocuments, ...laterSteeredDocuments]
+        [...feedbackDocuments, ...laterSteeredDocuments],
+        gateEnabled
       )}${generatedSuffix}${initialSteering}`
 
     let previousReview: ReviewContext | undefined
@@ -1289,6 +1291,7 @@ async function runPipeline(ctl: Control, taskId: string, opts: StartOptions): Pr
     let findings: string[] = []
     let fixes = 0
     let verifyRetries = 0
+    let lastGate: { head: string; commands: string; results: VerifyCommandResult[] } | undefined
     let workerIsVerificationRetry = false
     let workerReport = ''
     let noChecksReported = false
@@ -1362,7 +1365,7 @@ async function runPipeline(ctl: Control, taskId: string, opts: StartOptions): Pr
         return
       }
       let verificationResults: VerifyCommandResult[] = []
-      if (!isWorkspace && project.settings.verifyGates !== false) {
+      if (gateEnabled) {
         if (ctl.cancelled) throw new CancelledError()
         const configured = getVerifyCommands(project.settings.verifyCommands, task.repo!)
         let linkedDependencies = false
@@ -1372,9 +1375,20 @@ async function runPipeline(ctl: Control, taskId: string, opts: StartOptions): Pr
           const base = configured.length
             ? configured.map((command) => ({ command, source: 'settings' as const }))
             : detectDefaultVerifyCommands(cwd, captured!.files.map((f) => f.path)).map((spec) => ({ ...spec, source: 'default' as const }))
-          const commands = [...base, ...planVerification.map((command) => ({ command, source: 'plan' as const }))]
-            .filter((spec, i, all) => all.findIndex((other) => other.command === spec.command) === i).slice(0, 6)
-          if (commands.length) {
+          const deduped = dedupeVerifyCommands(cwd, [...base, ...planVerification.map((command) => ({ command, source: 'plan' as const }))])
+          const commands = deduped.commands.slice(0, 6)
+          const head = (await git(cwd, ['rev-parse', 'HEAD'])).trim()
+          const commandList = JSON.stringify(commands)
+          if (commands.length && lastGate?.head === head && lastGate.commands === commandList) {
+            verificationResults = lastGate.results
+            repo.addRunEvent(repo.listRuns(taskId).at(-1)!.id, taskId, { type: 'system', text: 'Verification: unchanged since last check, reusing results' })
+          } else if (commands.length) {
+            if (deduped.dropped.length) {
+              repo.addRunEvent(repo.listRuns(taskId).at(-1)!.id, taskId, {
+                type: 'system',
+                text: `Verification: skipped duplicate plan check(s): ${deduped.dropped.map((d) => `${d.command} (covered by ${d.coveredBy})`).join(', ')}`
+              })
+            }
             const controller = new AbortController()
             ctl.verification = controller
             if (ctl.cancelled) controller.abort()
@@ -1387,6 +1401,7 @@ async function runPipeline(ctl: Control, taskId: string, opts: StartOptions): Pr
                 onToolchain: (info) => { rubyToolchain = info }
               })
             } finally { ctl.verification = undefined }
+            lastGate = { head, commands: commandList, results: verificationResults }
             const rubyTag = rubyToolchain?.ruby
               ? ` · Ruby ${rubyToolchain.ruby.version}${rubyToolchain.ruby.gemset ? `@${rubyToolchain.ruby.gemset}` : ''} (${rubyToolchain.ruby.manager})`
               : rubyToolchain?.note ? ` · ${rubyToolchain.note}` : ''

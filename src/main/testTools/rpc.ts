@@ -112,7 +112,7 @@ export function listTools() {
           command: {
             type: 'string',
             description:
-              'Command to validate and run (e.g. "pnpm test", "npm test -- src/foo.test.ts", "pytest tests/test_x.py -k name"). Omit to run the project default verification commands, which pass the same checks.'
+              'Command to validate and run (e.g. "pnpm test", "npm test -- src/foo.test.ts", "pytest tests/test_x.py -k name"). Prefer targeted commands. Omitting it runs the default verification commands; when verification gates are on, aIDE runs the project checks automatically after your turn, so that is usually unnecessary.'
           },
           cwd: {
             type: 'string',

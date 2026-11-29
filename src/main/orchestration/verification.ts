@@ -23,7 +23,7 @@ export interface VerifyCommandResult {
   output: string
 }
 
-interface VerifyCommand {
+export interface VerifyCommand {
   command: string
   source: VerifyCommandResult['source']
   reason?: string
@@ -263,6 +263,81 @@ export function detectDefaultVerifyCommands(worktree: string, changedFiles: stri
     }
   }
   return commands
+}
+
+const SHELL_SYNTAX = /[&|;<>`$()\n]/
+/** Flags that only narrow which tests run; each takes a value. */
+const TEST_FILTER_FLAGS = new Set(['-t', '--testNamePattern', '-k'])
+
+interface CommandKey {
+  key: string
+  script?: string
+  args: string[]
+}
+
+/** Maps the ways of invoking a package.json script to one key; anything unrecognized keys as its own text. */
+function commandKey(command: string, scripts: Record<string, string>): CommandKey {
+  const text = command.trim().replace(/\s+/g, ' ')
+  const asScript = (script: string, rest: string): CommandKey => {
+    const args = rest.split(' ').filter(Boolean)
+    if (args[0] === '--') args.shift()
+    return { key: [`script:${script}`, ...args].join(' '), script, args }
+  }
+  const literal: CommandKey = { key: text, args: [] }
+  // Compound commands may do more than the script they start with.
+  const compound = SHELL_SYNTAX.test(command.trim())
+  const invocation = /^(pnpm|npm|yarn|bun)(?: -s| --silent)*( run)?(?: -s| --silent)* (\S+)(.*)$/.exec(text)
+  if (invocation && !compound) {
+    const [, pm, run, word, rest] = invocation
+    const name = !run && pm === 'npm' && word === 't' ? 'test' : word
+    // `bun test` is Bun's own test runner rather than the `test` script.
+    const bare = pm === 'npm' ? ['test', 'start', 'stop', 'restart'].includes(name) : !(pm === 'bun' && name === 'test')
+    if ((run || bare) && Object.hasOwn(scripts, name)) return asScript(name, rest)
+  }
+  const direct = text.replace(/^(?:pnpm exec|pnpm|yarn|bunx|npx|npm exec --no --) /, '')
+  // Prefer the longest body so a more specific script wins over its prefix.
+  for (const [name, body] of Object.entries(scripts).sort((a, b) => b[1].length - a[1].length)) {
+    if (!body) continue
+    if (direct === body || text === body) return asScript(name, '')
+    if (compound) continue
+    const prefix = [direct, text].find((candidate) => candidate.startsWith(`${body} `))
+    if (prefix) return asScript(name, prefix.slice(body.length + 1))
+  }
+  return literal
+}
+
+function onlyNarrows(args: string[]): boolean {
+  for (let i = 0; i < args.length; i++) {
+    if (TEST_FILTER_FLAGS.has(args[i])) {
+      if (++i >= args.length) return false
+    } else if (args[i].startsWith('-') && !args[i].startsWith('--testNamePattern=')) return false
+  }
+  return true
+}
+
+/** Drops commands that repeat an earlier one, or only rerun a subset of a script that already runs in full. Keeps order. */
+export function dedupeVerifyCommands(worktree: string, specs: VerifyCommand[]): { commands: VerifyCommand[]; dropped: { command: string; coveredBy: string }[] } {
+  const scripts: Record<string, string> = {}
+  try {
+    const pkg = JSON.parse(readFileSync(join(worktree, 'package.json'), 'utf8'))
+    for (const [name, body] of Object.entries(pkg?.scripts ?? {})) {
+      if (typeof body === 'string') scripts[name] = body.trim().replace(/\s+/g, ' ')
+    }
+  } catch {
+    // Without a readable manifest only textual duplicates are detected.
+  }
+  const keyed = specs.map((spec) => ({ spec, ...commandKey(spec.command, scripts) }))
+  const commands: VerifyCommand[] = []
+  const dropped: { command: string; coveredBy: string }[] = []
+  for (const [i, entry] of keyed.entries()) {
+    const full = entry.script && entry.args.length && onlyNarrows(entry.args)
+      ? keyed.find((other) => other.key === `script:${entry.script}`)
+      : undefined
+    const covering = full ?? keyed.slice(0, i).find((other) => other.key === entry.key)
+    if (covering) dropped.push({ command: entry.spec.command, coveredBy: covering.spec.command })
+    else commands.push(entry.spec)
+  }
+  return { commands, dropped }
 }
 
 /** Porcelain -z avoids quoting ambiguities (including spaces, renames and newlines). */

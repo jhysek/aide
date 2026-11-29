@@ -6,7 +6,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { getVerifyCommands } from '../src/shared/deployCommands'
 import { ORCHESTRATOR_SCHEMA, dispatchSchema, parseDispatch, parseVerificationCommands, repoTaskDescription, reviewerFixPrompt, reviewerPrompt, verificationFailurePrompt } from '../src/main/orchestration/prompts'
 import { parsePlan } from '../src/main/orchestration/pipeline'
-import { detectDefaultVerifyCommands, localizeSandboxDependencies, prepareVerifyDependencies, removeVerifyDependencies, runVerifyCommands, summarizeFailure, type VerifyCommandResult } from '../src/main/orchestration/verification'
+import { dedupeVerifyCommands, detectDefaultVerifyCommands, localizeSandboxDependencies, prepareVerifyDependencies, removeVerifyDependencies, runVerifyCommands, summarizeFailure, type VerifyCommandResult } from '../src/main/orchestration/verification'
 import { clearRubyCache, type ResolvedRuby } from '../src/main/toolchain/ruby'
 import type { Task } from '../src/shared/types'
 
@@ -362,6 +362,61 @@ describe('stack detection', () => {
     symlinkSync('main/node_modules', join(dir, 'node_modules'), 'dir')
     expect(await localizeSandboxDependencies(dir)).toBeUndefined()
     expect(readlinkSync(join(dir, 'node_modules'))).toBe('main/node_modules')
+  })
+})
+
+describe('verify command dedupe', () => {
+  const manifest = (scripts: Record<string, string> = { typecheck: 'tsc --noEmit', test: 'vitest run', build: 'vite build' }) =>
+    file('package.json', JSON.stringify({ scripts }))
+  const dedupe = (...commands: string[]) => dedupeVerifyCommands(dir, commands.map((command) => ({ command, source: 'plan' as const })))
+  const kept = (...commands: string[]) => dedupe(...commands).commands.map((c) => c.command)
+
+  it.each([
+    ['pnpm -s run test', 'pnpm test'],
+    ['pnpm -s run test', 'pnpm  run   test'],
+    ['npm run -s test', 'npm test'],
+    ['npm run -s test', 'npm t'],
+    ['npm run -s test', 'npm run --silent test'],
+    ['pnpm -s run test', 'pnpm vitest run'],
+    ['pnpm -s run test', 'pnpm exec vitest run'],
+    ['pnpm -s run test', 'npx vitest run'],
+    ['pnpm -s run typecheck', 'yarn typecheck']
+  ])('treats %s and %s as the same check', (first, second) => {
+    manifest()
+    expect(dedupe(first, second)).toMatchObject({ commands: [{ command: first }], dropped: [{ command: second, coveredBy: first }] })
+  })
+  it.each([
+    'pnpm vitest run test/a.test.ts',
+    'pnpm test -- test/a.test.ts test/b.test.ts',
+    'pnpm test -t parses'
+  ])('drops the targeted subset %s only when the full suite runs', (targeted) => {
+    manifest()
+    expect(kept(targeted, 'pnpm -s run test')).toEqual(['pnpm -s run test'])
+    expect(kept(targeted)).toEqual([targeted])
+  })
+  it.each([
+    'pnpm test -- --coverage',
+    'pnpm vitest run -u',
+    'pnpm vitest run --config vitest.e2e.config.ts',
+    'pnpm test -t',
+    'pnpm vitest run && pnpm lint',
+    'pnpm test test/a.test.ts; pnpm lint',
+    'pnpm -r test',
+    'bun test',
+    'pnpm build',
+    'pnpm unknown'
+  ])('keeps %s next to the full suite', (command) => {
+    manifest()
+    expect(kept('pnpm -s run test', command)).toEqual(['pnpm -s run test', command])
+  })
+  it('preserves order and never drops the full suite', () => {
+    manifest()
+    expect(kept('pnpm test test/a.test.ts', 'pnpm -s run typecheck', 'pnpm -s run test', 'pnpm typecheck', 'pnpm build', 'cargo test'))
+      .toEqual(['pnpm -s run typecheck', 'pnpm -s run test', 'pnpm build', 'cargo test'])
+  })
+  it.each([undefined, '{ broken'])('only drops textual duplicates without a usable package.json (%s)', (content) => {
+    if (content) file('package.json', content)
+    expect(kept('pnpm  test', 'pnpm test', 'pnpm run test', 'pnpm test a.ts')).toEqual(['pnpm  test', 'pnpm run test', 'pnpm test a.ts'])
   })
 })
 
