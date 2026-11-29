@@ -136,6 +136,9 @@ const IMAGE_PLANNING =
 const COST_PLANNING =
   'Cost: executor "orchestrator" only for tiny, fully understood edits already located, when doing them costs less than delegation; you then run with write access. Otherwise "worker", cheapest capable tier (e.g. trivial/Haiku), first matching worker. Review false for trivial, low-risk changes (typos, copy, mechanical edits); true otherwise.'
 
+export const SCOPE_PLANNING =
+  'Scope: keep instructions strictly within the given task — only simple, small, surgical changes to reach the goal; tell the worker not to make unrelated changes.'
+
 export const ORCHESTRATOR_SCHEMA = {
   type: 'object',
   properties: {
@@ -195,6 +198,9 @@ export { extractNeedsInput, NEEDS_INPUT_TAG }
 
 const ORCHESTRATOR_ASK =
   'If blocked on user input you cannot reasonably assume, put questions in "question"; otherwise "".'
+
+export const WORKER_SCOPE =
+  'Scope: do only what is related to the given task. Make only simple, small, surgical changes to reach the goal; make no unrelated edits, refactors, or cleanups.'
 
 const WORKER_ASK =
   `If blocked on a user decision, stop and wrap questions in <${NEEDS_INPUT_TAG}>…</${NEEDS_INPUT_TAG}>; otherwise never use that tag. For permission requests, use <${NEEDS_INPUT_TAG} kind="permission">Can I …?</${NEEDS_INPUT_TAG}> with one simple "Can I …?" question ("Yes, I allow it" / "No").`
@@ -418,6 +424,7 @@ Workers (original indexes, priority order):
 ${formatRoster(workers)}
 ${COST_PLANNING}${task.skipReview ? '\nAI review is disabled by the user; review is ignored.' : ''}
 Instructions: decisions, shared contracts, edge cases, risks, verification commands; don't restate the request.
+${SCOPE_PLANNING}
 ${CRITERIA_PLANNING}
 ${VERIFICATION_PLANNING}
 ${ANCHOR_PLANNING}
@@ -491,6 +498,7 @@ export function workerPrompt(
 ${repoBlock(repoCtx)}
 ${taskBlock(task, feedback)}${descriptionFor(repoDescription, mode)}${followup(feedback, feedbackImages, feedbackDocuments)}
 ${planBlock(plan, true)}${contextGuidance(mode)}
+${WORKER_SCOPE}
 ${WORKER_ASK}
 ${WORKER_CREATE_TASKS}
 Reply with concise evidence of changes and verification.`
@@ -508,6 +516,7 @@ ${review.summary}
 ${comments}${atts}
 
 Address every point and reply with concise evidence of changes and verification.
+${WORKER_SCOPE}
 ${WORKER_ASK}`
 }
 
@@ -553,6 +562,7 @@ Reviewer summary:
 ${review.summary}${atts}
 
 Address every point and reply with concise evidence of changes and verification.
+${WORKER_SCOPE}
 ${WORKER_ASK}`
 }
 
@@ -584,6 +594,7 @@ export function humanFeedbackPrompt(
 
 ${comment}${urlNote}${atts}
 ${planBlock(plan)}
+${WORKER_SCOPE}
 ${WORKER_ASK}
 ${WORKER_CREATE_TASKS}
 Apply the follow-up and reply with concise evidence of changes and verification.`
@@ -597,6 +608,7 @@ ${taskBlock(task, comment)}${descriptionFor(repoDescription, mode)}
 ${repoBlock(repoCtx)}${notes.length ? `\n${notes.join('\n')}\n` : ''}
 ${comment}${attachmentsBlock(partitioned.images, docs, FOLLOWUP_IMAGES_LABEL, FOLLOWUP_DOCUMENTS_LABEL)}
 ${planBlock(plan)}${contextGuidance(mode)}
+${WORKER_SCOPE}
 ${WORKER_ASK}
 ${WORKER_CREATE_TASKS}
 Apply the follow-up and reply with concise evidence of changes and verification.`
@@ -811,6 +823,7 @@ Workers:
 ${formatRoster(workers)}
 
 Instructions per assignment must be independently executable: files, decisions, edge cases, verification commands. Repeat identical shared contracts (endpoints, schemas, types, events, env vars) in every dependent assignment.
+${SCOPE_PLANNING}
 ${CRITERIA_PLANNING} Per assignment.
 ${VERIFICATION_PLANNING} Per assignment.
 ${ANCHOR_PLANNING} Paths relative to that repo.

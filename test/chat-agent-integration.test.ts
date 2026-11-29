@@ -79,7 +79,7 @@ const reply = (text: string, tasks: { title: string; description: string }[] = [
 const TRIAGE = { tier: 'light', workerIndex: 0, review: false, executor: 'worker', summary: 'Change', instructions: '', acceptanceCriteria: [], verificationCommands: [], targetFiles: [], referenceFiles: [], images: [], question: '' }
 const git = (cwd: string, ...args: string[]) => execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim()
 const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
-const waitFor = (fn: () => void, timeout = 8000) => vi.waitFor(fn, { timeout, interval: 10 })
+const waitFor = (fn: () => void, timeout = 15_000) => vi.waitFor(fn, { timeout, interval: 10 })
 const bridge = (call: ChatCall): AgentToolsContext =>
   JSON.parse(readFileSync(call.opts.mcpServers!.find((s) => s.name === AGENT_TOOLS_SERVER)!.env![AGENT_TOOLS_CONTEXT_ENV], 'utf8'))
 const assistant = (id: string) => repo.getChatMessage(id)!

@@ -1,10 +1,23 @@
 import { expect, it } from 'vitest'
 import { existsSync, readFileSync, writeFileSync } from 'node:fs'
-import { orchestratorPrompt, workerPrompt, reviewerPrompt, dispatchPrompt, planPrompt, ORCHESTRATOR_SCHEMA, REVIEW_SCHEMA, dispatchSchema, URL_GUIDANCE } from '../src/main/orchestration/prompts'
+import {
+  orchestratorPrompt,
+  workerPrompt,
+  reviewerPrompt,
+  dispatchPrompt,
+  planPrompt,
+  humanFeedbackPrompt,
+  fixPrompt,
+  escalationFixPrompt,
+  ORCHESTRATOR_SCHEMA,
+  REVIEW_SCHEMA,
+  dispatchSchema,
+  URL_GUIDANCE
+} from '../src/main/orchestration/prompts'
 import { toolsInstructions } from '../src/main/orchestration/context'
 import { AGENT_RULES, buildChatPrompt, CHAT_RESPONSE_SCHEMA, validateChatResponse } from '../src/main/chat/prompt'
 import { titlePrompt } from '../src/main/orchestration/titleText'
-import { DEFAULT_SETTINGS, type Task, type AgentConfig, type ChatApproval, type ChatMessage, type Project } from '../src/shared/types'
+import { DEFAULT_SETTINGS, WORKSPACE_TARGET, type Task, type AgentConfig, type ChatApproval, type ChatMessage, type Project } from '../src/shared/types'
 
 const task = { id: 'fixture-task', projectId: 'p', title: 'Implement audit records', description: 'Persist an audit record for every completed export. Preserve the complete request and shared API contract: {id:string, timestamp:number, result:"ok"|"failed"}. Verify failure handling and ordering.', attachments: [], mode: 'implement' } as unknown as Task
 const workers: AgentConfig[] = [{ provider: 'codex', model: 'gpt-5.5', tier: 'standard' }, { provider: 'claude', model: 'claude-sonnet-4-6', tier: 'standard' }]
@@ -99,8 +112,8 @@ export function representativePrompts() {
 }
 
 function boilerplateChars(kind: 'orchestrator' | 'worker' | 'reviewer' | 'dispatcher' | 'planner', text: string): number {
-  // Compare the original boilerplate budget independently of the later verification and worker task-creation contracts.
-  const comparable = text.replace(/\n(?:verificationCommands: |You may create new aIDE tasks )[^\n]*/g, '')
+  // Compare the original boilerplate budget independently of the later verification, worker task-creation, and scope contracts.
+  const comparable = text.replace(/\n(?:verificationCommands: |You may create new aIDE tasks |Scope: )[^\n]*/g, '')
   const normalized = kind === 'planner'
     ? comparable.replace(/\nCreating tasks:[\s\S]*?(?=\nIf blocked on a user decision)/, '')
     : comparable
@@ -183,4 +196,47 @@ it('reduces aIDE-controlled role boilerplate by at least 25% while retaining com
   const withUrl = workerPrompt(urlTask, plan, undefined, undefined, ctx, null, mode)
   expect(withUrl).toContain(URL_GUIDANCE)
   expect(withUrl).toContain('incidental example/log URLs need not be fetched')
+
+  // Task-scope planning and worker restrictions
+  expect(prompts.orchestrator).toContain('Scope: keep instructions strictly within the given task — only simple, small, surgical changes to reach the goal; tell the worker not to make unrelated changes.')
+  expect(prompts.dispatcher).toContain('Scope: keep instructions strictly within the given task — only simple, small, surgical changes to reach the goal; tell the worker not to make unrelated changes.')
+  expect(prompts.worker).toContain('Scope: do only what is related to the given task. Make only simple, small, surgical changes to reach the goal; make no unrelated edits, refactors, or cleanups.')
+})
+
+it('restricts worker changes to task scope across orchestrator, dispatcher, worker, follow-up, fix, and escalation fix prompts', () => {
+  const orchestrator = orchestratorPrompt(task, workers, undefined, undefined, null, undefined, mode)
+  expect(orchestrator).toMatch(/^Scope: keep instructions strictly within the given task — only simple, small, surgical changes to reach the goal; tell the worker not to make unrelated changes\.$/m)
+
+  const dispatcher = dispatchPrompt(task, [{ path: 'application', hasCommits: true } as any], workers, undefined, undefined, undefined, mode)
+  expect(dispatcher).toMatch(/^Scope: keep instructions strictly within the given task — only simple, small, surgical changes to reach the goal; tell the worker not to make unrelated changes\.$/m)
+
+  const workerRepo = workerPrompt(task, plan, undefined, undefined, ctx, null, mode)
+  expect(workerRepo).toMatch(/^Scope: do only what is related to the given task\. Make only simple, small, surgical changes to reach the goal; make no unrelated edits, refactors, or cleanups\.$/m)
+
+  const workerWorkspace = workerPrompt(task, plan, undefined, undefined, { repo: WORKSPACE_TARGET, branch: 'main', others: [] }, null, mode)
+  expect(workerWorkspace).toMatch(/^Scope: do only what is related to the given task\. Make only simple, small, surgical changes to reach the goal; make no unrelated edits, refactors, or cleanups\.$/m)
+
+  const followupContinuation = humanFeedbackPrompt(task, 'followup comment', { applied: false, resumed: true }, [], ctx, null, plan, { continuation: true })
+  expect(followupContinuation).toMatch(/^Scope: do only what is related to the given task\. Make only simple, small, surgical changes to reach the goal; make no unrelated edits, refactors, or cleanups\.$/m)
+
+  const followupFresh = humanFeedbackPrompt(task, 'followup comment', { applied: false, resumed: false }, [], ctx, null, plan, { continuation: false })
+  expect(followupFresh).toMatch(/^Scope: do only what is related to the given task\. Make only simple, small, surgical changes to reach the goal; make no unrelated edits, refactors, or cleanups\.$/m)
+
+  const fix = fixPrompt({ verdict: 'changes', summary: 'Need changes', comments: ['Fix edge case'] })
+  expect(fix).toMatch(/^Scope: do only what is related to the given task\. Make only simple, small, surgical changes to reach the goal; make no unrelated edits, refactors, or cleanups\.$/m)
+
+  const escalationFix = escalationFixPrompt(
+    { verdict: 'changes', summary: 'Escalated review', comments: ['Fix failing test'] },
+    {
+      fromLabel: 'light-worker',
+      fromTier: 'light',
+      toTier: 'standard',
+      fixRounds: 1,
+      changedFiles: [{ path: 'src/index.ts', insertions: 2, deletions: 1 }],
+      verification: 'pnpm test failed',
+      ledger: [{ text: 'Fix failing test', status: 'new' }],
+      resolved: []
+    }
+  )
+  expect(escalationFix).toMatch(/^Scope: do only what is related to the given task\. Make only simple, small, surgical changes to reach the goal; make no unrelated edits, refactors, or cleanups\.$/m)
 })
