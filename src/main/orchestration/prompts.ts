@@ -128,7 +128,7 @@ const ANCHOR_PLANNING = 'targetFiles: real paths to edit/create + change; refere
 
 const CRITERIA_PLANNING = 'acceptanceCriteria: 2-8 checkable items (behavior, edge cases, tests) the reviewer verifies; [] if trivial.'
 
-const VERIFICATION_PLANNING = 'verificationCommands: 0-4 fast shell commands, only checks the project defaults miss (build, lint, separate test script; exit 0 = pass), usually []. aIDE always runs the defaults after each worker turn (settings commands, else typecheck + full test script): never repeat typecheck, the full suite or subsets.'
+const VERIFICATION_PLANNING = 'verificationCommands: 0-4 fast shell commands, only checks the project defaults miss (build, lint, separate test script; exit 0 = pass), usually []. aIDE always runs the defaults after each worker turn (settings commands, else typecheck + full test script): never repeat typecheck, the full suite or subsets. For JS/TS or Ruby repos, state in each worker\'s instructions: run only a few targeted tests for the changed code (single test files/examples), never the whole suite, because aIDE runs it before review.'
 
 const IMAGE_PLANNING =
   'Images: image generator runs first. List needed PNG/JPG/WebP bitmaps in "images" (worktree-relative path + subject, style, size/aspect, transparency prompt); [] if none, no SVG/code graphics. Workspace paths stay outside repos.'
@@ -493,7 +493,7 @@ export function workerPrompt(
   gate?: boolean
 ): string {
   const verify = gate
-    ? 'Implement and verify with targeted checks only (related tests; typecheck if types changed): aIDE runs the project checks (typecheck + full tests) after your turn and returns failures, so do not rerun the full suite to confirm.'
+    ? 'Implement and verify with targeted checks only: a few related tests (typecheck if types changed). Never run the whole test suite; in JS/TS or Ruby projects run only specific test files/examples (e.g. `npx vitest run test/foo.test.ts`, `npx jest path/to/file`, `bundle exec rspec spec/foo_spec.rb:42`, `bin/rails test test/foo_test.rb`). aIDE runs the project checks (typecheck + full tests) after your turn, before review, and returns failures.'
     : 'Implement and verify.'
   const intro = repoCtx?.repo === WORKSPACE_TARGET
     ? 'Role: workspace coding agent. Edit files in place without git; changes are reviewed directly.'
