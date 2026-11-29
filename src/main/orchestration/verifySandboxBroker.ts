@@ -5,7 +5,7 @@ import { createServer, type Server, type Socket } from 'node:net'
 import { tmpdir } from 'node:os'
 import { isAbsolute, join, resolve } from 'node:path'
 import {
-  GATE_ALLOWED_OPERATIONS, GATE_DENIED_OPERATIONS, GATE_FILE_WRITE_OPERATIONS,
+  GATE_ALLOWED_OPERATIONS, GATE_DENIED_OPERATIONS, GATE_FILE_LOCK_OPERATIONS, GATE_FILE_WRITE_OPERATIONS,
   GATE_PROCESS_INFO_OPERATIONS, gateEnforcementRules
 } from '../chat/shell'
 import { canonicalPath } from '../git/paths'
@@ -129,11 +129,13 @@ const FILTER_SYMBOLS = [
   'notification-name', 'param', 'string-append'
 ]
 // Every operation permitted in a requested profile is either allowed by the gate, scoped by name
-// (all GATE_FILE_WRITE_OPERATIONS + network/signal), or denied by exact name (GATE_DENIED_OPERATIONS),
-// so no requested leaf operation can outrank a trailing wildcard deny in gateEnforcementRules().
+// (all GATE_FILE_WRITE_OPERATIONS, GATE_FILE_LOCK_OPERATIONS + network/signal), or denied by exact
+// name (GATE_DENIED_OPERATIONS), so no requested leaf operation can outrank a trailing wildcard deny
+// in gateEnforcementRules().
 export const ALLOWED_OPERATION_SYMBOLS = [
   ...GATE_ALLOWED_OPERATIONS,
   ...GATE_FILE_WRITE_OPERATIONS,
+  ...GATE_FILE_LOCK_OPERATIONS,
   ...GATE_PROCESS_INFO_OPERATIONS,
   'network-bind', 'network-inbound', 'network-outbound', 'signal',
   ...GATE_DENIED_OPERATIONS
@@ -260,7 +262,7 @@ export function validateRequestedProfile(profile: string): string | undefined {
 // ---------------------------------------------------------------------------------------------
 // enforcement probe
 
-let supportedOperations: Promise<{ denied: string[]; processInfo: string[] }> | undefined
+let supportedOperations: Promise<{ denied: string[]; processInfo: string[]; locks: string[] }> | undefined
 
 function compiles(profile: string): Promise<{ ok: boolean; stderr: string }> {
   return new Promise((done) => {
@@ -277,10 +279,11 @@ async function filterSupported(all: readonly string[]): Promise<string[]> {
 }
 
 /** Drops operation names this macOS does not know (they cannot be exercised there either). */
-function gateSupportedOperations(): Promise<{ denied: string[]; processInfo: string[] }> {
+function gateSupportedOperations(): Promise<{ denied: string[]; processInfo: string[]; locks: string[] }> {
   return supportedOperations ??= (async () => ({
     denied: await filterSupported(GATE_DENIED_OPERATIONS),
-    processInfo: await filterSupported(GATE_PROCESS_INFO_OPERATIONS)
+    processInfo: await filterSupported(GATE_PROCESS_INFO_OPERATIONS),
+    locks: await filterSupported(GATE_FILE_LOCK_OPERATIONS)
   }))()
 }
 
@@ -501,8 +504,8 @@ export async function startVerifySandboxBroker(opts: { root: string; scratchDir:
     if (/["\\]/.test(dir)) throw new Error('Unsupported temp path for the sandbox broker')
     const supported = await gateSupportedOperations()
     const baseOpts = { scratchDir: opts.scratchDir, loopback: true, brokerSocket: socketPath }
-    const enforcementFull = gateEnforcementRules(opts.root, baseOpts, supported.denied, supported.processInfo).join('\n')
-    const enforcementLoopbackOnly = gateEnforcementRules(opts.root, { ...baseOpts, outboundAlreadyLoopbackOnly: true }, supported.denied, supported.processInfo).join('\n')
+    const enforcementFull = gateEnforcementRules(opts.root, baseOpts, supported.denied, supported.processInfo, supported.locks).join('\n')
+    const enforcementLoopbackOnly = gateEnforcementRules(opts.root, { ...baseOpts, outboundAlreadyLoopbackOnly: true }, supported.denied, supported.processInfo, supported.locks).join('\n')
     const shimPath = join(dir, 'shim.cjs')
     const preloadPath = join(dir, 'preload.cjs')
     mkdirSync(join(dir, 'bin'), { mode: 0o700 })

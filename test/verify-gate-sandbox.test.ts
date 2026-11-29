@@ -7,7 +7,7 @@ import { homedir, networkInterfaces, tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import {
-  GATE_ALLOWED_OPERATIONS, GATE_DENIED_OPERATIONS, GATE_FILE_WRITE_OPERATIONS,
+  GATE_ALLOWED_OPERATIONS, GATE_DENIED_OPERATIONS, GATE_FILE_LOCK_OPERATIONS, GATE_FILE_WRITE_OPERATIONS,
   GATE_PROCESS_INFO_OPERATIONS, gateEnforcementRules, projectSandboxProfile, runProjectShell
 } from '../src/main/chat/shell'
 import { runVerifyCommands } from '../src/main/orchestration/verification'
@@ -97,12 +97,17 @@ describe('profile composition', () => {
     const joined = rules.join('\n')
     for (const writeOp of GATE_FILE_WRITE_OPERATIONS) expect(joined).toContain(writeOp)
     for (const procInfoOp of GATE_PROCESS_INFO_OPERATIONS) expect(joined).toContain(procInfoOp)
+    // SQLite needs advisory locks: they are scoped to the write scope, never denied unconditionally.
+    expect(rules).not.toContain('(deny file-lock)')
+    expect(GATE_DENIED_OPERATIONS).not.toContain('file-lock')
+    expect(rules.find((rule) => rule.startsWith('(deny file-write* '))).toMatch(/ file-lock \(require-not \(require-any .*\(subpath "\/guard-project"\)\)\)\)$/)
     expect(joined).toContain('(deny network-outbound (require-not (require-any (remote ip "localhost:*")')
     expect(joined).toContain('(subpath "/guard-project")')
     // Every operation permitted in a requested profile must be accounted for in the gate policy.
     const accounted = new Set<string>([
       ...GATE_ALLOWED_OPERATIONS,
       ...GATE_FILE_WRITE_OPERATIONS,
+      ...GATE_FILE_LOCK_OPERATIONS,
       ...GATE_PROCESS_INFO_OPERATIONS,
       'network-bind', 'network-inbound', 'network-outbound', 'signal',
       ...GATE_DENIED_OPERATIONS
@@ -479,6 +484,25 @@ describe.skipIf(!darwin)('guarded verification gate on macOS', () => {
     expect(pid).toBeGreaterThan(0)
     await new Promise((r) => setTimeout(r, 200))
     expect(alive(pid)).toBe(false)
+  })
+
+  it('lets brokered commands open a WAL SQLite database inside the write scope (file locks)', async () => {
+    const sqlite = JSON.stringify(createRequire(import.meta.url).resolve('better-sqlite3'))
+    writeFileSync(join(root, 'db.cjs'), `
+      const Database = require(${sqlite})
+      const db = new Database(require('node:path').join(process.cwd(), 'nested.db'))
+      db.pragma('journal_mode = WAL')
+      db.exec('CREATE TABLE t (v TEXT)')
+      db.prepare('INSERT INTO t VALUES (?)').run('ok')
+      process.stdout.write(db.prepare('SELECT v FROM t').get().v)
+      db.close()`)
+    const command = script('sqlite-nested.cjs', `
+      const { spawnSync } = require('node:child_process')
+      const r = spawnSync('/usr/bin/sandbox-exec', ['-p', '(version 1)(allow default)', process.execPath, 'db.cjs'], { encoding: 'utf8' })
+      process.stderr.write(r.stderr)
+      require('node:assert/strict').deepEqual([r.status, r.stdout], [0, 'ok'])`)
+    const [result] = await gate([command])
+    expect(result, result.output).toMatchObject({ status: 'passed' })
   })
 
   it('serves only active runs with the run token and removes its channel on close', async () => {

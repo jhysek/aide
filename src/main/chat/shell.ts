@@ -166,6 +166,16 @@ export const GATE_FILE_WRITE_OPERATIONS = [
 ] as const
 
 /**
+ * Advisory file locks (fcntl/flock). The gate profile's `(deny default)` implicitly permits them,
+ * and SQLite needs them: an unconditional `(deny file-lock)` makes every lock fail with EPERM, which
+ * SQLite reports as "access permission denied" (seen in nested gate runs of tests that open a WAL
+ * database in their temp dir). gateEnforcementRules() therefore scopes them exactly like file
+ * writes: locks are allowed only where the gate may write, so a brokered command cannot hold locks
+ * on files outside its write scope (for example aIDE's own database).
+ */
+export const GATE_FILE_LOCK_OPERATIONS = ['file-lock'] as const
+
+/**
  * Operations the gate itself allows (or macOS `(deny default)` implicitly permits), plus top-level
  * wildcards whose disallowed children are all denied by exact name in gateEnforcementRules().
  */
@@ -209,7 +219,7 @@ export const GATE_PROCESS_INFO_OPERATIONS = [
 export const GATE_DENIED_OPERATIONS = [
   'appleevent-send', 'authorization-right-obtain', 'boot-arg-set', 'consume-extension', 'device*',
   'darwin-notification-post', 'distributed-notification-post',
-  'file-chroot', 'file-clone', 'file-graft', 'file-ioctl', 'file-issue-extension', 'file-link', 'file-lock',
+  'file-chroot', 'file-clone', 'file-graft', 'file-ioctl', 'file-issue-extension', 'file-link',
   'file-mknod', 'file-mount', 'file-mount-update', 'file-revoke', 'file-search', 'file-ungraft', 'file-unmount',
   'fs-quota*', 'fs-rename', 'fs-snapshot*', 'generic-issue-extension', 'qtn-user', 'hid-control',
   'iokit*', 'iokit-open', 'iokit-open*',
@@ -231,8 +241,9 @@ export const GATE_DENIED_OPERATIONS = [
  * looser than the requested one; and every write, network and IPC/delegation class (including every
  * leaf operation permitted by the broker allowlist) that the gate profile does not allow is denied
  * again here by exact name, so it is no looser than the gate either:
- * - all file-write* operations outside exactly the gate's write scope (device sinks, temp roots
- *   minus aIDE-private `aide-*` entries except the shared npm cache, scratchDir, project root) are denied;
+ * - all file-write* and file-lock operations outside exactly the gate's write scope (device sinks,
+ *   temp roots minus aIDE-private `aide-*` entries except the shared npm cache, scratchDir, project
+ *   root) are denied;
  * - network is limited to loopback plus scratchDir/broker unix sockets, as in loopbackRules() (unless
  *   `outboundAlreadyLoopbackOnly` proves the requested `(deny default)` profile already restricts
  *   `network-outbound` strictly to localhost, avoiding a macOS 26 libsandbox compiler bug where a
@@ -246,14 +257,16 @@ export function gateEnforcementRules(
   projectRoot: string,
   opts: ProjectSandboxOptions & { outboundAlreadyLoopbackOnly?: boolean },
   operations: readonly string[] = GATE_DENIED_OPERATIONS,
-  processInfoOperations: readonly string[] = GATE_PROCESS_INFO_OPERATIONS
+  processInfoOperations: readonly string[] = GATE_PROCESS_INFO_OPERATIONS,
+  lockOperations: readonly string[] = GATE_FILE_LOCK_OPERATIONS
 ): string[] {
   const temp = tempSandboxScope(systemTempRoots())
   const roots = [...(opts.scratchDir ? [`(subpath ${sbpl(canonicalPath(opts.scratchDir))})`] : []), `(subpath ${sbpl(canonicalPath(projectRoot))})`]
   const reallowed = [...temp.sharedEntries, ...roots]
   const network = opts.loopback ? loopbackFilters(opts) : { inbound: [], outbound: [], deniedOutbound: [] }
   const unless = (filters: string[]) => filters.length ? ` (require-not (require-any ${filters.join(' ')}))` : ''
-  const fileWrites = GATE_FILE_WRITE_OPERATIONS.join(' ')
+  // File locks share the write scope (see GATE_FILE_LOCK_OPERATIONS).
+  const fileWrites = [...GATE_FILE_WRITE_OPERATIONS, ...lockOperations].join(' ')
   return [
     ';; aIDE verification gate limits (appended last: last match wins)',
     `(deny ${fileWrites}${unless([...DEVICE_SINKS.map((path) => `(literal ${sbpl(path)})`), ...temp.roots, ...reallowed])})`,
