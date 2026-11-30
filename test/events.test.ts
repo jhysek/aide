@@ -296,6 +296,25 @@ describe('transport-neutral event stream', () => {
     expect(JSON.stringify(snapshot(requireDevice('phone', 'read')))).not.toMatch(/sk-or-|mcpSecrets|openrouterKey/)
   })
 
+  it('delivers chatApprovalChanged live and on resume only to devices allowed for the approval project', () => {
+    const other = repo.createProject('Elsewhere', join(dir, 'elsewhere'))
+    registerDevice({ id: 'outsider', name: 'Outsider', canRead: true, canControl: true, projectIds: [other.id] })
+    const allowed: AideEvent[] = []
+    const denied: AideEvent[] = []
+    disposers.push(subscribeRemote('phone', (event) => { allowed.push(event) }), subscribeRemote('outsider', (event) => { denied.push(event) }))
+    const phone = snapshot(requireDevice('phone', 'read'))
+    const outsider = snapshot(requireDevice('outsider', 'read'))
+    const approval = repo.createChatApproval({
+      projectId: project.id, messageId: 'm1', title: 'Run check', reason: 'Verify tests',
+      action: { kind: 'command', command: 'echo ok', cwd: '', timeoutSec: 10 }, preview: 'echo ok', fingerprint: 'fp-1'
+    })
+
+    expect(allowed).toMatchObject([{ type: 'chatApprovalChanged', projectId: project.id, payload: approval }])
+    expect(resume(requireDevice('phone', 'read'), phone.epoch, phone.seq)).toMatchObject({ gap: false, events: allowed })
+    expect(denied).toEqual([])
+    expect(resume(requireDevice('outsider', 'read'), outsider.epoch, outsider.seq)).toMatchObject({ gap: false, events: [] })
+  })
+
   it('keeps localOnly autonomous chat events out of replay and remote streams while forwarding to windowSink', () => {
     registerIpc()
     const remoteEvents: AideEvent[] = []
@@ -320,17 +339,19 @@ describe('transport-neutral event stream', () => {
     emit.openChat({ projectId: project.id, approvalId: approval.id })
     repo.removeChatSchedule(schedule.id)
 
-    expect(remoteEvents).toEqual([])
+    // Only the approval leaves the desktop.
+    expect(remoteEvents).toMatchObject([{ type: 'chatApprovalChanged', projectId: project.id, localOnly: false, payload: approval }])
     expect(resume(requireDevice('phone', 'read'), initial.epoch, initial.seq)).toEqual({
       gap: false,
       epoch: initial.epoch,
       seq: currentSeq(),
-      events: []
+      events: remoteEvents
     })
-    expect(eventsSince(initial.seq)).toEqual({ epoch, gap: false, seq: currentSeq(), events: [] })
+    expect(eventsSince(initial.seq)).toEqual({ epoch, gap: false, seq: currentSeq(), events: remoteEvents })
 
     expect(electron.send).toHaveBeenCalledWith(IPC.evChatScheduleChanged, schedule)
     expect(electron.send).toHaveBeenCalledWith(IPC.evChatApprovalChanged, approval)
+    expect(electron.send.mock.calls.filter(([channel]) => channel === IPC.evChatApprovalChanged)).toHaveLength(1)
     expect(electron.send).toHaveBeenCalledWith(IPC.evOpenChat, { projectId: project.id, approvalId: approval.id })
     expect(electron.send).toHaveBeenCalledWith(IPC.evChatScheduleRemoved, { id: schedule.id, projectId: project.id })
     expect(electron.destroyedSend).not.toHaveBeenCalled()

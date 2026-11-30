@@ -4,7 +4,7 @@ import { execFileSync } from 'node:child_process'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { eq } from 'drizzle-orm'
-import type { Project, ProjectContextFiles } from '../src/shared/types'
+import type { ChatApproval, ChatApprovalAction, Project, ProjectContextFiles } from '../src/shared/types'
 import type { TaskStartResult } from '../src/shared/remote'
 
 vi.mock('../src/main/orchestration/pipeline', () => ({ startTask: vi.fn(), cancelTask: vi.fn(), isRunning: vi.fn(() => false) }))
@@ -19,6 +19,8 @@ vi.mock('electron', () => ({ powerSaveBlocker: { start: vi.fn(() => 1), stop: vi
 import { getDb, initDb, schema } from '../src/main/db'
 import * as repo from '../src/main/repo'
 import { initAttachments } from '../src/main/attachments'
+import { subscribe } from '../src/main/events'
+import { operationContext } from '../src/main/services/operationContext'
 import { dispatch } from '../src/main/remote/dispatcher'
 import { operations, remoteRepoAction } from '../src/main/remote/operations'
 import { getSubscriptionUsage } from '../src/main/usage'
@@ -158,6 +160,92 @@ describe('remote allowlist and authorization', () => {
     expect(await call('repos.status', { projectId: project.id, repoPath: 'outside' })).toMatchObject({ error: { code: 'forbidden' } })
     expect(await call('repos.list', { projectId: project.id })).toMatchObject({ error: { code: 'forbidden' } })
     expect(() => repos.status(project.id, 'outside')).toThrow('outside')
+  })
+})
+
+describe('remote chat approvals', () => {
+  const approval = (projectId = project.id, action: ChatApprovalAction = { kind: 'command', command: 'echo ok', cwd: '', timeoutSec: 10 }) =>
+    repo.createChatApproval({
+      projectId, messageId: repo.recordChatTurn(projectId, 'Do it', project.settings.agents.orchestrator)[1].id,
+      title: 'Action', reason: 'Needed', action, preview: 'preview', fingerprint: 'private-fingerprint'
+    })
+  const mcpAdd = (auth: Extract<ChatApprovalAction, { kind: 'mcp_add' }>['auth']): ChatApprovalAction =>
+    ({ kind: 'mcp_add', name: 'srv', transport: 'http', url: 'https://example.com/mcp', auth, enableForProject: true, allowAgent: false })
+  const params = (approvalId: string) => ({ projectId: project.id, approvalId })
+  const status = (id: string) => repo.getChatApproval(id)!.status
+
+  it('lists the project approvals, expiring stale ones first', async () => {
+    expect(operations['chat.approvals']).toMatchObject({ kind: 'query', permission: 'read' })
+    const own = approval()
+    const stale = approval(project.id, { kind: 'command', command: 'echo old', cwd: '', timeoutSec: 10 })
+    repo.updateChatApproval(stale.id, { expiresAt: Date.now() - 1 })
+    approval(other.id)
+
+    const response = await call('chat.approvals', { projectId: project.id }, undefined, 'reader')
+    const listed = (response as { result: ChatApproval[] }).result
+    expect(Object.fromEntries(listed.map((a) => [a.id, a.status]))).toEqual({ [own.id]: 'pending', [stale.id]: 'expired' })
+    expect(JSON.stringify(response)).not.toContain('private-fingerprint')
+    expect(await call('chat.approvals', { projectId: other.id })).toMatchObject({ ok: false, error: { code: 'forbidden' } })
+  })
+
+  it('rejects missing and cross-project approvals as not_found, even for a device allowed in both projects', async () => {
+    const alien = approval(other.id)
+    registerDevice({ id: 'both', name: 'Both', canRead: true, canControl: true, projectIds: [project.id, other.id] })
+    for (const device of ['phone', 'both']) {
+      for (const op of ['chat.approve', 'chat.reject']) {
+        for (const id of [alien.id, 'missing']) {
+          expect(await call(op, params(id), `${op.slice(5)}-${id}`, device)).toMatchObject({ ok: false, error: { code: 'not_found' } })
+        }
+      }
+    }
+    expect(status(alien.id)).toBe('pending')
+  })
+
+  it('requires control permission and accepts no secret', async () => {
+    const item = approval()
+    for (const op of ['chat.approve', 'chat.reject']) {
+      expect(operations[op]).toMatchObject({ kind: 'mutation', permission: 'control' })
+      expect(await call(op, params(item.id), `ro-${op.slice(5)}`, 'reader')).toMatchObject({ ok: false, error: { code: 'forbidden' } })
+    }
+    expect(await call('chat.approve', { ...params(item.id), secret: 'token' }, 'with-secret')).toMatchObject({ ok: false, error: { code: 'invalid_request' } })
+    expect(await call('chat.reject', { ...params(item.id), note: 'x'.repeat(4001) }, 'long-note')).toMatchObject({ ok: false, error: { code: 'invalid_request' } })
+    expect(status(item.id)).toBe('pending')
+  })
+
+  it.each([
+    ['bearer', { kind: 'bearer' } as const],
+    ['header', { kind: 'header', headerName: 'X-Key' } as const]
+  ])('refuses to approve a %s token MCP server remotely but allows rejecting it', async (_kind, auth) => {
+    const item = approval(project.id, mcpAdd(auth))
+    expect(await call('chat.approve', params(item.id), 'approve-secret')).toEqual({
+      ok: false, error: { code: 'forbidden', message: 'This approval requires a token. Approve it on the desktop.' }
+    })
+    expect(status(item.id)).toBe('pending')
+    expect(await call('chat.reject', params(item.id), 'reject-secret')).toMatchObject({ ok: true, result: { id: item.id, status: 'rejected' } })
+  })
+
+  it('rejects with a note and returns the current approval once it is no longer pending', async () => {
+    const item = approval()
+    expect(await call('chat.reject', { ...params(item.id), note: 'Not now' }, 'reject')).toMatchObject({ ok: true, result: { id: item.id, status: 'rejected', result: 'Not now' } })
+    expect(await call('chat.approve', params(item.id), 'late-approve')).toMatchObject({ ok: true, result: { status: 'rejected', result: 'Not now' } })
+  })
+
+  it('keeps the approve receipt intact and executes outside the remote request context', async () => {
+    const item = approval(project.id, { kind: 'task_remove', taskId: repo.createTask(input()).id })
+    let executionContext: unknown = 'not executed'
+    const off = subscribe((event) => {
+      if (event.type === 'chatApprovalChanged' && !['pending', 'approved'].includes(event.payload.status)) executionContext = operationContext.getStore()
+    })
+    try {
+      // The recorded chat turn is still active, so execution waits until it is cleared below.
+      const response = await call('chat.approve', params(item.id), 'approve')
+      expect(response).toMatchObject({ ok: true, result: { id: item.id, status: 'approved' } })
+      repo.endChatTurn(item.messageId, 'cancelled', null)
+      // The fake fingerprint never matches, so the executor ends the approval without side effects.
+      await vi.waitFor(() => expect(status(item.id)).toBe('stale'))
+      expect(executionContext).toBeUndefined()
+      expect(await call('chat.approve', params(item.id), 'approve')).toEqual(response)
+    } finally { off() }
   })
 })
 
@@ -912,11 +1000,12 @@ describe('persistent commands and shared services', () => {
   })
 
   it('keeps autonomous chat controls out of the remote allowlist and rejects remote chatMode/agentWatch changes', async () => {
-    expect(Object.keys(operations).some((name) => /approve|reject|undo|schedule|viewState/i.test(name))).toBe(false)
+    expect(Object.keys(operations).filter((name) => /approv|reject|undo|schedule|viewState/i.test(name)).sort())
+      .toEqual(['chat.approvals', 'chat.approve', 'chat.reject'])
     for (const op of [
       'chat.schedules', 'chat.createSchedule', 'chat.scheduleCreate', 'chat.updateSchedule', 'chat.scheduleUpdate',
       'chat.removeSchedule', 'chat.scheduleRemove', 'chat.runScheduleNow', 'chat.scheduleRun',
-      'chat.approvals', 'chat.approve', 'chat.reject', 'chat.undoTurn', 'chat.setViewState'
+      'chat.undoTurn', 'chat.setViewState'
     ]) {
       expect(await call(op, { projectId: project.id }, `deny-${op}`)).toMatchObject({ ok: false, error: { code: 'invalid_request' } })
     }

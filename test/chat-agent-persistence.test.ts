@@ -283,9 +283,9 @@ describe('agent chat contracts and persistence', () => {
     emit.openChat({ projectId: project.id, approvalId: item.id })
     repo.removeChatSchedule(plan.id)
     expect(local.slice(1).map((e) => [e.type, e.localOnly])).toEqual([
-      ['chatScheduleChanged', true], ['chatApprovalChanged', true], ['openChat', true], ['chatScheduleRemoved', true]
+      ['chatScheduleChanged', true], ['chatApprovalChanged', false], ['openChat', true], ['chatScheduleRemoved', true]
     ])
-    expect(remote.map((e) => e.type)).toEqual(['chatChanged'])
+    expect(remote.map((e) => e.type)).toEqual(['chatChanged', 'chatApprovalChanged'])
     expect(eventsSince(seq)).toMatchObject({ gap: false, events: remote })
     expect(resume(requireDevice('phone'), state.epoch, state.seq)).toMatchObject({ events: remote })
     const publicState = snapshot(requireDevice('phone'))

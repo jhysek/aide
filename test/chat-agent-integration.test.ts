@@ -55,7 +55,7 @@ const MOBILE = {
   providers: ['claude', 'codex', 'gemini', 'openrouter'],
   activity: ['progress', 'tool', 'error'],
   columns: ['backlog', 'in_progress', 'review', 'done'],
-  events: ['projectChanged', 'projectRemoved', 'taskChanged', 'taskRemoved', 'chatChanged', 'chatCleared', 'chatConversationChanged', 'chatConversationRemoved', 'runChanged', 'runEvent']
+  events: ['projectChanged', 'projectRemoved', 'taskChanged', 'taskRemoved', 'chatChanged', 'chatCleared', 'chatConversationChanged', 'chatConversationRemoved', 'chatApprovalChanged', 'runChanged', 'runEvent']
 } as const
 const mobileMessage = z.object({
   id: z.string(), projectId: z.string(), sequence: z.number(), role: z.enum(MOBILE.roles),
@@ -348,13 +348,15 @@ describe('Agent mode end to end', () => {
     repo.setChatTurnChanges(third.id, [{ repo: '', path: 'app.txt', status: 'modified' }], [{ id: 'SENTINEL-CHECKPOINT-91c2', ref: 'refs/aide/chat/SENTINEL-REF-44d1', expiresAt: Date.now() + 60_000 }])
     const payloads = await remotePayloads()
     assertMobileCompatible(payloads, [...secrets, ...activitySecrets, 'SENTINEL-FINGERPRINT-7f3a', 'SENTINEL-CHECKPOINT-91c2', 'SENTINEL-REF-44d1'])
-    expect(JSON.stringify(payloads)).not.toContain(sentinel.id)
+    expect(payloads.live).toContainEqual(expect.objectContaining({ type: 'chatApprovalChanged', payload: sentinel }))
+    expect(JSON.stringify([payloads.snapshot, payloads.syncSnapshot])).not.toContain(sentinel.id)
 
-    // Approval and schedule events exist locally but are localOnly and never reach remote/replay.
-    const localOnly = local.filter((e) => ['chatApprovalChanged', 'chatScheduleChanged', 'chatScheduleRemoved', 'openChat'].includes(e.type))
-    expect(localOnly.map((e) => e.type)).toEqual(expect.arrayContaining(['chatApprovalChanged', 'chatScheduleChanged']))
+    // Schedule events exist locally but are localOnly and never reach remote/replay.
+    const localOnly = local.filter((e) => ['chatScheduleChanged', 'chatScheduleRemoved', 'openChat'].includes(e.type))
+    expect(localOnly.map((e) => e.type)).toEqual(expect.arrayContaining(['chatScheduleChanged']))
     expect(localOnly.every((e) => e.localOnly)).toBe(true)
-    expect(Object.keys(operations).filter((op) => /approv|reject|undo|schedule|viewState/i.test(op))).toEqual([])
+    expect(Object.keys(operations).filter((op) => /approv|reject|undo|schedule|viewState/i.test(op)).sort())
+      .toEqual(['chat.approvals', 'chat.approve', 'chat.reject'])
   }, 30_000)
 
   it('Consult keeps read-only JSON Backlog tasks; JSON tasks from an Agent turn are never executed', async () => {

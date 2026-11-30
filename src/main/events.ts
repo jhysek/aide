@@ -51,7 +51,7 @@ export const emit = {
   chatConversationRemoved: (projectId: string, conversationId: string) => publish('chatConversationRemoved', { projectId, conversationId }, projectId),
   chatScheduleChanged: (schedule: EventPayloads['chatScheduleChanged']) => publish('chatScheduleChanged', schedule, schedule.projectId, true),
   chatScheduleRemoved: (id: string, projectId: string) => publish('chatScheduleRemoved', { id, projectId }, projectId, true),
-  chatApprovalChanged: (approval: EventPayloads['chatApprovalChanged']) => publish('chatApprovalChanged', approval, approval.projectId, true),
+  chatApprovalChanged: (approval: EventPayloads['chatApprovalChanged']) => publish('chatApprovalChanged', approval, approval.projectId),
   openChat: (payload: EventPayloads['openChat']) => publish('openChat', payload, payload.projectId, true),
   chatCleared: (projectId: string, conversationId?: string | null) =>
     publish('chatCleared', { projectId, ...(conversationId !== undefined ? { conversationId } : {}) }, projectId),

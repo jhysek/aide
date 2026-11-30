@@ -11,6 +11,7 @@ import { chat } from '../services/chat'
 import { repos, resolveRepo, statusAll, assertRepoFile, discardFiles as discardRepoFiles } from '../services/repos'
 import { isNested } from '../git/repos'
 import { relative, resolve } from 'node:path'
+import { operationContext } from '../services/operationContext'
 import { ServiceError } from '../services/errors'
 import { commandStatus, lookupCommand } from './commands'
 import { snapshot, resume } from './sync'
@@ -188,6 +189,20 @@ const knownProjectRepo = (p: { projectId: string; repoPath: string }) => {
 }
 const openrouterBudget = (): OpenRouterBudget => budget()
 
+const approvalParams = { ...project, approvalId: v.id }
+function projectApproval(p: { projectId: string; approvalId: string }) {
+  const approval = repo.getChatApproval(p.approvalId)
+  if (!approval || approval.projectId !== p.projectId) throw new ServiceError('not_found', 'Approval not found in this project.')
+  return approval
+}
+/** Tokens are only ever entered on the desktop, so there is no remote `secret` param. */
+const remotelyApprovable = (p: { projectId: string; approvalId: string }) => {
+  const { action } = projectApproval(p)
+  if (action.kind === 'mcp_add' && (action.auth.kind === 'bearer' || action.auth.kind === 'header')) {
+    throw new ServiceError('forbidden', 'This approval requires a token. Approve it on the desktop.')
+  }
+}
+
 /** Deliberate allowlist, independent of AideApi. Local dialogs, arbitrary shell,
  * deploy commands, MCP settings, project removal, subscriptions/logins, the
  * OpenRouter key and remote-access settings stay local. Global model settings and
@@ -195,7 +210,9 @@ const openrouterBudget = (): OpenRouterBudget => budget()
  * commit, discard, push and deploy are available to controlling devices for registered
  * repositories only; file paths must stay inside the repo, outside .aide/ and nested
  * repos, and discard needs an explicit file list. Terminal
- * access is available to controlling devices only when explicitly enabled.
+ * access is available to controlling devices only when explicitly enabled. Chat
+ * approvals can be decided by controlling devices, except that approvals requiring
+ * a secret token can only be rejected remotely, not approved.
  */
 export const operations: Readonly<Record<string, Operation>> = Object.freeze({
   'terminal.open': operation('interactive', v.object({ ...project, ...size }), (p, { device }) => openRemoteTerminal(device.id, p.projectId, repo.getProject(p.projectId).path, p.cols, p.rows), terminalAccess),
@@ -234,6 +251,11 @@ export const operations: Readonly<Record<string, Operation>> = Object.freeze({
   'chat.conversations': operation('query', v.object(project), (p) => chat.conversations(p.projectId)),
   'chat.createConversation': operation('mutation', v.object({ ...project, title: v.optional(v.string(120)) }), (p) => chat.createConversation(p.projectId, p.title)),
   'chat.deleteConversation': operation('mutation', v.object({ ...project, conversationId: v.id }), (p) => chat.deleteConversation(p.projectId, p.conversationId)),
+  'chat.approvals': operation('query', v.object(project), (p) => chat.approvals(p.projectId)),
+  // Execution is deferred by approve(). Leave the request context so the action runs like a desktop approval
+  // and cannot overwrite this command's receipt; the dispatcher has just authorized the decision.
+  'chat.approve': operation('mutation', v.object(approvalParams), (p) => operationContext.exit(() => chat.approve(p.approvalId)), remotelyApprovable),
+  'chat.reject': operation('mutation', v.object({ ...approvalParams, note: v.optional(v.string(4000)) }), (p) => chat.reject(p.approvalId, p.note), projectApproval),
   'documents.list': operation('query', v.object(project), (p) => listDocuments(repo.getProject(p.projectId), repo.listTasks(p.projectId))),
   'documents.read': operation('query', v.object({ ...project, path: v.string(4096, true) }), (p) => {
     const project = repo.getProject(p.projectId)
