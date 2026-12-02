@@ -77,6 +77,7 @@ export function CommandPalette() {
                   <Item icon={<Settings2 size={14} />} onSelect={run(() => set({ globalSettingsOpen: true, globalSettingsTab: 'workers' }))}>Settings: Models &amp; tiers</Item>
                   <Item icon={<Settings2 size={14} />} onSelect={run(() => set({ globalSettingsOpen: true, globalSettingsTab: 'openrouter' }))}>Settings: OpenRouter &amp; spending</Item>
                   <Item icon={<Settings2 size={14} />} onSelect={run(() => set({ globalSettingsOpen: true, globalSettingsTab: 'remote' }))}>Settings: Remote access</Item>
+                  <Item icon={<Settings2 size={14} />} onSelect={run(() => set({ globalSettingsOpen: true, globalSettingsTab: 'mcpAccess' }))}>Settings: Marvin / MCP access</Item>
                   {SHOW_MCP_SETTINGS && <Item icon={<Settings2 size={14} />} onSelect={run(() => set({ globalSettingsOpen: true, globalSettingsTab: 'mcp' }))}>Settings: MCP servers</Item>}
                   <Item icon={<FolderPlus size={14} />} onSelect={run(() => void createProject())}>
                     Add project folder

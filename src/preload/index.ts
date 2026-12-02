@@ -77,6 +77,14 @@ const api: AideApi = {
     onPairing: subscribe(IPC.evRemoteAccessPairing),
     onDevices: subscribe(IPC.evRemoteAccessDevices)
   },
+  mcpAccess: {
+    getSettings: invoke('mcpAccess.getSettings') as AideApi['mcpAccess']['getSettings'],
+    setSettings: invoke('mcpAccess.setSettings') as AideApi['mcpAccess']['setSettings'],
+    getStatus: invoke('mcpAccess.getStatus') as AideApi['mcpAccess']['getStatus'],
+    rotateToken: invoke('mcpAccess.rotateToken') as AideApi['mcpAccess']['rotateToken'],
+    getAudit: invoke('mcpAccess.getAudit') as AideApi['mcpAccess']['getAudit'],
+    onStatus: subscribe(IPC.evMcpAccessStatus)
+  },
   projects: {
     list: invoke(IPC.projectsList) as AideApi['projects']['list'],
     create: invoke(IPC.projectsCreate) as AideApi['projects']['create'],

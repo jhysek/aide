@@ -6,7 +6,7 @@ import { getDb, schema } from '../../db'
 import { subscribe } from '../../events'
 import { activeDevices } from './store'
 import { allowsProject, lookupDevice } from '../devices'
-import { purgeNotifications } from '../notifications'
+import { purgeNotifications, taskNotificationKinds } from '../notifications'
 import { taskWatchers, unwatchTask } from '../watches'
 import { isPhoneBackgrounded } from '../presence'
 import { isDesktopUserActive } from './desktopActivity'
@@ -57,14 +57,7 @@ export class RemotePush {
     for (const task of getDb().select().from(schema.tasks).all()) this.previous.set(task.id, this.kinds(task))
     this.unsubscribe = subscribe((event) => { try { this.event(event) } catch { /* Never affect task execution. */ } })
   }
-  private kinds(task: { column: string; runState: string }): Set<NotificationKind> {
-    const kinds = new Set<NotificationKind>()
-    if (task.column === 'review' && task.runState === 'waiting') kinds.add('review_requested')
-    if (task.column === 'done') kinds.add('task_completed')
-    if (task.runState === 'failed') kinds.add('task_failed')
-    if (task.runState === 'needs_input') kinds.add('input_required')
-    return kinds
-  }
+  private kinds(task: { column: string; runState: string }): Set<NotificationKind> { return taskNotificationKinds(task) }
   private event(event: AideEvent): void {
     if (event.type === 'taskRemoved') { this.previous.delete(event.payload.id); unwatchTask(event.payload.id); return }
     if (event.type !== 'taskChanged' && event.type !== 'runChanged') return

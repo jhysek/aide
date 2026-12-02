@@ -4,6 +4,7 @@ import { getKeepAwake, setKeepAwake, setKeepAwakeUntilFinished } from '../power/
 import { getNotification } from './notifications'
 import { setPhoneForeground } from './presence'
 import { setChatOrigin, watchTask } from './watches'
+import { LOCAL_MCP_DEVICE_ID } from '../mcpServer/device'
 import * as repo from '../repo'
 import { listDocuments, readDocument } from '../documents'
 import { tasks, assertTaskInProject, assertRunInTask } from '../services/tasks'
@@ -49,7 +50,8 @@ function operation<P extends Record<string, unknown>>(kind: Operation['kind'], v
 /** Subscribes the calling phone to the task's notifications once the operation has succeeded. */
 async function watched<T>(result: T | Promise<T>, { device }: Context, taskId: (value: T) => string): Promise<T> {
   const value = await result
-  watchTask(taskId(value), device.id)
+  // The local MCP pseudo-device polls get_changes; it must never own phone watches.
+  if (device.id !== LOCAL_MCP_DEVICE_ID) watchTask(taskId(value), device.id)
   return value
 }
 const project = { projectId: v.id }
@@ -85,6 +87,7 @@ const dimension = (min: number, max: number): v.Validator<number> => (value) => 
 const size = { cols: dimension(20, 400), rows: dimension(5, 200) }
 const terminal = { ...project, terminalId: v.string(300, true) }
 const terminalAccess = (p: { projectId: string; terminalId?: string }, { device }: Context) => {
+  if (device.id === LOCAL_MCP_DEVICE_ID) throw new ServiceError('forbidden', 'Terminal access is not available to this device.')
   requireTerminalAccess()
   if (p.terminalId !== undefined && p.terminalId !== remoteTerminalId(device.id, p.projectId)) throw new ServiceError('forbidden', 'Terminal belongs to another device or project.')
 }
@@ -322,7 +325,7 @@ export const operations: Readonly<Record<string, Operation>> = Object.freeze({
   'chat.send': operation('mutation', v.object({ ...project, content: v.string(32_000), images: v.optional(v.images), conversationId: v.optional(v.id) }), (p, { device }) => {
     const snapshot = chat.send(p.projectId, p.content, p.images, p.conversationId) as ChatSnapshot
     // Recorded before the turn executes (it is deferred with setImmediate).
-    if (snapshot.activeMessageId) setChatOrigin(snapshot.activeMessageId, device.id)
+    if (snapshot.activeMessageId && device.id !== LOCAL_MCP_DEVICE_ID) setChatOrigin(snapshot.activeMessageId, device.id)
     return snapshot
   }),
   'chat.cancel': operation('mutation', v.object({ ...project, messageId: v.id }), (p) => chat.cancel(p.projectId, p.messageId), (p) => {

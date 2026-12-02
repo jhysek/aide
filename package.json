@@ -16,6 +16,7 @@
     "icons": "node scripts/generate-icons.mjs"
   },
   "dependencies": {
+    "@modelcontextprotocol/sdk": "1.32.2",
     "@playwright/mcp": "0.0.86",
     "better-sqlite3": "^13.2.0",
     "drizzle-orm": "^0.45.4",

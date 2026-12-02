@@ -31,6 +31,7 @@ import type { PublicChatScheduleSpec } from './chatSchedule'
 export interface AideApi {
   openrouter: import('./openrouter').OpenRouterApi
   remoteAccess: import('./remoteAccess').RemoteAccessApi
+  mcpAccess: import('./mcpAccess').McpAccessApi
   mcp: import('./mcp').McpApi
   subscriptions: import('./subscriptions').SubscriptionsApi
   backup: import('./backup').BackupApi
@@ -199,6 +200,7 @@ export const IPC = {
   evRemoteAccessStatus: 'remoteAccess:status',
   evRemoteAccessPairing: 'remoteAccess:pairing',
   evRemoteAccessDevices: 'remoteAccess:devices',
+  evMcpAccessStatus: 'mcpAccess:status',
   projectsList: 'projects:list',
   projectsCreate: 'projects:create',
   projectsUpdate: 'projects:update',

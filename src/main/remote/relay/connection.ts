@@ -1,5 +1,6 @@
 import type { PairingResult, RemoteAccessSettings, RemoteAccessStatus, RemotePhone } from '@shared/remoteAccess'
 import { lookupDevice, revokeDevice } from '../devices'
+import { LOCAL_MCP_DEVICE_ID } from '../../mcpServer/device'
 import { purgeNotifications } from '../notifications'
 import { activeDevices, allDevices, cleanStalePins, completePin, localRevoke, persistPin, phoneView, renamePhone, revokeAcknowledged } from './store'
 import { getSettings, relayUrl, saveSettings, DEFAULT_RELAY_URL } from './settings'
@@ -179,6 +180,8 @@ export class RemoteAccess {
       this.crypto = crypto
       // Persist revocations before replacing the identity, including on another relay.
       for (const device of allDevices()) {
+        // The local MCP pseudo-device is not a relay peer; its access is managed in its own settings.
+        if (device.id === LOCAL_MCP_DEVICE_ID) continue
         if (device.revokedAt === null) revokeDevice(device.id)
         // A replacement identity cannot revoke relations owned by the old one.
         revokeAcknowledged(device.id)

@@ -2,6 +2,7 @@ import { refreshCatalog } from './openrouter/catalog'
 import { reconcile } from './openrouter/ledger'
 import { openRouterClient } from './openrouter/client'
 import { startRemoteAccess, stopRemoteAccess } from './remote/relay'
+import { startMcpAccess, stopMcpAccess } from './mcpServer'
 import { join } from 'node:path'
 import { configureMcpStorage } from './mcp/registry'
 import { configureMcpOAuth, getMcpOAuth } from './mcp/oauth'
@@ -110,6 +111,7 @@ app.whenReady().then(async () => {
   void reconcile()
   setInterval(() => { void reconcile() }, 60_000).unref()
   startRemoteAccess()
+  startMcpAccess()
   createWindow()
   startChatNotifications(() => {
     if (!BrowserWindow.getAllWindows().length) createWindow()
@@ -141,6 +143,7 @@ app.on('before-quit', (event) => {
   stopChatNotifications()
   getMcpOAuth().cancelAll()
   stopRemoteAccess()
+  stopMcpAccess()
   cancelAllChats()
   cancelAll()
   stopKeepAwake()
