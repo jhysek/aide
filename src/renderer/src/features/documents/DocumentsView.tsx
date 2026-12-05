@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
-import { FileText, FolderOpen, History, ListTodo, LoaderCircle, Plus, Trash2 } from 'lucide-react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { ChevronDown, ChevronRight, FileText, Folder, FolderGit2, FolderOpen, History, ListTodo, LoaderCircle, Plus, Trash2 } from 'lucide-react'
 import { toast } from 'sonner'
 import { docsDir, type Project, type ProjectDocument } from '@shared/types'
 import { Button, Dialog } from '@/components/ui'
@@ -10,6 +10,42 @@ import { useStore } from '@/store/useStore'
 import { Timeline } from '@/features/task/Timeline'
 import { FollowUpComposer } from '@/features/task/FollowUpComposer'
 import { NeedsInputPanel } from '@/features/task/NeedsInputPanel'
+import { ancestorKeys, buildDocumentTree, documentCount, type DocumentFolder } from './documentTree'
+
+function DocumentItem({ doc, selected, onChoose }: { doc: ProjectDocument; selected: boolean; onChoose: (path: string) => void }) {
+  const running = useStore((s) => (doc.taskId ? s.tasks[doc.taskId]?.runState === 'running' : false))
+  return (
+    <button onClick={() => onChoose(doc.path)} className={cn('mb-1 w-full rounded-lg p-3 text-left transition-colors hover:bg-white/5', selected && 'bg-white/7')}>
+      <div className="flex items-center gap-2 text-[13px] font-medium text-fg">
+        {running ? <LoaderCircle size={13} className="shrink-0 animate-spin text-accent" /> : <FileText size={13} className="shrink-0 text-muted" />}
+        <span className="truncate">{doc.title}</span>
+      </div>
+      <p className="mt-1 truncate font-mono text-[10px] text-faint" title={doc.path}>{doc.path}</p>
+      <p className="mt-1 text-[11px] text-muted">{timeAgo(doc.modifiedAt)}</p>
+    </button>
+  )
+}
+
+function FolderNode({ folder, collapsed, selected, onToggle, onChoose }: { folder: DocumentFolder; collapsed: Set<string>; selected: string | null; onToggle: (key: string) => void; onChoose: (path: string) => void }) {
+  const open = !collapsed.has(folder.key)
+  const Icon = folder.repo ? FolderGit2 : open ? FolderOpen : Folder
+  return (
+    <div className="mb-1">
+      <button onClick={() => onToggle(folder.key)} aria-expanded={open} className="flex w-full items-center gap-1.5 rounded-lg px-2 py-1.5 text-left text-[12px] font-medium text-fg transition-colors hover:bg-white/5">
+        {open ? <ChevronDown size={13} className="shrink-0 text-muted" /> : <ChevronRight size={13} className="shrink-0 text-muted" />}
+        <Icon size={13} className="shrink-0 text-muted" />
+        <span className="truncate">{folder.name}</span>
+        <span className="ml-auto text-[11px] text-faint">{documentCount(folder)}</span>
+      </button>
+      {open && (
+        <div className="ml-2 border-l border-line pl-1">
+          {folder.folders.map((f) => <FolderNode key={f.key} folder={f} collapsed={collapsed} selected={selected} onToggle={onToggle} onChoose={onChoose} />)}
+          {folder.documents.map((doc) => <DocumentItem key={doc.path} doc={doc} selected={doc.path === selected} onChoose={onChoose} />)}
+        </div>
+      )}
+    </div>
+  )
+}
 
 export function DocumentsView({ project }: { project: Project }) {
   const tasks = useStore((s) => s.tasks)
@@ -22,6 +58,7 @@ export function DocumentsView({ project }: { project: Project }) {
   const [deleting, setDeleting] = useState<ProjectDocument | null>(null)
   const [deleteBusy, setDeleteBusy] = useState(false)
   const [revisionsOpen, setRevisionsOpen] = useState(false)
+  const [collapsed, setCollapsed] = useState<Set<string>>(new Set())
   const generation = useRef(0)
   const choose = useCallback((path: string | null) => {
     useStore.setState((s) => ({ selectedDocument: { ...s.selectedDocument, [project.id]: path } }))
@@ -52,6 +89,18 @@ export function DocumentsView({ project }: { project: Project }) {
     const offRemoved = window.aide.on.taskRemoved(({ projectId }) => { if (projectId === project.id) void refresh() })
     return () => { generation.current++; off(); offRemoved(); window.removeEventListener('focus', focus) }
   }, [refresh, project.id])
+
+  const tree = useMemo(() => buildDocumentTree(documents, docsDir(project.settings)), [documents, project.settings])
+  const toggle = useCallback((key: string) => setCollapsed((c) => {
+    const next = new Set(c)
+    if (!next.delete(key)) next.add(key)
+    return next
+  }), [])
+  useEffect(() => {
+    if (!selected) return
+    const keys = ancestorKeys(tree, selected)
+    setCollapsed((c) => (keys.some((k) => c.has(k)) ? new Set([...c].filter((k) => !keys.includes(k))) : c))
+  }, [selected, tree])
 
   const document = documents.find((d) => d.path === selected)
   const linkedTask = document?.taskId ? tasks[document.taskId] : undefined
@@ -109,16 +158,10 @@ export function DocumentsView({ project }: { project: Project }) {
               <p>Choose “Create plan” when creating a task. The agent saves a Markdown plan in <span className="font-mono">{docsDir(project.settings)}/</span>.</p>
               <Button variant="secondary" size="sm" onClick={newPlan}>New plan</Button>
             </div>
-          ) : documents.map((doc) => (
-            <button key={doc.path} onClick={() => choose(doc.path)} className={cn('mb-1 w-full rounded-lg p-3 text-left transition-colors hover:bg-white/5', doc.path === selected && 'bg-white/7')}>
-              <div className="flex items-center gap-2 text-[13px] font-medium text-fg">
-                {doc.taskId && tasks[doc.taskId]?.runState === 'running' ? <LoaderCircle size={13} className="shrink-0 animate-spin text-accent" /> : <FileText size={13} className="shrink-0 text-muted" />}
-                <span className="truncate">{doc.title}</span>
-              </div>
-              <p className="mt-1 truncate font-mono text-[10px] text-faint" title={doc.path}>{doc.path}</p>
-              <p className="mt-1 text-[11px] text-muted">{timeAgo(doc.modifiedAt)}</p>
-            </button>
-          ))}
+          ) : <>
+            {tree.folders.map((f) => <FolderNode key={f.key} folder={f} collapsed={collapsed} selected={selected} onToggle={toggle} onChoose={choose} />)}
+            {tree.documents.map((doc) => <DocumentItem key={doc.path} doc={doc} selected={doc.path === selected} onChoose={choose} />)}
+          </>}
         </div>
       </aside>
       <section className="flex min-w-0 flex-1 flex-col">

@@ -1,13 +1,29 @@
 import { randomBytes } from 'node:crypto'
-import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
+import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { basename, dirname, relative, sep, win32 } from 'node:path'
-import { docsDir, type Project, type ProjectDocument, type Task } from '@shared/types'
+import { DEFAULT_DOCS_DIR, docsDir, type Project, type ProjectDocument, type Task } from '@shared/types'
 import { projectPath } from './git/paths'
 
 export const MAX_DOCUMENT_BYTES = 2 * 1024 * 1024
 
 function directory(project: Project): string {
   return projectPath(project.path, docsDir(project.settings))
+}
+
+/** `<child>/docs` folders of direct, non-hidden, real project subfolders (e.g. repositories). */
+function nestedDocsDirs(project: Project): string[] {
+  const dirs: string[] = []
+  let entries
+  try { entries = readdirSync(project.path, { withFileTypes: true }) } catch { return dirs }
+  for (const entry of entries) {
+    if (!entry.isDirectory() || entry.isSymbolicLink() || entry.name.startsWith('.') || entry.name === 'node_modules') continue
+    try {
+      const dir = projectPath(project.path, `${entry.name}/${DEFAULT_DOCS_DIR}`)
+      const stat = lstatSync(dir)
+      if (stat.isDirectory() && !stat.isSymbolicLink()) dirs.push(dir)
+    } catch { /* No usable docs folder here. */ }
+  }
+  return dirs
 }
 
 /** Saved task documents stay project-relative even when the documents folder changes. */
@@ -24,7 +40,17 @@ export function documentFile(project: Project, path: string, linkedTasks: Task[]
   const normalized = relative(project.path, file).split(sep).join('/')
   if (linkedTasks.some((t) => t.mode === 'plan' && t.documentPath === normalized)) return file
   const dir = directory(project)
-  projectPath(dir, relative(dir, file))
+  try {
+    projectPath(dir, relative(dir, file))
+  } catch (error) {
+    const first = normalized.match(new RegExp(`^([^/.][^/]*)/${DEFAULT_DOCS_DIR}/`))?.[1]
+    if (!first || first === 'node_modules') throw error
+    try {
+      const nested = projectPath(project.path, `${first}/${DEFAULT_DOCS_DIR}`)
+      if (lstatSync(projectPath(project.path, first)).isSymbolicLink() || lstatSync(nested).isSymbolicLink()) throw error
+      projectPath(nested, relative(nested, file))
+    } catch { throw error }
+  }
   return file
 }
 
@@ -102,6 +128,7 @@ export function listDocuments(project: Project, tasks: Task[]): ProjectDocument[
     }
   }
   if (existsSync(dir)) walk(dir, 0)
+  for (const nested of nestedDocsDirs(project)) walk(nested, 0)
   for (const path of linked.keys()) {
     if (!path) continue
     try { add(path) } catch { /* Missing or unsafe saved links must not hide the other documents. */ }
