@@ -156,7 +156,7 @@ export function AgentChip({ provider, label, className }: { provider: Provider; 
 const RUN_STATE_STYLE: Record<RunState, { label: string; cls: string; dot: string }> = {
   idle: { label: 'Idle', cls: 'text-muted border-line bg-white/[0.03]', dot: 'bg-faint' },
   running: { label: 'Running', cls: 'text-running border-running/30 bg-running/10', dot: 'bg-running animate-pulse-dot' },
-  waiting: { label: 'Waiting for you', cls: 'text-waiting border-waiting/30 bg-waiting/10', dot: 'bg-waiting' },
+  waiting: { label: 'Ready for review', cls: 'text-success border-success/30 bg-success/10', dot: 'bg-success' },
   needs_input: { label: 'Needs input', cls: 'text-waiting border-waiting/40 bg-waiting/15', dot: '' },
   failed: { label: 'Failed', cls: 'text-failed border-failed/30 bg-failed/10', dot: 'bg-failed' }
 }

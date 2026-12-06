@@ -81,7 +81,7 @@ import {
   generatedImagesBlock,
   imageGeneratorPrompt,
   parseImageRequests,
-  parseDispatch,
+  parseDispatchOutcome,
   extractNeedsInput,
   extractTaskRequests,
   humanFeedbackPrompt,
@@ -99,6 +99,7 @@ import {
   parseReferenceFiles,
   repoTaskDescription,
   workerPrompt,
+  type DispatchOutcome,
   type DispatchPlan,
   type TaskRequest,
   type RepoContext,
@@ -1054,6 +1055,10 @@ async function runPipeline(ctl: Control, taskId: string, opts: StartOptions): Pr
           finishNeedsInput(taskId, result.needsInput, isPermissionQuestionText(result.needsInput) ? 'permission' : 'question')
           return
         }
+        if ('answered' in result) {
+          finishWaiting(taskId, clipStatusAnswer(result.answered), { dispatchPlan: null })
+          return
+        }
         if (result.split) return
         task = result.task
         dispatched = result.plan
@@ -1798,7 +1803,7 @@ async function dispatchTask(
   previousFailure: string | null,
   feedbackImages: string[],
   feedbackDocuments: string[]
-): Promise<{ needsInput: string } | { split: true } | { split: false; task: Task; plan: OrchestratorPlan; created: boolean }> {
+): Promise<{ needsInput: string } | { answered: string } | { split: true } | { split: false; task: Task; plan: OrchestratorPlan; created: boolean }> {
   const { agents } = project.settings
   const workers = resolveWorkers(agents.workers)
   let plan = task.dispatchPlan
@@ -1806,6 +1811,7 @@ async function dispatchTask(
     repo.updateTask(task.id, { dispatchPlan: null })
     plan = null
   }
+  let outcome: DispatchOutcome | null = null
   if (!plan) {
     const rootCtx = await loadProjectContext(project.path)
     const wantTools = projectToolsEnabled(project)
@@ -1830,7 +1836,8 @@ async function dispatchTask(
       jsonSchema: dispatchSchema(),
       readOnly: true
     })
-    plan = parseDispatch(res, repos, { projectPath: project.path, hidden: project.settings.hiddenRepos ?? [] })
+    outcome = parseDispatchOutcome(res, repos, { projectPath: project.path, hidden: project.settings.hiddenRepos ?? [] })
+    plan = outcome.plan
     if (!plan.question && plan.assignments.length) repo.updateTask(task.id, { dispatchPlan: plan })
   }
   const runId = repo.listRuns(task.id).at(-1)?.id
@@ -1839,8 +1846,13 @@ async function dispatchTask(
     note(`Question for you: ${plan.question}`)
     return { needsInput: plan.question }
   }
+  if (outcome?.kind === 'answered') {
+    note(outcome.answer)
+    return { answered: outcome.answer }
+  }
   if (!plan.assignments.length) {
-    throw new Error(`Dispatch repository failed in ${project.path}: orchestrator did not pick any repository for this task (and did not create a new one)${plan.summary ? `: ${plan.summary}` : ''}`)
+    const summary = plan.summary.trim()
+    throw new Error(`Dispatch repository failed in ${project.path}: orchestrator did not pick any repository for this task (and did not create a new one)${summary ? `: ${summary}` : ''}`)
   }
   if (task.agentGuard && plan.assignments.some((a) => a.newRepo || a.repo === WORKSPACE_TARGET || !repos.includes(a.repo))) {
     throw new Error('Guarded tasks require an existing project repository; workspace and new repositories are not supported')
@@ -2021,8 +2033,13 @@ async function isFreshRepo(abs: string): Promise<boolean> {
   }
 }
 
-function finishWaiting(taskId: string, statusText: string): void {
-  repo.updateTask(taskId, { column: 'review', runState: 'waiting', statusText })
+function clipStatusAnswer(answer: string, maxChars = 300): string {
+  const text = answer.replace(/\s+/g, ' ').trim()
+  return text.length > maxChars ? `${text.slice(0, maxChars - 1).trimEnd()}…` : text
+}
+
+function finishWaiting(taskId: string, statusText: string, extra: Partial<Task> = {}): void {
+  repo.updateTask(taskId, { column: 'review', runState: 'waiting', needsInputKind: null, statusText, ...extra })
 }
 
 const MAX_NEEDS_INPUT_CHARS = 20_000

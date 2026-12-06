@@ -16,7 +16,10 @@ vi.mock('@/components/ImageAttachments', async () => await import('../src/render
 vi.mock('@/features/task/useTaskRuns', () => ({ useTaskRuns: mockUseTaskRuns }))
 vi.mock('../src/renderer/src/features/task/useTaskRuns', () => ({ useTaskRuns: mockUseTaskRuns }))
 vi.mock('@/store/useStore', () => ({
-  useStore: (selector: (s: unknown) => unknown) => selector({ models: [] })
+  useStore: (selector: (s: unknown) => unknown) => selector({ models: [], set: vi.fn(), tasks: {} })
+}))
+vi.mock('../src/renderer/src/store/useStore', () => ({
+  useStore: (selector: (s: unknown) => unknown) => selector({ models: [], set: vi.fn(), tasks: {} })
 }))
 
 import {
@@ -29,6 +32,8 @@ import {
 } from '../src/renderer/src/features/task/needsInput'
 import { NeedsInputPanel } from '../src/renderer/src/features/task/NeedsInputPanel'
 import { Timeline } from '../src/renderer/src/features/task/Timeline'
+import { RunStateBadge } from '../src/renderer/src/components/ui/index'
+import { TaskCardView } from '../src/renderer/src/features/board/TaskCard'
 
 function makeTask(overrides: Partial<Task> = {}): Task {
   return {
@@ -412,5 +417,50 @@ describe('Timeline question rendering', () => {
     expect(html).toContain('<code>strict</code>')
     expect(html).toContain('Can I run migrations?')
     expect(html).not.toContain('&lt;needs_input')
+  })
+})
+
+describe('RunStateBadge and TaskCardView state styling', () => {
+  it('renders green Ready for review for waiting, amber Needs input for needs_input, and red Failed for failed', () => {
+    const waitingBadge = renderToStaticMarkup(createElement(RunStateBadge, { state: 'waiting' }))
+    expect(waitingBadge).toContain('Ready for review')
+    expect(waitingBadge).toContain('text-success')
+    expect(waitingBadge).toContain('bg-success')
+    expect(waitingBadge).not.toContain('Waiting for you')
+    expect(waitingBadge).not.toContain('text-waiting')
+
+    const needsInputBadge = renderToStaticMarkup(createElement(RunStateBadge, { state: 'needs_input' }))
+    expect(needsInputBadge).toContain('Needs input')
+    expect(needsInputBadge).toContain('text-waiting')
+    expect(needsInputBadge).not.toContain('text-success')
+
+    const failedBadge = renderToStaticMarkup(createElement(RunStateBadge, { state: 'failed' }))
+    expect(failedBadge).toContain('Failed')
+    expect(failedBadge).toContain('text-failed')
+
+    const waitingCard = renderToStaticMarkup(
+      createElement(TaskCardView, {
+        task: makeTask({ column: 'review', runState: 'waiting', repo: null, worktreePath: null, statusText: 'No changes needed.' })
+      })
+    )
+    expect(waitingCard).toContain('border-success/30')
+    expect(waitingCard).toContain('Ready for review')
+    expect(waitingCard).not.toContain('border-waiting')
+
+    const needsInputCard = renderToStaticMarkup(
+      createElement(TaskCardView, {
+        task: makeTask({ column: 'in_progress', runState: 'needs_input', statusText: 'Which option?' })
+      })
+    )
+    expect(needsInputCard).toContain('border-waiting/50')
+    expect(needsInputCard).toContain('Needs input')
+
+    const failedCard = renderToStaticMarkup(
+      createElement(TaskCardView, {
+        task: makeTask({ column: 'in_progress', runState: 'failed', statusText: 'Command failed' })
+      })
+    )
+    expect(failedCard).toContain('border-failed/30')
+    expect(failedCard).toContain('Failed')
   })
 })

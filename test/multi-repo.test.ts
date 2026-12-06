@@ -21,7 +21,7 @@ import { projectInstructions } from '../src/main/orchestration/context'
 import { resolveWorkers } from '../src/main/agents/workers'
 import { pickWorker } from '../src/main/orchestration/routing'
 import { isRunning, startTask } from '../src/main/orchestration/pipeline'
-import { dispatchPrompt, parseDispatch } from '../src/main/orchestration/prompts'
+import { dispatchPrompt, parseDispatch, parseDispatchOutcome } from '../src/main/orchestration/prompts'
 import { tasks as taskService } from '../src/main/services/tasks'
 import { repos as repoService } from '../src/main/services/repos'
 import { createWorktree, validateWorktree } from '../src/main/git/worktrees'
@@ -180,6 +180,36 @@ describe('parseDispatch', () => {
   it('reads JSON from the text when there is no structured output', () => {
     const plan = parseDispatch({ structured: null, finalText: `Here: ${JSON.stringify({ summary: 'x', assignments: [assignment('web')] })}` }, ['api', 'web'])
     expect(plan.assignments.map((a) => a.repo)).toEqual(['web'])
+  })
+  it('distinguishes explicit empty-assignments answers from invalid output or rejected targets', () => {
+    expect(parseDispatchOutcome({ structured: { summary: 'No changes needed.', assignments: [], question: '' }, finalText: '' }, ['api', 'web'])).toMatchObject({
+      kind: 'answered',
+      answer: 'No changes needed.'
+    })
+    expect(parseDispatchOutcome({ structured: { summary: 'Partial answer', assignments: [], question: 'Which env?' }, finalText: '' }, ['api', 'web'])).toMatchObject({
+      kind: 'needs_input',
+      question: 'Which env?'
+    })
+    expect(parseDispatchOutcome({ structured: { summary: '   ', assignments: [], question: '' }, finalText: '' }, ['api', 'web'])).toMatchObject({
+      kind: 'invalid',
+      reason: 'empty_summary'
+    })
+    expect(parseDispatchOutcome({ structured: { summary: 'Looks fine' }, finalText: '' }, ['api', 'web'])).toMatchObject({
+      kind: 'invalid',
+      reason: 'invalid_output'
+    })
+    expect(parseDispatchOutcome({ structured: null, finalText: 'Not JSON at all' }, ['api', 'web'])).toMatchObject({
+      kind: 'invalid',
+      reason: 'invalid_output'
+    })
+    expect(parseDispatchOutcome({ structured: { summary: 'Target unknown', assignments: [assignment('unknown')], question: '' }, finalText: '' }, ['api', 'web'])).toMatchObject({
+      kind: 'invalid',
+      reason: 'rejected_assignments'
+    })
+    expect(parseDispatchOutcome({ structured: { summary: 'Target hidden', assignments: [assignment('web')], question: '' }, finalText: '' }, ['api'], { hidden: ['web'] })).toMatchObject({
+      kind: 'invalid',
+      reason: 'rejected_assignments'
+    })
   })
 })
 
@@ -757,15 +787,17 @@ describe('multi-repo pipeline', () => {
     expect(worker.prompt).toContain('Edit web; the endpoint is GET /hello')
   })
 
-  it('fails clearly when the orchestrator picks no repo', async () => {
-    dispatchAnswer = { summary: 'nothing to do', assignments: [] }
+  it('finishes in review as waiting when the orchestrator answers directly with empty assignments', async () => {
+    dispatchAnswer = { summary: 'nothing to do', assignments: [], question: '' }
     const task = repo.createTask({ projectId: project.id, title: 'Nothing', description: '' })
     startTask(task.id)
-    await settle()
+    const tasks = await settle()
+    expect(tasks).toHaveLength(1)
     const t = repo.getTask(task.id)
-    expect(t.runState).toBe('failed')
-    expect(t.statusText).toContain('did not pick any repository')
-    expect(t.repo).toBeNull()
+    expect(t).toMatchObject({ column: 'review', runState: 'waiting', needsInputKind: null, dispatchPlan: null, repo: null, worktreePath: null, statusText: 'nothing to do' })
+    expect(t.statusText).not.toContain('Dispatch repository failed')
+    expect(calls).toHaveLength(1)
+    expect(calls[0].readOnly).toBe(true)
   })
 
   it('creates a new repository next to an existing one and runs a worker in each', async () => {
@@ -821,14 +853,66 @@ describe('multi-repo pipeline', () => {
     expect(calls.filter((c) => (c.jsonSchema as any)?.properties?.instructions && !(c.jsonSchema as any)?.properties?.assignments)).toHaveLength(0)
   })
 
-  it('fails clearly in a folder without any repo when nothing is picked or created', async () => {
-    dispatchAnswer = { summary: 'no repo', assignments: [] }
+  it('finishes in review as waiting in a folder without any repo when answering directly', async () => {
+    dispatchAnswer = { summary: 'no repo', assignments: [], question: '' }
     const empty = join(dir, 'empty')
     mkdirSync(empty)
     const p = repo.createProject('empty', empty)
     const task = repo.createTask({ projectId: p.id, title: 'x', description: '' })
     startTask(task.id)
     for (let i = 0; i < 100 && (isRunning(task.id) || repo.getTask(task.id).runState === 'running'); i++) await new Promise((r) => setTimeout(r, 20))
-    expect(repo.getTask(task.id).statusText).toContain('did not pick any repository')
+    expect(repo.getTask(task.id)).toMatchObject({ column: 'review', runState: 'waiting', needsInputKind: null, dispatchPlan: null, repo: null, statusText: 'no repo' })
+    expect(calls).toHaveLength(1)
+  })
+
+  it('preserves long direct answers with paths and bullets in run history and clears prior needsInputKind', async () => {
+    const longAnswer = [
+      'Ano. Bauhaus API ingest při úplném běhu porovná aktuální katalog s nabídkami v DB.',
+      '• Běhy s `--limit`, `--sku` nebo `--query` nic nemažou; stejně tak `--dry-run`.',
+      `• Detaily jsou v \`test/bauhaus_api_ingest_test.rb:69\` a \`app/services/feed_ingest/publisher.rb:282\`. ${'Ověřeno čtením kódu. '.repeat(25).trim()}`
+    ].join('\n')
+    dispatchAnswer = { summary: longAnswer, assignments: [], question: '' }
+    const task = repo.createTask({ projectId: project.id, title: 'Check ingest', description: 'Does ingest delete missing items?' })
+    repo.updateTask(task.id, { column: 'in_progress', runState: 'needs_input', needsInputKind: 'question', statusText: 'Old question?' })
+    startTask(task.id)
+    const tasks = await settle()
+    expect(tasks).toHaveLength(1)
+    const t = repo.getTask(task.id)
+    expect(t).toMatchObject({ column: 'review', runState: 'waiting', needsInputKind: null, dispatchPlan: null, repo: null, worktreePath: null })
+    expect(t.statusText).toContain('Ano. Bauhaus API ingest')
+    expect(t.statusText).not.toContain('Dispatch repository failed')
+    expect(calls).toHaveLength(1)
+    const runs = repo.listRuns(task.id)
+    expect(runs).toHaveLength(1)
+    const events = repo.listRunEvents(runs[0].id)
+    expect(events).toContainEqual(expect.objectContaining({ event: { type: 'system', text: longAnswer } }))
+  })
+
+  it('prefers non-empty question over summary when assignments are empty', async () => {
+    dispatchAnswer = { summary: 'Partial findings', assignments: [], question: 'Which environment should I check?' }
+    const task = repo.createTask({ projectId: project.id, title: 'Check env', description: '' })
+    startTask(task.id)
+    await settle()
+    expect(repo.getTask(task.id)).toMatchObject({
+      column: 'in_progress',
+      runState: 'needs_input',
+      needsInputKind: 'question',
+      statusText: 'Which environment should I check?'
+    })
+  })
+
+  it.each([
+    ['missing assignments', { summary: 'Looks fine' }],
+    ['non-JSON output', null],
+    ['blank summary', { summary: '   ', assignments: [], question: '' }],
+    ['all invalid targets', { summary: 'Checked unknown', assignments: [assignment('unknown')], question: '' }]
+  ])('fails when dispatch returns %s', async (_label, answer) => {
+    dispatchAnswer = answer
+    const task = repo.createTask({ projectId: project.id, title: 'Invalid dispatch', description: '' })
+    startTask(task.id)
+    await settle()
+    const t = repo.getTask(task.id)
+    expect(t.runState).toBe('failed')
+    expect(t.statusText).toContain('did not pick any repository')
   })
 })

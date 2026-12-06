@@ -32,7 +32,7 @@ export const TaskCardView = forwardRef<
         'group relative rounded-xl border border-line bg-raised/80 p-3 transition-[border-color,background-color,box-shadow,opacity] duration-150',
         'hover:border-line-strong hover:bg-raised',
         running && 'running-ring border-transparent',
-        task.runState === 'waiting' && 'border-waiting/25',
+        task.runState === 'waiting' && 'border-success/30',
         task.runState === 'needs_input' && 'border-waiting/50',
         task.runState === 'failed' && 'border-failed/30',
         task.column === 'done' && !running && 'opacity-70 hover:opacity-100',

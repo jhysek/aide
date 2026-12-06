@@ -833,7 +833,7 @@ ${VERIFICATION_PLANNING} Per assignment.
 ${ANCHOR_PLANNING} Paths relative to that repo.
 ${IMAGE_PLANNING} List images per assignment using that worktree's paths.
 New repo: only if clearly requested (newRepo:true, short kebab-case folder directly under project; aIDE creates initial commit on main, no remote; include scaffolding). Ask via "question" if unclear.
-${ORCHESTRATOR_ASK}`
+If the request is only a question or check needing no file changes, answer directly in "summary" with "assignments": [] and "question": "". ${ORCHESTRATOR_ASK}`
 }
 
 function overviewLine(r: RepoOverview, descriptions?: Record<string, string>): string {
@@ -887,20 +887,29 @@ function validNewRepo(path: string, repos: string[], opts: { projectPath?: strin
   return true
 }
 
+export type DispatchOutcome =
+  | { kind: 'needs_input'; plan: DispatchPlan; question: string }
+  | { kind: 'assignments'; plan: DispatchPlan }
+  | { kind: 'answered'; plan: DispatchPlan; answer: string }
+  | { kind: 'invalid'; plan: DispatchPlan; reason: 'invalid_output' | 'rejected_assignments' | 'empty_summary' }
+
 /**
- * Keeps assignments for known repos, or for valid new repos, one per repo (the first wins).
- * `repos` are the visible repos; hidden ones are never accepted.
+ * Parses and validates a dispatcher response, distinguishing an explicit empty-assignments answer
+ * from invalid/missing output or non-empty assignments that were all filtered out as invalid.
  */
-export function parseDispatch(
+export function parseDispatchOutcome(
   res: { structured: unknown; finalText: string },
   repos: string[],
   opts: { projectPath?: string; hidden?: string[] } = {}
-): DispatchPlan {
-  const s = (res.structured ?? extractJson(res.finalText)) as Partial<DispatchPlan> | null
+): DispatchOutcome {
+  const raw = res.structured ?? extractJson(res.finalText)
+  const s = raw && typeof raw === 'object' && !Array.isArray(raw) ? (raw as Partial<DispatchPlan>) : null
+  const hasAssignmentsArray = Array.isArray(s?.assignments)
+  const rawCount = hasAssignmentsArray ? s!.assignments!.length : 0
   const seen = new Set<string>()
   const assignments: DispatchPlan['assignments'] = []
-  for (const raw of Array.isArray(s?.assignments) ? s.assignments : []) {
-    const a = (raw ?? {}) as Partial<DispatchPlan['assignments'][number]>
+  for (const item of hasAssignmentsArray ? s!.assignments! : []) {
+    const a = (item ?? {}) as Partial<DispatchPlan['assignments'][number]>
     const repoPath = typeof a.repo === 'string' ? a.repo.trim().replace(/^(\.\/)+/, '').replace(/\/+$/, '') : ''
     if (seen.has(repoPath) || typeof a.instructions !== 'string' || !a.instructions.trim()) continue
     const workspace = repoPath === WORKSPACE_TARGET
@@ -926,11 +935,30 @@ export function parseDispatch(
       images: parseImageRequests(a.images)
     })
   }
-  return {
+  const plan: DispatchPlan = {
     summary: typeof s?.summary === 'string' ? s.summary : '',
     assignments,
     question: typeof s?.question === 'string' ? s.question.trim() : ''
   }
+  if (plan.question) return { kind: 'needs_input', plan, question: plan.question }
+  if (plan.assignments.length) return { kind: 'assignments', plan }
+  if (!s || !hasAssignmentsArray) return { kind: 'invalid', plan, reason: 'invalid_output' }
+  if (rawCount > 0) return { kind: 'invalid', plan, reason: 'rejected_assignments' }
+  const answer = plan.summary.trim()
+  if (!answer) return { kind: 'invalid', plan, reason: 'empty_summary' }
+  return { kind: 'answered', plan, answer }
+}
+
+/**
+ * Keeps assignments for known repos, or for valid new repos, one per repo (the first wins).
+ * `repos` are the visible repos; hidden ones are never accepted.
+ */
+export function parseDispatch(
+  res: { structured: unknown; finalText: string },
+  repos: string[],
+  opts: { projectPath?: string; hidden?: string[] } = {}
+): DispatchPlan {
+  return parseDispatchOutcome(res, repos, opts).plan
 }
 
 function extractJson(text: string): unknown {
