@@ -408,6 +408,9 @@ unguarded ones. Changes:
   create checkpoints, so Undo covers their file edits. Claude/Codex/OpenRouter unchanged:
   always guarded.
 - `geminiAdapter.ts`/`cursorAdapter.ts`: allow writing Agent runs; still refuse a guard spec.
+- `src/main/chat/prompt.ts`: unguarded Gemini/Cursor Agent turns get a rules variant without
+  `aide_agent` and may return response tasks, which aIDE creates as Backlog tasks. Guarded
+  turns still require `tasks:[]`.
 - UI copy in ChatView and ProjectSettings states that Gemini/Cursor run unguarded.
 
 Residual risk accepted by the owner: a Claude/Codex update may change guard behaviour without

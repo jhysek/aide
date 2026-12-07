@@ -320,6 +320,7 @@ async function execute(project: Project, turn: ActiveTurn): Promise<void> {
     if (idx >= chain.length) idx = 0
     let switches = 0
     let result: AgentResult
+    let agentToolsAttached = false
     for (;;) {
       if (!current()) return
       const agent = chain[idx]
@@ -342,6 +343,7 @@ async function execute(project: Project, turn: ActiveTurn): Promise<void> {
         cleanups.push(handle.cleanup)
         agentTools = { file: handle.file, script: agentScript! }
       }
+      agentToolsAttached = !!agentTools
       const prepared = await prepareEffectiveContext({
         provider: agent.provider,
         wantProjectTools: projectToolsEnabled(project),
@@ -434,7 +436,7 @@ async function execute(project: Project, turn: ActiveTurn): Promise<void> {
     if (value == null) {
       try { value = JSON.parse(result.finalText) } catch { /* validation provides a visible error */ }
     }
-    response = validateChatResponse(value, turn.mode)
+    response = validateChatResponse(value, turn.mode, { responseTasks: turn.mode === 'agent' && !agentToolsAttached })
   } catch (error) {
     failure = error
   } finally {

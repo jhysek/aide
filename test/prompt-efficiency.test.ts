@@ -15,7 +15,7 @@ import {
   URL_GUIDANCE
 } from '../src/main/orchestration/prompts'
 import { toolsInstructions } from '../src/main/orchestration/context'
-import { AGENT_RULES, buildChatPrompt, CHAT_RESPONSE_SCHEMA, validateChatResponse } from '../src/main/chat/prompt'
+import { AGENT_RULES, AGENT_RULES_NO_TOOLS, buildChatPrompt, CHAT_RESPONSE_SCHEMA, validateChatResponse } from '../src/main/chat/prompt'
 import { titlePrompt } from '../src/main/orchestration/titleText'
 import { DEFAULT_SETTINGS, WORKSPACE_TARGET, type Task, type AgentConfig, type ChatApproval, type ChatMessage, type Project } from '../src/shared/types'
 
@@ -35,6 +35,7 @@ it('keeps Consult task creation and the response schema while enforcing Agent sc
   expect(consult).not.toContain(AGENT_RULES)
   const agent = buildChatPrompt(project, [], [], ['AGENTS.md'], { mode: 'agent', agentTools: true, tools: true })
   expect(agent).toContain(AGENT_RULES)
+  expect(agent).toContain('tasks must always be []')
   expect(agent).toContain('only inside the authorized project scope')
   expect(agent).toContain('checkpoint-covered')
   expect(agent).toContain('Never initialize a Git repository in a workspace root')
@@ -51,6 +52,18 @@ it('keeps Consult task creation and the response schema while enforcing Agent sc
   expect(Object.keys(CHAT_RESPONSE_SCHEMA.properties)).toEqual(['reply', 'tasks'])
   const response = { reply: 'Prepared', tasks: [{ title: 'Task', description: 'Work' }] }
   expect(validateChatResponse(response)).toEqual(response)
+  expect(() => validateChatResponse(response, 'agent')).toThrow('tasks:[]')
+})
+
+it('asks an Agent without aIDE tools to return board tasks in the response', () => {
+  const prompt = buildChatPrompt(project, [], [], [], { mode: 'agent', agentTools: false })
+  expect(prompt).toContain(AGENT_RULES_NO_TOOLS)
+  expect(prompt).not.toContain(AGENT_RULES)
+  for (const name of ['aide_agent', 'request_approval', 'schedule_follow_up', 'list_mcp_servers']) expect(prompt).not.toContain(name)
+  expect(prompt).toContain('put them in the response tasks array')
+  expect(prompt).not.toContain('tasks must always be []')
+  const response = { reply: 'Prepared', tasks: [{ title: 'Task', description: 'Work' }] }
+  expect(validateChatResponse(response, 'agent', { responseTasks: true })).toEqual(response)
   expect(() => validateChatResponse(response, 'agent')).toThrow('tasks:[]')
 })
 
