@@ -5,6 +5,9 @@ Claude, ChatGPT and Gemini agents plans, implements and reviews them, each task 
 worktree. Models run through your **subscriptions**, using the official `claude` (Claude Code),
 `codex` (Codex CLI) and `agy` (Antigravity CLI) command-line tools by default. Optional OpenRouter models use your own API key through the Codex coding runtime.
 
+For more details, see the [aIDE website](https://aide.sidepreneur.dev)
+
+
 ## Requirements
 
 - macOS, Node 22+ and pnpm
