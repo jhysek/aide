@@ -119,6 +119,12 @@ const api: AideApi = {
     set: invoke(IPC.keepAwakeSet) as AideApi['keepAwake']['set'],
     setUntilFinished: invoke(IPC.keepAwakeSetUntilFinished) as AideApi['keepAwake']['setUntilFinished']
   },
+  grill: {
+    eligible: invoke(IPC.grillEligible) as AideApi['grill']['eligible'],
+    next: invoke(IPC.grillNext) as AideApi['grill']['next'],
+    cancel: invoke(IPC.grillCancel) as AideApi['grill']['cancel'],
+    save: invoke(IPC.grillSave) as AideApi['grill']['save']
+  },
   chat: {
     conversations: invoke(IPC.chatConversations) as AideApi['chat']['conversations'],
     createConversation: invoke(IPC.chatCreateConversation) as AideApi['chat']['createConversation'],

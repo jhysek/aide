@@ -15,9 +15,10 @@ import type { ResolvedMcp } from '../mcp/inject'
 import { accountEnv, accountExists, activeAccountId } from '../subscriptions/store'
 import { recordClaudeRateLimitEvent } from '../usage'
 import { refineErrorMessage } from './diagnostics'
+import { afterGrillIsolation, CLAUDE_GRILL_FLAGS, verifyClaudeGrill } from './grillIsolation'
 import { parseClaudeLine, type ClaudeParseState } from './parsers'
 import { spawnLines } from './process'
-import type { AgentAdapter, AgentGuardSpec, AgentRunOptions } from './types'
+import type { AgentAdapter, AgentGuardSpec, AgentProcess, AgentRunOptions } from './types'
 
 const GUARDED_BASE_TOOLS = ['Bash', 'Edit', 'Write', 'MultiEdit', 'NotebookEdit', 'Read', 'Glob', 'Grep', 'TodoWrite'] as const
 const GUARDED_WEB_TOOLS = ['WebSearch', 'WebFetch'] as const
@@ -227,7 +228,6 @@ export const claudeAdapter: AgentAdapter = {
       }
     }
 
-    let proc: ReturnType<typeof spawnLines>
     // Pinned now, like accountEnv below: switching accounts mid-run must not move this run's rate limits.
     const accountKey = opts.accountId && accountExists(opts.accountId, 'claude') ? opts.accountId : launchAccountId()
     const state: ClaudeParseState = {
@@ -240,7 +240,7 @@ export const claudeAdapter: AgentAdapter = {
     let stderr = ''
     try {
       const args = ['-p', '--output-format', 'stream-json', '--verbose', '--model', opts.model]
-      const mcpServers = permittedMcpServers(opts, guarded)
+      const mcpServers = opts.isolatedMcp ? [] : permittedMcpServers(opts, guarded)
       const mcp = claudeMcpConfig(mcpServers)
       cleanups.push(mcp.cleanup)
       if (mcp.file) args.push('--mcp-config', mcp.file)
@@ -305,6 +305,7 @@ export const claudeAdapter: AgentAdapter = {
         ]
         if (allowed.length) args.push('--allowedTools', allowed.join(','))
       }
+      if (opts.isolatedMcp) args.push(...CLAUDE_GRILL_FLAGS)
       if (opts.systemAppend) args.push('--append-system-prompt', opts.systemAppend)
       if (opts.jsonSchema) args.push('--json-schema', JSON.stringify(opts.jsonSchema))
       // Let the Read tool open attached images, previously delivered image paths, and private reference packets.
@@ -327,7 +328,7 @@ export const claudeAdapter: AgentAdapter = {
           ? { MCP_TOOL_TIMEOUT: String(Math.max(Number(process.env.MCP_TOOL_TIMEOUT) || 0, TEST_TOOLS_CALL_TIMEOUT_MS)) }
           : {})
       }
-      proc = spawnLines(
+      const start = () => spawnLines(
         'claude',
         args,
         { cwd: opts.cwd, stdin: opts.prompt, ...(Object.keys(env).length ? { env } : {}) },
@@ -346,33 +347,37 @@ export const claudeAdapter: AgentAdapter = {
           onEvent({ type: 'stderr', text })
         }
       )
+      const launch = (): AgentProcess => {
+        const proc = start()
+        const result = proc.exit.then((exitCode) => {
+          const cancelled = proc.wasKilled()
+          const isError = cancelled || exitCode !== 0 || state.isError
+          return {
+            exitCode,
+            sessionId: state.sessionId,
+            finalText: state.finalText,
+            structured: state.structured,
+            isError,
+            cancelled,
+            rateLimited: isError && !!state.rateLimited,
+            errorMessage: isError
+              ? refineErrorMessage(stderr.trim() || state.finalText || `claude exited with ${exitCode}`)
+              : undefined
+          }
+        })
+        return { result, cancel: () => {
+          proc.kill()
+          // Keep the invocation's settings in place while guarded hooks are shutting down.
+          if (!guarded && !opts.isolatedMcp) cleanupAll()
+        } }
+      }
+      const agent = opts.isolatedMcp
+        ? afterGrillIsolation((signal) => verifyClaudeGrill(opts.cwd, env, signal), launch)
+        : launch()
+      return { ...agent, result: agent.result.finally(cleanupAll) }
     } catch (error) {
       cleanupAll()
       throw error
-    }
-
-    const result = proc.exit.finally(cleanupAll).then((exitCode) => {
-      const cancelled = proc.wasKilled()
-      const isError = cancelled || exitCode !== 0 || state.isError
-      return {
-        exitCode,
-        sessionId: state.sessionId,
-        finalText: state.finalText,
-        structured: state.structured,
-        isError,
-        cancelled,
-        rateLimited: isError && !!state.rateLimited,
-        errorMessage: isError
-          ? refineErrorMessage(stderr.trim() || state.finalText || `claude exited with ${exitCode}`)
-          : undefined
-      }
-    })
-    // Guarded runs keep settings/MCP files intact until the process actually closes so hooks can still run during shutdown.
-    return {
-      result,
-      cancel: guarded
-        ? () => { proc.kill() }
-        : () => { proc.kill(); cleanupAll() }
     }
   }
 }

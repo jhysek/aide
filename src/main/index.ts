@@ -16,6 +16,7 @@ import { registerIpc } from './ipc'
 import { recoverStaleChatTurns, recoverStaleRuns } from './repo'
 import { cancelAllChats, configureChatRuntime } from './chat/service'
 import { recoverApprovals } from './chat/approvals'
+import { cancelAllGrills } from './services/grill'
 import { pruneCheckpoints } from './chat/checkpoint'
 import { ChatScheduler, recoverScheduledTurns, settleScheduledTurn } from './chat/scheduler'
 import { notifyChatAgentUnavailable, notifyChatBudget, notifyChatResult, notifyChatUser, startChatNotifications, stopChatNotifications } from './chat/notifications'
@@ -149,7 +150,7 @@ app.on('before-quit', (event) => {
   stopKeepAwake()
   stopUserKeepAwake()
   killAllTerminals()
-  quitCleanup = Promise.all([cancelAllShells(), openRouterClient.close()]).then(() => {
+  quitCleanup = Promise.all([cancelAllGrills(), cancelAllShells(), openRouterClient.close()]).then(() => {
     quitCleanupComplete = true
     app.quit()
   })

@@ -7,6 +7,7 @@ import {
   ChevronDown,
   CircleHelp,
   FileText,
+  Flame,
   FolderGit2,
   GitBranch,
   Maximize2,
@@ -79,6 +80,7 @@ function DrawerContent({ task, expanded }: { task: Task; expanded: boolean }) {
   const [description, setDescription] = useState(task.description)
   const [editingDesc, setEditingDesc] = useState(false)
   const syncedTitle = useRef(task.title)
+  const syncedDescription = useRef(task.description)
   const [workerMenu, setWorkerMenu] = useState(false)
   const isPlan = task.mode === 'plan'
   const running = task.runState === 'running'
@@ -112,6 +114,18 @@ function DrawerContent({ task, expanded }: { task: Task; expanded: boolean }) {
   const descDrop = useAttachmentDropHandlers((files) => !running && void addToTask(files))
   const done = task.column === 'done'
   const needsInput = task.runState === 'needs_input'
+  const grillCandidate = !running && !needsInput && !done && task.column !== 'review' && !task.worktreePath && !task.documentPath
+  const [grillEligibleTask, setGrillEligibleTask] = useState<Task | null>(null)
+  useEffect(() => {
+    if (!grillCandidate) return
+    let active = true
+    void window.aide.grill.eligible(task.projectId, task.id).then((eligible) => {
+      if (active) setGrillEligibleTask(eligible ? task : null)
+    }).catch(() => {
+      if (active) setGrillEligibleTask(null)
+    })
+    return () => { active = false }
+  }, [grillCandidate, task])
   const isPermission = isTaskPermissionRequest(task)
   const finished = !running && (task.column === 'review' || task.column === 'done' || task.runState === 'failed')
   const [tab, setTab] = useState<DrawerTab>(() => defaultTab(needsInput, finished))
@@ -128,6 +142,7 @@ function DrawerContent({ task, expanded }: { task: Task; expanded: boolean }) {
     setTitle(task.title)
     syncedTitle.current = task.title
     setDescription(task.description)
+    syncedDescription.current = task.description
     setEditingDesc(false)
     setViewing(null)
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -139,6 +154,13 @@ function DrawerContent({ task, expanded }: { task: Task; expanded: boolean }) {
     syncedTitle.current = task.title
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [task.title])
+
+  useEffect(() => {
+    // Same for the description, e.g. after saving a Grill me specification.
+    if (description === syncedDescription.current) setDescription(task.description)
+    syncedDescription.current = task.description
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [task.description])
 
   useEffect(() => {
     const empty = { withMain: [], inWorktree: [] }
@@ -169,9 +191,30 @@ function DrawerContent({ task, expanded }: { task: Task; expanded: boolean }) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [task.id, task.attachments])
 
-  const saveText = () => {
-    if (title.trim() && (title !== task.title || description !== task.description)) {
-      void window.aide.tasks.update(task.id, { title: title.trim(), description })
+  /** A blank title is never saved, but it must not hold back the description. */
+  const saveText = async () => {
+    const patch = {
+      ...(title.trim() && title !== task.title ? { title: title.trim() } : {}),
+      ...(description !== task.description ? { description } : {})
+    }
+    return Object.keys(patch).length ? window.aide.tasks.update(task.id, patch) : task
+  }
+
+  const grill = async () => {
+    try {
+      // Start from the confirmed task, so no local draft can later overwrite the saved specification.
+      const saved = await saveText()
+      if (!await window.aide.grill.eligible(saved.projectId, saved.id)) {
+        toast.error('Grill me is only available before work on the task begins.')
+        return
+      }
+      setTitle(saved.title)
+      setDescription(saved.description)
+      syncedTitle.current = saved.title
+      syncedDescription.current = saved.description
+      set({ grillTaskId: task.id })
+    } catch (e) {
+      toast.error(errorText(e))
     }
   }
 
@@ -252,7 +295,7 @@ function DrawerContent({ task, expanded }: { task: Task; expanded: boolean }) {
           <input
             value={title}
             onChange={(e) => setTitle(e.target.value)}
-            onBlur={saveText}
+            onBlur={() => void saveText()}
             onKeyDown={(e) => e.key === 'Enter' && (e.target as HTMLInputElement).blur()}
             className={cn('mt-2 w-full bg-transparent font-semibold tracking-tight text-fg outline-none', expanded ? 'text-[20px]' : 'text-[16px]')}
           />
@@ -288,7 +331,7 @@ function DrawerContent({ task, expanded }: { task: Task; expanded: boolean }) {
               value={description}
               onValueChange={setDescription}
               onBlur={() => {
-                saveText()
+                void saveText()
                 setEditingDesc(false)
               }}
               onKeyDown={(e) => {
@@ -410,6 +453,16 @@ function DrawerContent({ task, expanded }: { task: Task; expanded: boolean }) {
                     )}
                   </div>
                 )
+              )}
+              {grillCandidate && grillEligibleTask === task && (
+                <Button
+                  variant="secondary"
+                  onClick={() => void grill()}
+                  disabled={!title.trim() && !description.trim()}
+                  title="Let AI interview you to sharpen this task before work starts"
+                >
+                  <Flame size={13} /> Grill me
+                </Button>
               )}
               {!needsInput && <div className="ml-auto flex gap-1">{secondaryUtilityButtons}</div>}
             </div>

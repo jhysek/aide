@@ -215,6 +215,10 @@ OpenRouter always disables bundled apps. Task timelines display normalized termi
 input, uncached input, cache reads/writes, output, and reasoning detail) separately from billed USD
 and API-equivalent estimates. See [Agent context and token efficiency](docs/agent-token-efficiency.md).
 
+**Grill me.** Before work starts (in the new task dialog, or on a task that has not been worked
+on yet) **Grill me** has the Orchestrator interview you, read-only and without the CLI's own MCP
+servers (Claude, Codex or OpenRouter models), in rounds of questions with recommended answers. The resulting title and description are saved only when you confirm them.
+
 When you revise a plan you can ask the planner to create tasks or split the plan into several
 tasks; they appear in Backlog, linked to the plan.
 

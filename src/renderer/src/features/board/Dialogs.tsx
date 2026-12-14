@@ -1,20 +1,26 @@
 import { useEffect, useRef, useState } from 'react'
 import { toast } from 'sonner'
-import { ArrowUpRight, GitBranch, Trash2 } from 'lucide-react'
+import { ArrowUpRight, Flame, GitBranch, Trash2 } from 'lucide-react'
 import { Button, Dialog, Input, Kbd, Label } from '@/components/ui'
 import { FileMentionTextarea } from '@/components/FileMentionTextarea'
 import { mod } from '@/lib/format'
 import { AttachButton, ThumbStrip, useImageDropHandlers, usePendingImages } from '@/components/ImageAttachments'
 import { useActiveProject, useStore } from '@/store/useStore'
+import { GrillPanel } from '@/features/grill/GrillPanel'
 
 export function NewTaskDialog() {
   const open = useStore((s) => s.newTaskOpen)
   const set = useStore((s) => s.set)
-  const project = useActiveProject()
+  const activeProject = useActiveProject()
+  // Pinned on open: switching projects must not move the draft or its interview elsewhere.
+  const [projectId, setProjectId] = useState<string | null>(null)
+  const pinnedProject = useStore((s) => s.projects.find((p) => p.id === projectId))
+  const project = projectId ? pinnedProject : activeProject
   const [title, setTitle] = useState('')
   const [description, setDescription] = useState('')
   const [startNow, setStartNow] = useState(false)
   const [makePlan, setMakePlan] = useState(false)
+  const [grilling, setGrilling] = useState(false)
   const descRef = useRef<HTMLTextAreaElement>(null)
   const pending = usePendingImages()
   const drop = useImageDropHandlers(pending.add)
@@ -25,13 +31,25 @@ export function NewTaskDialog() {
       setTitle(prefill?.title ?? '')
       setDescription(prefill?.description ?? '')
       setMakePlan(prefill?.mode === 'plan')
-      set({ newTaskPrefill: null })
+      setProjectId(useStore.getState().activeProjectId)
+      set({ newTaskPrefill: null, newTaskGrillDirty: false })
+      setGrilling(false)
       pending.clear()
       setTimeout(() => descRef.current?.focus(), 30)
     }
   }, [open])
 
   const close = () => set({ newTaskOpen: false })
+  const confirmDiscard = () => !grilling || !useStore.getState().newTaskGrillDirty || confirm('Discard this interview?')
+  const leaveGrill = () => {
+    set({ newTaskGrillDirty: false })
+    setGrilling(false)
+  }
+  const dismiss = () => {
+    if (!confirmDiscard()) return
+    leaveGrill()
+    close()
+  }
   const submit = async (mode: 'implement' | 'plan', skipReview: boolean) => {
     if (!project || (!title.trim() && !description.trim())) return
     try {
@@ -45,7 +63,23 @@ export function NewTaskDialog() {
   }
 
   return (
-    <Dialog open={open} onClose={close} title={makePlan ? 'New plan' : 'New task'} description={project ? `in ${project.name}` : undefined} className="w-[680px] max-w-[calc(100vw-32px)]">
+    <Dialog open={open} onClose={dismiss} title={grilling ? 'Grill me' : makePlan ? 'New plan' : 'New task'} description={project ? `in ${project.name}` : undefined} className="w-[680px] max-w-[calc(100vw-32px)]">
+      {grilling && project ? (
+        <GrillPanel
+          projectId={project.id}
+          title={title}
+          description={description}
+          getImages={pending.toUploads}
+          acceptLabel="Use this specification"
+          onAccept={(spec) => {
+            if (spec.title) setTitle(spec.title)
+            setDescription(spec.description)
+            leaveGrill()
+          }}
+          onCancel={() => confirmDiscard() && leaveGrill()}
+          onDirtyChange={(dirty) => set({ newTaskGrillDirty: dirty })}
+        />
+      ) : (
       <div
         className="space-y-3"
         onDragOver={drop.onDragOver}
@@ -88,6 +122,14 @@ export function NewTaskDialog() {
             </label>
           </div>
           <div className="flex flex-wrap items-center gap-2">
+            <Button
+              variant="secondary"
+              onClick={() => setGrilling(true)}
+              disabled={!project || (!title.trim() && !description.trim())}
+              title="Let AI interview you to sharpen this task before you create it"
+            >
+              <Flame size={13} /> Grill me
+            </Button>
             <Button variant="gradient" onClick={() => void submit('implement', false)} disabled={!project || (!title.trim() && !description.trim())}>
               Create task {!makePlan && <Kbd className="border-white/25 bg-white/10 text-white/80">{mod}↵</Kbd>}
             </Button>
@@ -100,6 +142,7 @@ export function NewTaskDialog() {
           </div>
         </div>
       </div>
+      )}
     </Dialog>
   )
 }

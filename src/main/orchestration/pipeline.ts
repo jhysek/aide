@@ -938,8 +938,15 @@ export interface StartOptions {
   reviewerReuse?: boolean
 }
 
+const startedTasks = new Set<string>()
+/** Includes starts cancelled before any agent run was recorded. */
+export function hasTaskStarted(taskId: string): boolean {
+  return startedTasks.has(taskId)
+}
+
 export function startTask(taskId: string, opts: StartOptions = {}): void {
   if (active.has(taskId)) return
+  startedTasks.add(taskId)
   const ctl: Control = { cancelled: false, agentGuard: repo.getTask(taskId).agentGuard, current: null, exhausted: createExhaustionTracker(), steering: [], interrupted: false, currentRole: null }
   active.set(taskId, ctl)
   syncKeepAwake()

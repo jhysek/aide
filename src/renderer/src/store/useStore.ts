@@ -59,6 +59,9 @@ interface State {
   selectedDocument: Record<string, string | null>
   paletteOpen: boolean
   applyTaskId: string | null
+  grillTaskId: string | null
+  /** The New task dialog holds an interview that must not be dropped without asking. */
+  newTaskGrillDirty: boolean
   pendingMove: PendingMove | null
 
   projectTab: Record<string, ProjectTab>
@@ -132,6 +135,8 @@ export const useStore = create<State>((set, get) => ({
   selectedDocument: {},
   paletteOpen: false,
   applyTaskId: null,
+  grillTaskId: null,
+  newTaskGrillDirty: false,
   pendingMove: null,
   projectTab: load<Record<string, ProjectTab>>('projectTab', {}),
   repoAttention: {},

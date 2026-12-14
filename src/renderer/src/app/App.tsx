@@ -18,6 +18,7 @@ import { ReposView, needsAttention } from '@/features/repos/ReposView'
 import type { RepoStatus } from '@shared/types'
 import { TaskDrawer } from '@/features/task/TaskDrawer'
 import { ApplyDialog } from '@/features/task/ApplyDialog'
+import { GrillTaskDialog } from '@/features/grill/GrillTaskDialog'
 import { TerminalPanel } from '@/features/terminal/TerminalPanel'
 import { TitleBar } from './TitleBar'
 import { CommandPalette } from './CommandPalette'
@@ -66,7 +67,7 @@ function useShortcuts() {
           e.preventDefault()
           s.setActiveProject(p.id)
         }
-      } else if (e.key === 'Escape' && s.selectedTaskId && !s.applyTaskId && !s.newTaskOpen && !s.paletteOpen) {
+      } else if (e.key === 'Escape' && s.selectedTaskId && !s.applyTaskId && !s.grillTaskId && !s.newTaskOpen && !s.paletteOpen) {
         const tag = (e.target as HTMLElement)?.tagName
         if (tag !== 'INPUT' && tag !== 'TEXTAREA' && !(e.target as HTMLElement)?.closest('.xterm')) s.selectTask(null)
       }
@@ -105,7 +106,8 @@ export function App() {
       if (s.ready && !s.projects.some((p) => p.id === projectId)) return
       s.setActiveProject(projectId)
       s.setProjectTab(projectId, 'chat')
-      s.set({ globalSettingsOpen: false, paletteOpen: false, newTaskOpen: false })
+      // An interview in the New task dialog stays open; closing it asks for confirmation there.
+      s.set({ globalSettingsOpen: false, paletteOpen: false, ...(s.newTaskGrillDirty ? {} : { newTaskOpen: false }) })
     })
   }, [])
 
@@ -157,6 +159,7 @@ export function App() {
       <NewTaskDialog />
       <PendingMoveDialog />
       <ApplyDialog />
+      <GrillTaskDialog />
       <ProjectSettings />
       <GlobalSettings />
       <CommandPalette />

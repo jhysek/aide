@@ -2,6 +2,9 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { existsSync, readFileSync, statSync } from 'node:fs'
 import type { ResolvedMcp } from '../src/main/mcp/inject'
 vi.mock('../src/main/agents/process', () => ({ spawnLines: vi.fn() }))
+vi.mock('../src/main/agents/grillIsolation', async (original) => ({
+  ...await original<object>(), verifyClaudeGrill: vi.fn(async () => {}), verifyCodexGrill: vi.fn(async () => {})
+}))
 vi.mock('../src/main/repo', () => ({ getProject: vi.fn(() => ({ settings: {} })) }))
 vi.mock('../src/main/mcp/registry', () => ({ listServers: vi.fn(() => []), getSecret: vi.fn(() => null) }))
 import { spawnLines } from '../src/main/agents/process'
@@ -169,6 +172,25 @@ describe('MCP agent injection', () => {
     await adapter.run({ ...options, mcpServers: [] }, () => {}).result
     expect(vi.mocked(spawnLines).mock.calls[1].slice(0, 3)).toEqual(baseline)
     expect(baseline[1]).not.toContain('--mcp-config')
+  })
+  it('cuts isolated read-only runs off from inherited MCP servers, apps and plugins', async () => {
+    await claudeAdapter.run({ ...options, isolatedMcp: true }, () => {}).result
+    const claudeArgs = vi.mocked(spawnLines).mock.calls[0][1]
+    expect(claudeArgs).toContain('--strict-mcp-config')
+    expect(claudeArgs).toContain('{"disableAllHooks":true,"disableClaudeAiConnectors":true}')
+    expect(claudeArgs).not.toContain('--mcp-config')
+
+    let config = ''
+    vi.mocked(spawnLines).mockImplementationOnce((_cmd, _args, spawn) => {
+      config = readFileSync(`${spawn.env!.CODEX_HOME}/config.toml`, 'utf8')
+      return { exit: Promise.resolve(0), wasKilled: () => false, kill: vi.fn() }
+    })
+    await codexAdapter.run({ ...options, isolatedMcp: true }, () => {}).result
+    const [, codexArgs, codexSpawn] = vi.mocked(spawnLines).mock.calls[1]
+    expect(codexArgs.join(' ')).toContain('features.plugins=false -c features.remote_plugin=false -c features.hooks=false')
+    expect(codexArgs.join(' ')).not.toContain('mcp_servers')
+    expect(config).not.toContain('mcp_servers')
+    expect(existsSync(codexSpawn.env!.CODEX_HOME)).toBe(false)
   })
   describe('built-in project tools', () => {
     const projectTools = { file: '/tmp/aide-ptools-x/context.json', script: '/app/out/main/projectTools.js', execPath: '/app/Electron' }

@@ -1,4 +1,5 @@
 import type { AideApi } from '@shared/api'
+import type { GrillSaveRequest } from '@shared/grill'
 import type { TaskStartResult } from '@shared/remote'
 import { reserveTaskRepair } from '../chat/failures'
 import { relative } from 'node:path'
@@ -10,7 +11,7 @@ import { isImageAttachment, MAX_ATTACHMENTS_PER_TASK, WORKSPACE_TARGET, type Att
 import * as repo from '../repo'
 import { finishTaskFollowUps } from '../chat/schedules'
 import { copyAttachments, readAsDataUrl, removeAttachmentFile, removeTaskAttachments, saveAttachments, validateAttachments } from '../attachments'
-import { cancelTask, isGuardedTaskRunning, isRunning, startTask, steerTask } from '../orchestration/pipeline'
+import { cancelTask, hasTaskStarted, isGuardedTaskRunning, isRunning, startTask, steerTask } from '../orchestration/pipeline'
 import { appliedDiff, applyToMain, assertWorktree, checkConflicts, ConflictMarkersError, copyToMain, diffSummary, fullDiff, mergeMainIntoWorktree, parseNumstat, removeWorktree, withWorktreeLock } from '../git/worktrees'
 import { projectPath } from '../git/paths'
 import { authorizeOperation, checkpointOperation, operationContext } from './operationContext'
@@ -444,6 +445,23 @@ export function updateGuardedTask(input: { projectId: string; taskId: string; pa
     const current = checkGuardedTask(input, validate)
     if (!current.agentGuard) throw new ServiceError('conflict', 'Task protection changed during update')
     return current
+  })
+}
+
+export function isGrillTaskEligible(task: Task): boolean {
+  return task.runState !== 'running' && task.runState !== 'needs_input' && task.column !== 'review' && task.column !== 'done' &&
+    !task.worktreePath && !task.documentPath && !task.appliedCommit && !hasTaskStarted(task.id) && repo.listRuns(task.id).length === 0
+}
+
+/** Shares the task lock with start so work cannot slip between the eligibility check and the save. */
+export function saveTaskSpec(input: GrillSaveRequest): Promise<Task> {
+  return withTaskLock(input.taskId, () => {
+    authorizeOperation()
+    const task = assertTaskInProject(input.taskId, input.projectId)
+    if (!isGrillTaskEligible(task)) {
+      throw new ServiceError('conflict', 'The task was started or moved on since the interview began, so the specification was not saved.')
+    }
+    return updateTask(task.id, { ...(input.title ? { title: input.title } : {}), description: input.description })
   })
 }
 

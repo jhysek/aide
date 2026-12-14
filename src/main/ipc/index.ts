@@ -10,11 +10,13 @@ import { basename, join } from 'node:path'
 import { app, BrowserWindow, dialog, ipcMain } from 'electron'
 import { backupPath, cancelRestore, createBackup, defaultBackupName, inspectAndStage, requestRestore } from '../backup'
 import { IPC } from '@shared/api'
+import type { GrillRequest } from '@shared/grill'
 import { projects, createFromPath } from '../services/projects'
 import { repos } from '../services/repos'
-import { tasks } from '../services/tasks'
+import { saveTaskSpec, tasks } from '../services/tasks'
 import { documents } from '../services/documents'
 import { chat } from '../services/chat'
+import * as grill from '../services/grill'
 import { setChatViewState } from '../chat/notifications'
 import { models, usage } from '../services/system'
 import { getKeepAwake, setKeepAwake as setKeepAwakeService, setKeepAwakeUntilFinished } from '../power/keepAwake'
@@ -172,6 +174,16 @@ export function registerIpc(): void {
     authorizeOperation()
     setChatViewState(event.sender, projectId, conversationId)
   })
+  handle(IPC.grillEligible, grill.eligible)
+  ipcMain.handle(IPC.grillNext, (event, input: GrillRequest) => {
+    authorizeOperation()
+    return grill.next(input, event.sender)
+  })
+  ipcMain.handle(IPC.grillCancel, (event, sessionId: string) => {
+    authorizeOperation()
+    return grill.cancel(sessionId, event.sender)
+  })
+  handle(IPC.grillSave, saveTaskSpec)
   handle(IPC.tasksList, tasks.list)
   handle(IPC.tasksCreate, tasks.create)
   handle(IPC.tasksAddAttachments, tasks.addAttachments)

@@ -12,6 +12,7 @@ import { codexDefaultHome } from '../subscriptions/credentials'
 import { accountEnv } from '../subscriptions/store'
 import { createCodexHomeOverlay } from './codexOverlay'
 import { refineErrorMessage } from './diagnostics'
+import { afterGrillIsolation, CODEX_GRILL_CONFIG, verifyCodexGrill } from './grillIsolation'
 import { parseCodexLine, type CodexParseState } from './parsers'
 import { spawnLines } from './process'
 import type { AgentAdapter, AgentProcess, AgentRunOptions } from './types'
@@ -74,7 +75,6 @@ export function runCodex(
     }
   }
 
-  let proc: ReturnType<typeof spawnLines>
   const state: CodexParseState = { sessionId: opts.resumeSessionId ?? null, finalText: '', isError: false }
   let stderr = ''
   try {
@@ -91,6 +91,7 @@ export function runCodex(
     if (!opts.readOnly) args.push('-c', 'sandbox_workspace_write.network_access=true')
     // Apply supported launch policies consistently to fresh exec, resume, and OpenRouter.
     if (opts.codexApps === false || opts.profile === 'title' || opts.profile === 'agent' || guarded) args.push('--disable', 'apps')
+    if (opts.isolatedMcp) args.push(...CODEX_GRILL_CONFIG)
     if (guarded && !launch.args?.includes('features.multi_agent=false')) args.push('-c', 'features.multi_agent=false')
     // The global --search flag is not forwarded to exec; override its config explicitly.
     if (opts.webSearch === false) args.push('-c', 'web_search="disabled"')
@@ -98,7 +99,7 @@ export function runCodex(
     // Codex inlines AGENTS.md from the cwd chain up to this many bytes; 0 disables it.
     if (opts.skipProjectDocs) args.push('-c', 'project_doc_max_bytes=0')
     if (opts.effort) args.push('-c', `model_reasoning_effort="${opts.effort}"`)
-    if (opts.profile === 'title' && !opts.resumeSessionId) args.push('--ephemeral')
+    if ((opts.profile === 'title' || opts.isolatedMcp) && !opts.resumeSessionId) args.push('--ephemeral')
     // Codex CLI 0.169.0 exposes image_generation via --enable (features.image_generation=true).
     if (opts.imageGeneration) args.push('--enable', 'image_generation')
     // `--image` takes multiple values: keep it before a `--` flag, never next to the stdin `-`.
@@ -111,14 +112,15 @@ export function runCodex(
       writeFileSync(file, JSON.stringify(opts.jsonSchema))
       args.push('--output-schema', file)
     }
-    const mcp = codexMcpConfig(permittedCodexMcpServers(opts, guarded))
+    const mcp = codexMcpConfig(opts.isolatedMcp ? [] : permittedCodexMcpServers(opts, guarded))
     args.push(...mcp.args, ...(launch.args ?? []))
     args.push('-') // prompt from stdin
 
     let overlayHome: string | undefined
-    if (opts.guard) {
+    // The overlay's clean config.toml also drops the account's MCP servers and project trust.
+    if (opts.guard || opts.isolatedMcp) {
       const baseHome = launch.env?.CODEX_HOME || codexDefaultHome()
-      const overlay = createCodexHomeOverlay(baseHome, opts.guard.codexRules)
+      const overlay = createCodexHomeOverlay(baseHome, opts.guard?.codexRules ?? '# aIDE isolated run: no extra rules.\n')
       cleanups.push(overlay.cleanup)
       overlayHome = overlay.home
     }
@@ -134,7 +136,7 @@ export function runCodex(
       ...launch.env,
       ...(overlayHome ? { CODEX_HOME: overlayHome } : {})
     }
-    proc = spawnLines(
+    const start = () => spawnLines(
       'codex',
       args,
       { cwd: opts.cwd, stdin: prompt, ...(Object.keys(env).length ? { env } : {}) },
@@ -158,34 +160,40 @@ export function runCodex(
         onEvent({ type: 'stderr', text: clean })
       }
     )
+    const launchProcess = (): AgentProcess => {
+      const proc = start()
+      const result = proc.exit.then((exitCode) => {
+        const cancelled = proc.wasKilled()
+        let structured: unknown = null
+        if (opts.jsonSchema && state.finalText) {
+          try {
+            structured = JSON.parse(state.finalText)
+          } catch {
+            structured = null
+          }
+        }
+        const isError = cancelled || exitCode !== 0 || state.isError
+        onEvent({ type: 'result', text: state.finalText, isError })
+        return {
+          exitCode,
+          sessionId: state.sessionId,
+          finalText: state.finalText,
+          structured,
+          isError,
+          cancelled,
+          errorMessage: isError
+            ? refineErrorMessage(state.errorMessage || stderr.trim() || `codex exited with ${exitCode}`)
+            : undefined
+        }
+      })
+      return { result, cancel: proc.kill }
+    }
+    const process = opts.isolatedMcp
+      ? afterGrillIsolation((signal) => verifyCodexGrill(opts.cwd, env, signal), launchProcess)
+      : launchProcess()
+    return { ...process, result: process.result.finally(cleanupAll) }
   } catch (error) {
     cleanupAll()
     throw error
   }
-
-  const result = proc.exit.finally(cleanupAll).then((exitCode) => {
-    const cancelled = proc.wasKilled()
-    let structured: unknown = null
-    if (opts.jsonSchema && state.finalText) {
-      try {
-        structured = JSON.parse(state.finalText)
-      } catch {
-        structured = null
-      }
-    }
-    const isError = cancelled || exitCode !== 0 || state.isError
-    onEvent({ type: 'result', text: state.finalText, isError })
-    return {
-      exitCode,
-      sessionId: state.sessionId,
-      finalText: state.finalText,
-      structured,
-      isError,
-      cancelled,
-      errorMessage: isError
-        ? refineErrorMessage(state.errorMessage || stderr.trim() || `codex exited with ${exitCode}`)
-        : undefined
-    }
-  })
-  return { result, cancel: proc.kill }
 }

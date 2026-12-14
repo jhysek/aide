@@ -51,6 +51,8 @@ export interface AgentRunOptions {
   /** Private native review reference files readable without being submitted as native image inputs. */
   referenceFiles?: string[]
   mcpServers?: ResolvedMcp[]
+  /** Grill me: verify isolation and disable MCP servers, apps, plugins and hooks for native read-only runs. */
+  isolatedMcp?: boolean
   /** User MCP server names explicitly permitted in guarded/agent runs (resolved by resolveMcpForRun). */
   agentAllowedMcp?: string[]
   cwd: string

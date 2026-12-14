@@ -33,6 +33,7 @@ export interface AideApi {
   remoteAccess: import('./remoteAccess').RemoteAccessApi
   mcpAccess: import('./mcpAccess').McpAccessApi
   mcp: import('./mcp').McpApi
+  grill: import('./grill').GrillApi
   subscriptions: import('./subscriptions').SubscriptionsApi
   backup: import('./backup').BackupApi
   workers: {
@@ -254,6 +255,10 @@ export const IPC = {
   evChatApprovalChanged: 'ev:chatApprovalChanged',
   evOpenChat: 'ev:openChat',
   evChatCleared: 'ev:chatCleared',
+  grillEligible: 'grill:eligible',
+  grillNext: 'grill:next',
+  grillCancel: 'grill:cancel',
+  grillSave: 'grill:save',
   tasksList: 'tasks:list',
   tasksCreate: 'tasks:create',
   tasksUpdate: 'tasks:update',
