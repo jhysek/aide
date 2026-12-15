@@ -11,9 +11,11 @@ For more details, see the [aIDE website](https://aide.sidepreneur.dev)
 ## Requirements
 
 - macOS, Node 22+ and pnpm
-- `claude` logged in to your Claude subscription (`claude` → `/login`)
-- `codex` logged in to your ChatGPT subscription (`codex login`)
+- `claude` (optional but you'd need at least one subscription) logged in to your Claude subscription (`claude` → `/login`)
+- `codex` (optional) logged in to your ChatGPT subscription (`codex login`)
 - `agy` (optional) Antigravity CLI signed in with your Google account (`agy`)
+- `cursor` (optional) Cursor CLI
+- `OpenRouter API key` (optional) if you'd like to use API instead of subscriptions
 - git
 
 ## Run
