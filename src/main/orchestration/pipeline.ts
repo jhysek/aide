@@ -1096,8 +1096,9 @@ async function runPipeline(ctl: Control, taskId: string, opts: StartOptions): Pr
       const t = await taskTargets(project.path, { hidden: project.settings.hiddenRepos ?? [], depth: repoScanDepth(project.settings) }).catch(() => null)
       visibleRepos = t?.kind === 'multi' ? t.repos : []
     }
+    // '.' may still be hidden from when the project root was a repository; it must not forbid the whole workspace.
     const repoCtx: RepoContext | null = isWorkspace
-      ? { repo: WORKSPACE_TARGET, branch: null, others: [...new Set([...scanRepos(project.path, repoScanDepth(project.settings)), ...(project.settings.hiddenRepos ?? [])])] }
+      ? { repo: WORKSPACE_TARGET, branch: null, others: [...new Set([...scanRepos(project.path, repoScanDepth(project.settings)), ...(project.settings.hiddenRepos ?? [])])].filter((r) => r !== '.') }
       : task.repo && task.repo !== '.'
         ? { repo: task.repo, branch: task.branch, others: visibleRepos.filter((r) => r !== task.repo), isNew: createdRepo || (await isFreshRepo(repoPath)) }
         : null

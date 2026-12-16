@@ -433,6 +433,55 @@ describe('review delivery', () => {
     }
   })
 
+  it('accepts workspace files when the former root repository is still hidden, but rejects files in a hidden repository', async () => {
+    const ws = join(dir, 'ws-hidden-root')
+    mkdirSync(join(ws, 'docs'), { recursive: true })
+    // Below the default scan depth, so only hiddenRepos can make it a known repository.
+    const hidden = join(ws, 'nested', 'hidden-repo')
+    mkdirSync(hidden, { recursive: true })
+    sh(hidden, 'init', '-q', '-b', 'main')
+    writeFileSync(join(hidden, 'secret.txt'), 's\n')
+    commit(hidden, 'init')
+    initDb(join(dir, 'db-ws-hidden-root'))
+    initAttachments(join(dir, 'att-ws-hidden-root'))
+    try {
+      const project = repo.createProject('WS hidden root', ws)
+      repo.updateProject(project.id, { settings: { ...project.settings, hiddenRepos: ['.', 'nested/hidden-repo'] } })
+      let reported = 'docs/report.pdf'
+      let workerPromptSeen = ''
+      let reviewerPromptSeen = ''
+      vi.mocked(getAdapter).mockImplementation((provider) => ({
+        provider,
+        run(opts) {
+          const props = (opts.jsonSchema as any)?.properties ?? {}
+          if (props.verdict) {
+            reviewerPromptSeen = opts.prompt
+            return { result: Promise.resolve({ exitCode: 0, sessionId: 'r', finalText: '', structured: { verdict: 'approve', summary: 'ok', comments: [] }, isError: false, cancelled: false }), cancel: vi.fn() }
+          }
+          workerPromptSeen = `${opts.systemAppend ?? ''}\n${opts.prompt}`
+          writeFileSync(join(ws, 'docs', 'report.pdf'), '%PDF-1.4\n')
+          return { result: Promise.resolve({ exitCode: 0, sessionId: 'w', finalText: `Done.\n<changed_files>["${reported}"]</changed_files>`, structured: null, isError: false, cancelled: false }), cancel: vi.fn() }
+        }
+      }))
+
+      const task = repo.createTask({ projectId: project.id, title: 'Generate PDF', description: 'Write docs/report.pdf', repo: WORKSPACE_TARGET })
+      startTask(task.id, { workerIndex: 0 })
+      for (let i = 0; i < 200 && isRunning(task.id); i++) await new Promise((r) => setTimeout(r, 20))
+      expect(repo.getTask(task.id)).toMatchObject({ column: 'done', runState: 'idle' })
+      expect(reviewerPromptSeen).toContain('["docs/report.pdf"]')
+      expect(workerPromptSeen).toContain('Forbidden repository folders (including hidden): nested/hidden-repo.\n')
+
+      reported = 'nested/hidden-repo/secret.txt'
+      const badTask = repo.createTask({ projectId: project.id, title: 'Touch hidden repo', description: 'Edit', repo: WORKSPACE_TARGET })
+      startTask(badTask.id, { workerIndex: 0 })
+      for (let i = 0; i < 200 && isRunning(badTask.id); i++) await new Promise((r) => setTimeout(r, 20))
+      expect(repo.getTask(badTask.id)).toMatchObject({ runState: 'failed' })
+      expect(repo.getTask(badTask.id).statusText).toContain('crosses a repository boundary')
+    } finally {
+      getDb().$client.close()
+    }
+  })
+
   it('delivers and cleans up native review packets on verified gemini when projectTools is off, and never sends them to unverified claude', async () => {
     const dbDir = join(dir, 'db-native')
     initDb(dbDir)
