@@ -25,6 +25,8 @@ export function GrillPanel(props: {
   const [rounds, setRounds] = useState<GrillRound[]>([])
   const [questions, setQuestions] = useState<GrillQuestion[] | null>(null)
   const [answers, setAnswers] = useState<string[]>([])
+  const [current, setCurrent] = useState(0)
+  const [draftAnswer, setDraftAnswer] = useState('')
   const [spec, setSpec] = useState<GrillSpec | null>(null)
   const [comment, setComment] = useState<string | null>(null)
   const [loading, setLoading] = useState(true)
@@ -66,6 +68,8 @@ export function GrillPanel(props: {
         setComment(null)
         setQuestions(step.kind === 'questions' ? step.questions : null)
         setAnswers(step.kind === 'questions' ? step.questions.map(() => '') : [])
+        setCurrent(0)
+        setDraftAnswer('')
         setSpec(step.kind === 'spec' ? { title: step.title, description: step.description } : null)
       }
     } catch (e) {
@@ -89,9 +93,12 @@ export function GrillPanel(props: {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [dirty])
 
+  /** Stored answers of the round plus the answer typed right now. */
+  const currentAnswers = () => answers.map((a, i) => (i === current ? draftAnswer : a).trim())
+
   /** The transcript including whatever is typed right now. */
   const transcript = (): GrillRound[] => {
-    if (questions) return [...rounds, { questions, answers: answers.map((a) => a.trim()) }]
+    if (questions) return [...rounds, { questions, answers: currentAnswers() }]
     if (spec && comment?.trim()) {
       const question = `Is this specification complete and correct?\n\nTitle: ${spec.title}\n\n${spec.description}`
       return [...rounds, { questions: [{ question, recommendation: '' }], answers: [comment.trim()] }]
@@ -103,7 +110,7 @@ export function GrillPanel(props: {
   const stop = () => {
     cancel()
     setLoading(false)
-    if (!dirty) setError('Stopped.')
+    setError('Stopped.')
   }
 
   const accept = async () => {
@@ -116,8 +123,33 @@ export function GrillPanel(props: {
     }
   }
 
-  const canSend = !loading && answers.some((a) => a.trim())
-  const setAnswer = (i: number, value: string) => setAnswers((current) => current.map((a, j) => (j === i ? value : a)))
+  /** Records the answer of the shown question and advances; the last one sends the round. */
+  const answer = (value: string) => {
+    if (!questions || loading) return
+    const next = answers.map((a, j) => (j === current ? value.trim() : a))
+    setAnswers(next)
+    if (current + 1 < questions.length) {
+      setCurrent(current + 1)
+      setDraftAnswer(next[current + 1] ?? '')
+    } else {
+      setDraftAnswer(next[current])
+      void send([...rounds, { questions, answers: next.map((a) => a.trim()) }], false)
+    }
+  }
+  const back = () => {
+    setCurrent(current - 1)
+    setDraftAnswer(answers[current - 1] ?? '')
+  }
+  const acceptRemaining = () => {
+    if (!questions) return
+    const next = currentAnswers().map((a, i) => a || questions[i].recommendation)
+    const last = questions.length - 1
+    setAnswers(next)
+    setCurrent(last)
+    setDraftAnswer(next[last])
+    void send([...rounds, { questions, answers: next }], false)
+  }
+  const q = questions?.[current]
 
   return (
     <div
@@ -126,7 +158,9 @@ export function GrillPanel(props: {
         if (e.key !== 'Enter' || (!e.metaKey && !e.ctrlKey)) return
         e.preventDefault()
         e.stopPropagation()
-        if (questions ? canSend : !loading && !!comment?.trim()) submit(false)
+        if (questions) {
+          if (draftAnswer.trim()) answer(draftAnswer)
+        } else if (!loading && !!comment?.trim()) submit(false)
       }}
     >
       <div className="max-h-[65vh] space-y-3 overflow-y-auto pr-1">
@@ -142,29 +176,48 @@ export function GrillPanel(props: {
           </div>
         ))}
 
-        {questions && (
+        {questions && q && (
           <>
-            <Label>Round {rounds.length + 1}</Label>
-            {questions.map((q, i) => (
-              <div key={`${rounds.length}-${i}`} className="space-y-1.5">
-                <div className="flex gap-2 text-[13px]">
-                  <span className="text-muted">{i + 1}.</span>
-                  <Markdown className="markdown-compact selectable min-w-0 flex-1">{q.question}</Markdown>
-                </div>
-                {q.recommendation && (
-                  <div className="flex flex-col items-start gap-1 text-[12px] text-muted sm:flex-row sm:gap-2">
-                    <div className="min-w-0 flex-1">
-                      <span className="text-faint">Recommended:</span>
-                      <Markdown className="markdown-compact selectable">{q.recommendation}</Markdown>
-                    </div>
-                    <Button size="sm" variant="ghost" disabled={loading} onClick={() => setAnswer(i, q.recommendation)}>
-                      Use recommendation
-                    </Button>
-                  </div>
-                )}
-                <Textarea rows={2} aria-label={`Answer ${i + 1}`} placeholder="Your answer" value={answers[i] ?? ''} disabled={loading} onChange={(e) => setAnswer(i, e.target.value)} />
+            {questions.slice(0, current).map((done, i) => (
+              <div key={`done-${i}`} className="rounded-lg border border-line px-3 py-2 text-[12px] text-muted">
+                <div className="line-clamp-2">{done.question}</div>
+                <div className="selectable text-fg">{answers[i] || <span className="text-faint">Not answered</span>}</div>
               </div>
             ))}
+            {!loading && (
+              <div key={`${rounds.length}-${current}`} className="space-y-2">
+                <Label>Round {rounds.length + 1} · Question {current + 1} of {questions.length}</Label>
+                <Markdown className="markdown-compact selectable text-[13px]">{q.question}</Markdown>
+                <div className="flex flex-col gap-1.5">
+                  {q.recommendation && (
+                    <Button
+                      className="h-auto w-full justify-start border border-accent bg-accent/10 py-2 text-left whitespace-normal hover:bg-accent/20"
+                      onClick={() => answer(q.recommendation)}
+                    >
+                      <span className="mr-2 rounded bg-accent/20 px-1.5 py-0.5 text-[10px] font-medium tracking-wide uppercase">Recommended</span>
+                      {q.recommendation}
+                    </Button>
+                  )}
+                  {(q.options ?? []).map((option) => (
+                    <Button
+                      key={option}
+                      className="h-auto w-full justify-start py-2 text-left whitespace-normal"
+                      onClick={() => answer(option)}
+                    >
+                      {option}
+                    </Button>
+                  ))}
+                </div>
+                <Textarea rows={2} aria-label="Your answer" placeholder="Or write your own answer…" autoFocus value={draftAnswer} onChange={(e) => setDraftAnswer(e.target.value)} />
+                <div className="flex items-center justify-end gap-2">
+                  {current > 0 && <Button size="sm" variant="ghost" onClick={back}>Back</Button>}
+                  <Button size="sm" variant="ghost" onClick={() => answer('')}>Skip</Button>
+                  <Button size="sm" variant="gradient" disabled={!draftAnswer.trim()} onClick={() => answer(draftAnswer)}>
+                    <Flame size={13} /> Send <Kbd className="border-white/25 bg-white/10 text-white/80">{mod}↵</Kbd>
+                  </Button>
+                </div>
+              </div>
+            )}
           </>
         )}
 
@@ -216,13 +269,10 @@ export function GrillPanel(props: {
         <div className="flex flex-wrap items-center gap-2">
           {questions && (
             <>
-              <Button variant="ghost" disabled={loading} onClick={() => setAnswers((current) => current.map((a, i) => (a.trim() ? a : questions[i].recommendation)))}>
-                Accept all recommendations
+              <Button variant="ghost" disabled={loading} onClick={acceptRemaining}>
+                Accept remaining recommendations
               </Button>
               <Button disabled={loading} onClick={() => submit(true)}>Finish now</Button>
-              <Button variant="gradient" disabled={!canSend} onClick={() => submit(false)}>
-                <Flame size={13} /> Send answers <Kbd className="border-white/25 bg-white/10 text-white/80">{mod}↵</Kbd>
-              </Button>
             </>
           )}
           {spec && (

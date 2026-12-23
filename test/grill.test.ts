@@ -20,7 +20,7 @@ import type { AgentResult, AgentRunOptions } from '../src/main/agents/types'
 import { initAttachments } from '../src/main/attachments'
 import { initDb, getDb } from '../src/main/db'
 import { modelMetadata } from '../src/main/openrouter/catalog'
-import { grillPrompt, parseGrillStep } from '../src/main/orchestration/grillPrompt'
+import { GRILL_SCHEMA, grillPrompt, parseGrillStep } from '../src/main/orchestration/grillPrompt'
 import * as repo from '../src/main/repo'
 import { cancel, cancelAllGrills, eligible, next } from '../src/main/services/grill'
 import { saveTaskSpec } from '../src/main/services/tasks'
@@ -44,6 +44,16 @@ describe('grill prompt and parsing', () => {
     expect(prompt).toContain('The user wants to finish now')
     expect(prompt.match(/<\/draft>/g)).toHaveLength(1)
     expect(grillPrompt({ title: 'Theme', description: '', rounds: [] })).not.toContain('finish now')
+  })
+
+  it('parses options, requires them in the schema and asks for them in the prompt', () => {
+    const q = { question: 'Theme?', recommendation: 'Dark', options: [' Light ', '', 'dark', 'Light', 'System', 'A', 'B', 3] }
+    expect(parseGrillStep({ structured: { ...base, questions: [q] }, finalText: '' }, false))
+      .toEqual({ kind: 'questions', questions: [{ question: 'Theme?', recommendation: 'Dark', options: ['Light', 'System', 'A', 'B'] }] })
+    expect(parseGrillStep({ structured: { ...base, questions: [{ ...q, options: [] }] }, finalText: '' }, false))
+      .toEqual({ kind: 'questions', questions: [{ question: 'Theme?', recommendation: 'Dark' }] })
+    expect(GRILL_SCHEMA.properties.questions.items.required).toContain('options')
+    expect(grillPrompt({ title: 'T', description: '', rounds: [] })).toContain('options')
   })
 
   it('parses questions, specifications and JSON inside text, and rejects invalid output', () => {

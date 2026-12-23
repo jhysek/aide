@@ -1,6 +1,11 @@
 import type { AttachmentUpload, Task } from './types'
 
-export interface GrillQuestion { question: string; recommendation: string }
+export interface GrillQuestion {
+  question: string
+  recommendation: string
+  /** Alternative answers besides the recommendation (may be absent/empty = free text only). */
+  options?: string[]
+}
 /** answers[i] belongs to questions[i]; '' = not answered. */
 export interface GrillRound { questions: GrillQuestion[]; answers: string[] }
 
