@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import { Flame, Loader2 } from 'lucide-react'
+import { Check, Flame, Loader2, Pencil } from 'lucide-react'
 import { Button, Input, Kbd, Label, Textarea } from '@/components/ui'
 import { Markdown } from '@/components/Markdown'
 import { errorText } from '@/features/task/FollowUpComposer'
@@ -26,7 +26,9 @@ export function GrillPanel(props: {
   const [questions, setQuestions] = useState<GrillQuestion[] | null>(null)
   const [answers, setAnswers] = useState<string[]>([])
   const [current, setCurrent] = useState(0)
+  const [reached, setReached] = useState(0)
   const [draftAnswer, setDraftAnswer] = useState('')
+  const activeCard = useRef<HTMLDivElement>(null)
   const [spec, setSpec] = useState<GrillSpec | null>(null)
   const [comment, setComment] = useState<string | null>(null)
   const [loading, setLoading] = useState(true)
@@ -69,6 +71,7 @@ export function GrillPanel(props: {
         setQuestions(step.kind === 'questions' ? step.questions : null)
         setAnswers(step.kind === 'questions' ? step.questions.map(() => '') : [])
         setCurrent(0)
+        setReached(0)
         setDraftAnswer('')
         setSpec(step.kind === 'spec' ? { title: step.title, description: step.description } : null)
       }
@@ -92,6 +95,15 @@ export function GrillPanel(props: {
     props.onDirtyChange?.(dirty)
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [dirty])
+
+  useEffect(() => {
+    const card = activeCard.current
+    if (loading || !questions || !card) return
+    const area = card.parentElement
+    // Cards taller than the scroll area must start at their top so the question stays visible.
+    const tall = !!area && card.offsetHeight > area.clientHeight
+    card.scrollIntoView({ block: tall ? 'start' : 'nearest', behavior: 'smooth' })
+  }, [current, questions, loading])
 
   /** Stored answers of the round plus the answer typed right now. */
   const currentAnswers = () => answers.map((a, i) => (i === current ? draftAnswer : a).trim())
@@ -130,22 +142,29 @@ export function GrillPanel(props: {
     setAnswers(next)
     if (current + 1 < questions.length) {
       setCurrent(current + 1)
+      setReached(Math.max(reached, current + 1))
       setDraftAnswer(next[current + 1] ?? '')
     } else {
       setDraftAnswer(next[current])
       void send([...rounds, { questions, answers: next.map((a) => a.trim()) }], false)
     }
   }
-  const back = () => {
-    setCurrent(current - 1)
-    setDraftAnswer(answers[current - 1] ?? '')
+  /** Jumps to an already visited question of this round, keeping what is typed in the one being left. */
+  const goTo = (index: number) => {
+    if (!questions || loading || index === current || index < 0 || index > reached) return
+    const next = answers.map((a, j) => (j === current ? draftAnswer.trim() : a))
+    setAnswers(next)
+    setCurrent(index)
+    setDraftAnswer(next[index] ?? '')
   }
+  const back = () => goTo(current - 1)
   const acceptRemaining = () => {
     if (!questions) return
     const next = currentAnswers().map((a, i) => a || questions[i].recommendation)
     const last = questions.length - 1
     setAnswers(next)
     setCurrent(last)
+    setReached(last)
     setDraftAnswer(next[last])
     void send([...rounds, { questions, answers: next }], false)
   }
@@ -179,21 +198,45 @@ export function GrillPanel(props: {
         {questions && q && (
           <>
             {questions.slice(0, current).map((done, i) => (
-              <div key={`done-${i}`} className="rounded-lg border border-line px-3 py-2 text-[12px] text-muted">
-                <div className="line-clamp-2">{done.question}</div>
-                <div className="selectable text-fg">{answers[i] || <span className="text-faint">Not answered</span>}</div>
-              </div>
+              <button
+                key={`done-${i}`}
+                type="button"
+                disabled={loading}
+                aria-label={`Edit answer to question ${i + 1}`}
+                onClick={() => goTo(i)}
+                className="flex w-full cursor-pointer items-start gap-2 rounded-lg border border-line px-3 py-2 text-left text-[12px] text-muted hover:border-accent/60 hover:bg-accent/5 disabled:cursor-default"
+              >
+                <span className="min-w-0 flex-1">
+                  <span className="line-clamp-2 block">{done.question}</span>
+                  <span className="selectable block text-fg">{answers[i] || <span className="text-faint">Not answered</span>}</span>
+                </span>
+                <span className="flex shrink-0 items-center gap-1 text-[11px] text-faint"><Pencil size={12} /> Edit</span>
+              </button>
             ))}
             {!loading && (
-              <div key={`${rounds.length}-${current}`} className="space-y-2">
+              <div key={`${rounds.length}-${current}`} ref={activeCard} className="space-y-2 rounded-lg border border-accent/60 bg-accent/5 p-3">
                 <Label>Round {rounds.length + 1} · Question {current + 1} of {questions.length}</Label>
-                <Markdown className="markdown-compact selectable text-[13px]">{q.question}</Markdown>
+                <div className="flex gap-1">
+                  {questions.map((_, i) => (
+                    <button
+                      key={i}
+                      type="button"
+                      aria-label={`Question ${i + 1}`}
+                      aria-current={i === current ? 'step' : undefined}
+                      disabled={i > reached}
+                      onClick={() => goTo(i)}
+                      className={`h-1.5 flex-1 rounded-full ${i === current ? 'bg-accent' : answers[i] ? 'bg-accent/40' : 'bg-line'} ${i > reached ? 'cursor-default' : 'cursor-pointer'}`}
+                    />
+                  ))}
+                </div>
+                <Markdown className="markdown-compact selectable text-[15px]! font-semibold text-fg">{q.question}</Markdown>
                 <div className="flex flex-col gap-1.5">
                   {q.recommendation && (
                     <Button
-                      className="h-auto w-full justify-start border border-accent bg-accent/10 py-2 text-left whitespace-normal hover:bg-accent/20"
+                      className={`h-auto w-full justify-start border border-accent bg-accent/10 py-2 text-left whitespace-normal hover:bg-accent/20 ${draftAnswer.trim() === q.recommendation ? 'ring-2 ring-accent' : ''}`}
                       onClick={() => answer(q.recommendation)}
                     >
+                      {draftAnswer.trim() === q.recommendation && <Check size={13} className="mr-1.5 shrink-0" />}
                       <span className="mr-2 rounded bg-accent/20 px-1.5 py-0.5 text-[10px] font-medium tracking-wide uppercase">Recommended</span>
                       {q.recommendation}
                     </Button>
@@ -201,9 +244,10 @@ export function GrillPanel(props: {
                   {(q.options ?? []).map((option) => (
                     <Button
                       key={option}
-                      className="h-auto w-full justify-start py-2 text-left whitespace-normal"
+                      className={`h-auto w-full justify-start py-2 text-left whitespace-normal ${draftAnswer.trim() === option ? 'ring-2 ring-accent' : ''}`}
                       onClick={() => answer(option)}
                     >
+                      {draftAnswer.trim() === option && <Check size={13} className="mr-1.5 shrink-0" />}
                       {option}
                     </Button>
                   ))}
