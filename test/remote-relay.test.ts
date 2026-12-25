@@ -588,6 +588,20 @@ describe('phone image uploads', () => {
     expect(params.images[0].data).toBeInstanceOf(Uint8Array); expect('upload' in params.images[0]).toBe(false)
     expect(JSON.stringify(m.params)).toBe(before)
   })
+  it('resolves image references inside a transferred grill draft', async () => {
+    const { c, execute } = setup()
+    const description = '漢'.repeat(60_000)
+    const bytes = Buffer.from(JSON.stringify({ projectId: 'project', sessionId: 'session', title: 'Draft', description, rounds: [], images: ref(png) }))
+    c.transfer(phone.deviceId, 'image/png', png)
+    c.transfer(phone.deviceId, 'application/json', bytes)
+    c.message(phone.deviceId, { kind: 'command', requestId: crypto.randomId(), method: 'grill.next', params: { transferred: { sha256: sha(bytes), size: bytes.length, mime: 'application/json' } } })
+    await tick()
+    expect(execute).toHaveBeenCalledOnce()
+    const request = (execute.mock.calls[0] as unknown as [{ op: string; params: { description: string; images: unknown[] } }])[0]
+    expect(request.op).toBe('grill.next')
+    expect(request.params.description).toBe(description)
+    expect(request.params.images).toEqual([{ name: 'a.png', mimeType: 'image/png', data: png }])
+  })
   it('waits for a late transfer', async () => {
     const { c, execute } = setup()
     c.message(phone.deviceId, cmd(ref(png))); await tick(); expect(execute).not.toHaveBeenCalled()

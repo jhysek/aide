@@ -56,7 +56,7 @@ export class RemoteBridge {
         await this.event(from, 'desktop.status', desktopStatus(requireDevice(from, 'read')))
       } else if (message.kind === 'command') {
         let params: unknown
-        try { params = await this.uploads.resolveParams(from, message.params) } catch (error) {
+        try { params = await (message.method === 'grill.next' ? this.uploads.resolveGrillParams(from, message.params) : this.uploads.resolveParams(from, message.params)) } catch (error) {
           if (this.allowed(from)) await this.response(from, message.requestId, { ok: false, error: remoteError(error) })
           return
         }

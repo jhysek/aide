@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto'
 import { IMAGE_MIME_TYPES, MAX_ATTACHMENT_BYTES, MAX_ATTACHMENTS_PER_PROMPT } from '@shared/types'
 import { ServiceError } from '../../services/errors'
+import { LIMITS } from './vendor/protocol'
 
 const TTL_MS = 5 * 60_000
 const MAX_ENTRIES = 2 * MAX_ATTACHMENTS_PER_PROMPT
@@ -22,9 +23,10 @@ export class UploadInbox {
   constructor(private now: () => number = Date.now) {}
 
   accept(deviceId: string, mime: string, data: Uint8Array): void {
-    if (!(IMAGE_MIME_TYPES as readonly string[]).includes(mime)) return
-    if (data.byteLength <= 0 || data.byteLength > MAX_ATTACHMENT_BYTES) return
-    const key = createHash('sha256').update(data).digest('base64url')
+    const json = mime === 'application/json'
+    if (!json && !(IMAGE_MIME_TYPES as readonly string[]).includes(mime)) return
+    if (data.byteLength <= 0 || data.byteLength > (json ? LIMITS.transferBytes : MAX_ATTACHMENT_BYTES)) return
+    const key = `${json ? 'json:' : ''}${createHash('sha256').update(data).digest('base64url')}`
     const device = this.entries.get(deviceId) ?? new Map<string, Entry>()
     this.entries.set(deviceId, device)
     this.prune(device)
@@ -116,6 +118,20 @@ export class UploadInbox {
     if (failed) throw firstError
     const images = settled.map((r) => (r as PromiseFulfilledResult<unknown>).value)
     return { ...params, images }
+  }
+
+  async resolveGrillParams(deviceId: string, params: unknown): Promise<unknown> {
+    if (isObject(params) && Object.hasOwn(params, 'transferred')) {
+      const ref = params.transferred
+      if (!isObject(ref) || ref.mime !== 'application/json' || typeof ref.sha256 !== 'string' || !SHA256.test(ref.sha256) || typeof ref.size !== 'number' || !Number.isInteger(ref.size) || ref.size <= 0 || ref.size > LIMITS.transferBytes) {
+        throw new ServiceError('invalid_request', 'Invalid request transfer reference.')
+      }
+      const bytes = await this.takeUpload(deviceId, `json:${ref.sha256}`, ref.size)
+      try { params = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes)) } catch {
+        throw new ServiceError('invalid_request', 'Invalid request transfer JSON.')
+      }
+    }
+    return this.resolveParams(deviceId, params)
   }
 
   clear(deviceId?: string): void {
