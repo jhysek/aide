@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os'
 import { createCipheriv, createDecipheriv, createHash } from 'node:crypto'
 import { eq } from 'drizzle-orm'
 import type { RemoteResponse } from '../src/shared/remote'
+import { MAX_ATTACHMENT_BYTES } from '../src/shared/types'
 
 vi.mock('../src/main/orchestration/pipeline', () => ({ startTask: vi.fn(), cancelTask: vi.fn(), isRunning: vi.fn(() => false) }))
 vi.mock('../src/main/terminal/ptyManager', () => ({ killTerminal: vi.fn() }))
@@ -588,6 +589,58 @@ describe('phone image uploads', () => {
     expect(params.images[0].data).toBeInstanceOf(Uint8Array); expect('upload' in params.images[0]).toBe(false)
     expect(JSON.stringify(m.params)).toBe(before)
   })
+  it('resolves a JSON params transfer and then its image refs before dispatch', async () => {
+    const { c, execute } = setup()
+    const round = { questions: [{ question: '字'.repeat(60_000), recommendation: '字'.repeat(10_000) }], answers: ['字'.repeat(10_000)] }
+    const draft = { projectId: project.id, sessionId: 'grill-session', title: 'Draft', description: 'draft', rounds: Array(50).fill(round) }
+    const json = Buffer.from(JSON.stringify({ ...draft, images: ref(png) }))
+    expect(json.length).toBeGreaterThan(8 * 1024 * 1024)
+    c.transfer(phone.deviceId, 'application/json', json); c.transfer(phone.deviceId, 'image/png', png)
+    c.message(phone.deviceId, { kind: 'command', requestId: crypto.randomId(), method: 'grill.next', params: { transferred: { sha256: sha(json), size: json.length, mime: 'application/json' } } }); await tick()
+    const params = (execute.mock.calls[0] as unknown as [{ params: { rounds: (typeof round)[]; images: Record<string, unknown>[] } }])[0].params
+    expect(params.rounds).toHaveLength(50)
+    expect(params.rounds[49]).toEqual(round)
+    expect(params.images[0]).toEqual({ name: 'a.png', mimeType: 'image/png', data: png })
+  })
+  it('dispatches transferred grill params when their images fill the image cache', async () => {
+    const { c, execute, reply } = setup()
+    const images = Array.from({ length: 6 }, (_, index) => {
+      const data = new Uint8Array(MAX_ATTACHMENT_BYTES)
+      data.set(png)
+      data[data.length - 1] = index
+      c.transfer(phone.deviceId, 'image/png', data)
+      return { name: `image-${index}.png`, mimeType: 'image/png', upload: { sha256: sha(data), size: data.length } }
+    })
+    const draft = { projectId: project.id, sessionId: 'grill-session', title: 'Draft', description: '字'.repeat(100_000), rounds: [] }
+    const json = Buffer.from(JSON.stringify({ ...draft, images }))
+    const requestId = crypto.randomId()
+    c.transfer(phone.deviceId, 'application/json', json)
+    vi.useFakeTimers()
+    c.message(phone.deviceId, {
+      kind: 'command', requestId, method: 'grill.next',
+      params: { transferred: { sha256: sha(json), size: json.length, mime: 'application/json' } }
+    })
+    await vi.advanceTimersByTimeAsync(30_001)
+    expect(reply(requestId)?.result).toEqual({ ok: true, result: 1 })
+    const { params } = (execute.mock.calls[0] as unknown as [{ params: typeof draft & {
+      images: { name: string; mimeType: string; data: Uint8Array }[]
+    } }])[0]
+    const { images: resolved, ...receivedDraft } = params
+    expect(receivedDraft).toEqual(draft)
+    expect(resolved.map(({ name, mimeType, data }) => ({ name, mimeType, upload: { sha256: sha(data), size: data.length } }))).toEqual(images)
+  })
+  it('does not resolve a transfer delivered with a different type', async () => {
+    const inbox = new UploadInbox()
+    const json = Buffer.from('{"a":1}')
+    inbox.accept('d', 'image/png', json)
+    await expect(inbox.resolveGrillParams('d', { transferred: { sha256: sha(json), size: json.length, mime: 'application/json' } }, 10)).rejects.toMatchObject({ code: 'upload_missing' })
+    const other = Buffer.from('{"a":2}'); inbox.accept('d', 'application/json', other)
+    await expect(inbox.resolveParams('d', { images: [{ upload: { sha256: sha(other), size: other.length } }] }, 10)).rejects.toMatchObject({ code: 'upload_missing' })
+    const late = Buffer.from('{"a":3}')
+    const pending = inbox.resolveGrillParams('d', { transferred: { sha256: sha(late), size: late.length, mime: 'application/json' } }, 50).catch((e) => e)
+    inbox.accept('d', 'image/png', late)
+    expect(await pending).toMatchObject({ code: 'upload_missing' })
+  })
   it('resolves image references inside a transferred grill draft', async () => {
     const { c, execute } = setup()
     const description = '漢'.repeat(60_000)
@@ -734,6 +787,18 @@ describe('UploadInbox limits', () => {
     await expect(inbox.take('d', sha(img(0)), 4, 10)).rejects.toMatchObject({ code: 'upload_missing' })
     await expect(inbox.take('d', sha(img(1)), 4, 10)).resolves.toBeDefined()
     await expect(inbox.take('d', sha(img(20)), 4, 10)).resolves.toBeDefined()
+  })
+  it('resolves params transferred as application/json and rejects bad references', async () => {
+    const inbox = new UploadInbox()
+    const body = Buffer.from(JSON.stringify({ title: 't', description: 'x'.repeat(200 * 1024) }))
+    const ref = { sha256: sha(body), size: body.length, mime: 'application/json' }
+    inbox.accept('d', 'application/json', body)
+    await expect(inbox.resolveGrillParams('d', { transferred: ref })).resolves.toEqual({ title: 't', description: 'x'.repeat(200 * 1024) })
+    await expect(inbox.resolveGrillParams('d', { transferred: { ...ref, mime: 'image/png' } })).rejects.toMatchObject({ code: 'invalid_request' })
+    await expect(inbox.resolveGrillParams('d', { transferred: ref, extra: 1 })).rejects.toMatchObject({ code: 'invalid_request' })
+    await expect(inbox.resolveGrillParams('other', { transferred: ref }, 10)).rejects.toMatchObject({ code: 'upload_missing' })
+    const bad = Buffer.from('{nope'); inbox.accept('d', 'application/json', bad)
+    await expect(inbox.resolveGrillParams('d', { transferred: { sha256: sha(bad), size: bad.length, mime: 'application/json' } })).rejects.toMatchObject({ code: 'invalid_request' })
   })
   it('evicts oldest beyond 60 MB per device', async () => {
     const inbox = new UploadInbox(), mb = 10 * 1024 * 1024

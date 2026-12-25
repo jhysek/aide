@@ -5,9 +5,13 @@ import { LIMITS } from './vendor/protocol'
 
 const TTL_MS = 5 * 60_000
 const MAX_ENTRIES = 2 * MAX_ATTACHMENTS_PER_PROMPT
-const MAX_TOTAL_BYTES = 60 * 1024 * 1024
+const MAX_IMAGE_TOTAL_BYTES = 60 * 1024 * 1024
 const MAX_WAITERS = 10
+const JSON_MIME = 'application/json'
 const SHA256 = /^[A-Za-z0-9_-]{43}$/
+
+type Kind = 'json' | 'image'
+const slot = (kind: Kind, sha256: string) => `${kind}:${sha256}`
 
 interface Entry { data: Uint8Array; at: number }
 interface Waiter { key: string; resolve: (data: Uint8Array) => void; reject: (error: Error) => void; timer: ReturnType<typeof setTimeout> }
@@ -16,33 +20,36 @@ const isObject = (value: unknown): value is Record<string, unknown> =>
   !!value && typeof value === 'object' && !Array.isArray(value) && (Object.getPrototypeOf(value) === Object.prototype || Object.getPrototypeOf(value) === null)
 const missing = () => new ServiceError('upload_missing', 'Attachment upload did not arrive. Try again.')
 
-/** Per-device store of phone-uploaded images, referenced by SHA-256 from command params. */
+/** Per-device store of phone-uploaded images and command params, referenced by SHA-256. */
 export class UploadInbox {
-  private entries = new Map<string, Map<string, Entry>>()
+  private entries: Record<Kind, Map<string, Map<string, Entry>>> = { image: new Map(), json: new Map() }
   private waiters = new Map<string, Set<Waiter>>()
   constructor(private now: () => number = Date.now) {}
 
   accept(deviceId: string, mime: string, data: Uint8Array): void {
-    const json = mime === 'application/json'
+    const json = mime === JSON_MIME
     if (!json && !(IMAGE_MIME_TYPES as readonly string[]).includes(mime)) return
     if (data.byteLength <= 0 || data.byteLength > (json ? LIMITS.transferBytes : MAX_ATTACHMENT_BYTES)) return
-    const key = `${json ? 'json:' : ''}${createHash('sha256').update(data).digest('base64url')}`
-    const device = this.entries.get(deviceId) ?? new Map<string, Entry>()
-    this.entries.set(deviceId, device)
+    const kind = json ? 'json' : 'image'
+    const entries = this.entries[kind]
+    const sha256 = createHash('sha256').update(data).digest('base64url')
+    const device = entries.get(deviceId) ?? new Map<string, Entry>()
+    entries.set(deviceId, device)
     this.prune(device)
     const stored = new Uint8Array(data)
-    device.delete(key)
-    device.set(key, { data: stored, at: this.now() })
+    device.delete(sha256)
+    device.set(sha256, { data: stored, at: this.now() })
+    const maxTotalBytes = json ? LIMITS.transferBytes : MAX_IMAGE_TOTAL_BYTES
     let total = 0
     for (const entry of device.values()) total += entry.data.byteLength
     for (const oldest of device.keys()) {
-      if (device.size <= MAX_ENTRIES && total <= MAX_TOTAL_BYTES) break
-      if (oldest === key) continue
+      if (device.size <= MAX_ENTRIES && total <= maxTotalBytes) break
       total -= device.get(oldest)!.data.byteLength
       device.delete(oldest)
     }
     const pending = this.waiters.get(deviceId)
     if (!pending) return
+    const key = slot(kind, sha256)
     for (const waiter of [...pending]) {
       if (waiter.key !== key) continue
       pending.delete(waiter)
@@ -53,14 +60,16 @@ export class UploadInbox {
   }
 
   take(deviceId: string, sha256: string, size: number, timeoutMs = 30_000): Promise<Uint8Array> {
-    return this.takeUpload(deviceId, sha256, size, timeoutMs)
+    return this.takeUpload(deviceId, 'image', sha256, size, timeoutMs)
   }
 
-  private async takeUpload(deviceId: string, sha256: string, size: number, timeoutMs = 30_000, cancels?: (() => void)[]): Promise<Uint8Array> {
-    const device = this.entries.get(deviceId)
+  private async takeUpload(deviceId: string, kind: Kind, sha256: string, size: number, timeoutMs = 30_000, cancels?: (() => void)[]): Promise<Uint8Array> {
+    const key = slot(kind, sha256)
+    const entries = this.entries[kind]
+    const device = entries.get(deviceId)
     if (device) {
       this.prune(device)
-      if (!device.size) this.entries.delete(deviceId)
+      if (!device.size) entries.delete(deviceId)
     }
     const found = device?.get(sha256)
     const check = (data: Uint8Array): Uint8Array => {
@@ -73,7 +82,7 @@ export class UploadInbox {
     this.waiters.set(deviceId, pending)
     const data = await new Promise<Uint8Array>((resolve, reject) => {
       const waiter: Waiter = {
-        key: sha256, resolve, reject,
+        key, resolve, reject,
         timer: setTimeout(() => {
           pending.delete(waiter)
           if (!pending.size && this.waiters.get(deviceId) === pending) this.waiters.delete(deviceId)
@@ -109,7 +118,7 @@ export class UploadInbox {
       const ref = refs[i]
       if (!ref) return item
       const { upload: _upload, ...rest } = item as Record<string, unknown>
-      try { return { ...rest, data: await this.takeUpload(deviceId, ref.sha256, ref.size, timeoutMs, cancels) } } catch (error) {
+      try { return { ...rest, data: await this.takeUpload(deviceId, 'image', ref.sha256, ref.size, timeoutMs, cancels) } } catch (error) {
         if (!failed) { failed = true; firstError = error }
         cancels.forEach((cancel) => cancel())
         throw error
@@ -120,18 +129,23 @@ export class UploadInbox {
     return { ...params, images }
   }
 
-  async resolveGrillParams(deviceId: string, params: unknown): Promise<unknown> {
+  /** Params too large for one relay message arrive as an application/json transfer referenced by hash. */
+  async resolveGrillParams(deviceId: string, params: unknown, timeoutMs?: number): Promise<unknown> {
     if (isObject(params) && Object.hasOwn(params, 'transferred')) {
       const ref = params.transferred
-      if (!isObject(ref) || ref.mime !== 'application/json' || typeof ref.sha256 !== 'string' || !SHA256.test(ref.sha256) || typeof ref.size !== 'number' || !Number.isInteger(ref.size) || ref.size <= 0 || ref.size > LIMITS.transferBytes) {
+      if (Object.keys(params).length !== 1 || !isObject(ref) || ref.mime !== JSON_MIME) {
         throw new ServiceError('invalid_request', 'Invalid request transfer reference.')
       }
-      const bytes = await this.takeUpload(deviceId, `json:${ref.sha256}`, ref.size)
+      const { sha256, size } = ref
+      if (typeof sha256 !== 'string' || !SHA256.test(sha256) || typeof size !== 'number' || !Number.isInteger(size) || size <= 0 || size > LIMITS.transferBytes) {
+        throw new ServiceError('invalid_request', 'Invalid request transfer reference.')
+      }
+      const bytes = await this.takeUpload(deviceId, 'json', sha256, size, timeoutMs)
       try { params = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes)) } catch {
         throw new ServiceError('invalid_request', 'Invalid request transfer JSON.')
       }
     }
-    return this.resolveParams(deviceId, params)
+    return this.resolveParams(deviceId, params, timeoutMs)
   }
 
   clear(deviceId?: string): void {
@@ -140,8 +154,10 @@ export class UploadInbox {
       this.waiters.delete(id)
       for (const waiter of pending ?? []) { clearTimeout(waiter.timer); waiter.reject(missing()) }
     }
-    if (deviceId === undefined) this.entries.clear()
-    else this.entries.delete(deviceId)
+    for (const entries of Object.values(this.entries)) {
+      if (deviceId === undefined) entries.clear()
+      else entries.delete(deviceId)
+    }
   }
 
   private prune(device: Map<string, Entry>): void {
