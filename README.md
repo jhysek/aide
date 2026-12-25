@@ -79,7 +79,7 @@ GUI smoke test. The app uses bundle ID `dev.aide.desktop`, the package version, 
 `resources/icon.icns`.
 
 Default output: **`dist/dmg/aIDE-<package-version>-<arch>.dmg`** (currently, for example,
-`dist/dmg/aIDE-0.1.0-arm64.dmg`). Open it and copy `aIDE.app` to Applications. The owned
+`dist/dmg/aIDE-0.1.1-arm64.dmg`). Open it and copy `aIDE.app` to Applications. The owned
 staging directory `dist/dmg/.build-dmg/` is removed on success/failure; the selected
 version/architecture's old DMG is removed when a build starts so failure cannot leave a
 stale success. Other `dist/` files and other DMG versions are preserved. Symlinked
