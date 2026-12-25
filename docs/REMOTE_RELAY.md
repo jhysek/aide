@@ -71,6 +71,9 @@ always contain the full remote API envelope:
 ```
 
 Application errors use that response envelope. They do not use `kind: 'error'`.
+The Grill me interview exposes `grill.eligible`, `grill.next`, `grill.cancel`,
+and `grill.save`. `grill.next` is a long-running mutation; poll `commands.status`
+with its command ID while waiting for the interview turn.
 For JSON responses above 150 KiB, the desktop first sends an encrypted
 `application/json` transfer, followed by:
 

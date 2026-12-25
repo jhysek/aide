@@ -50,7 +50,7 @@ export async function next(input: GrillRequest, owner?: Owner): Promise<GrillSte
     throw new ServiceError('conflict', 'Grill me is only available before work on the task begins.')
   }
   if (active.has(input.sessionId)) throw new ServiceError('busy', 'The interview is already waiting for a reply.')
-  if (owner && (owner.isDestroyed() || owner.isCrashed())) throw new Error('The interview was cancelled.')
+  if (owner && (owner.isDestroyed() || owner.isCrashed())) throw new ServiceError('conflict', 'The interview was cancelled.')
 
   const turn: ActiveGrill = { owner, settled: Promise.resolve() }
   const ownerClosed = () => stop(turn, 'cancelled')
@@ -89,8 +89,8 @@ function stop(turn: ActiveGrill, reason: NonNullable<ActiveGrill['stopped']>): v
 }
 
 function assertRunning(turn: ActiveGrill): void {
-  if (turn.stopped === 'timeout') throw new Error('The interview timed out after 10 minutes. Try again.')
-  if (turn.stopped) throw new Error('The interview was cancelled.')
+  if (turn.stopped === 'timeout') throw new ServiceError('conflict', 'The interview timed out after 10 minutes. Try again.')
+  if (turn.stopped) throw new ServiceError('conflict', 'The interview was cancelled.')
 }
 
 function limitation(agent: AgentConfig, needsWeb: boolean): string | undefined {
@@ -137,7 +137,7 @@ async function execute(input: GrillRequest, project: Project, turn: ActiveGrill)
     const primary = candidates[0]
     const primaryLimitation = limitation(primary, needsWeb)
     const chain = candidates.filter((agent) => !limitation(agent, needsWeb))
-    if (!chain.length) throw new Error(primaryLimitation ?? 'No compatible interview model is configured.')
+    if (!chain.length) throw new ServiceError('invalid_request', primaryLimitation ?? 'No compatible interview model is configured.')
     if (primaryLimitation && !input.allowFallback) return offerFallback(primaryLimitation, chain[0])
     if (primary.provider === 'openrouter' && !primaryLimitation) {
       const meta = await modelMetadata(primary.model)
@@ -148,7 +148,7 @@ async function execute(input: GrillRequest, project: Project, turn: ActiveGrill)
         for (const candidate of openRouterFallbacks(roleFallbackOpenRouterTier(primary, 'orchestrator'), orReq)) {
           if (!chain.some((agent) => agent.provider === 'openrouter' && agent.model === candidate.model)) chain.push(candidate)
         }
-        if (!chain.length) throw new Error(`The selected OpenRouter model is incompatible. ${issues.join(' ')}`)
+        if (!chain.length) throw new ServiceError('invalid_request', `The selected OpenRouter model is incompatible. ${issues.join(' ')}`)
       }
     }
     const exhausted = createExhaustionTracker()
@@ -187,7 +187,7 @@ async function execute(input: GrillRequest, project: Project, turn: ActiveGrill)
         turn.process = undefined
       }
       assertRunning(turn)
-      if (result.cancelled) throw new Error('The interview was cancelled.')
+      if (result.cancelled) throw new ServiceError('conflict', 'The interview was cancelled.')
       const failure = result.isError ? classifyFallbackFailure(result) : null
       if (!failure) break
       const quota = await cachedQuotaExhausted()

@@ -7,12 +7,12 @@ import { eq } from 'drizzle-orm'
 import type { ChatApproval, ChatApprovalAction, Project, ProjectContextFiles } from '../src/shared/types'
 import type { TaskStartResult } from '../src/shared/remote'
 
-vi.mock('../src/main/orchestration/pipeline', () => ({ startTask: vi.fn(), cancelTask: vi.fn(), isRunning: vi.fn(() => false) }))
+vi.mock('../src/main/orchestration/pipeline', () => ({ startTask: vi.fn(), cancelTask: vi.fn(), isRunning: vi.fn(() => false), hasTaskStarted: vi.fn(() => false) }))
 vi.mock('../src/main/terminal/ptyManager', () => ({ killTerminal: vi.fn() }))
 vi.mock('../src/main/orchestration/titles', () => ({ fallbackTitle: (s: string) => s.slice(0, 50), generateTitle: vi.fn() }))
 vi.mock('../src/main/git/worktrees', async (original) => ({ ...await original<typeof import('../src/main/git/worktrees')>(), assertWorktree: vi.fn(), applyToMain: vi.fn(), removeWorktree: vi.fn() }))
 vi.mock('../src/main/agents/registry', () => ({ getAdapter: vi.fn(), listModels: vi.fn(() => [{ provider: 'claude', model: 'm1', label: 'M1' }]) }))
-vi.mock('../src/main/orchestration/context', () => ({ loadProjectContext: vi.fn(() => new Promise(() => {})), projectInstructions: vi.fn() }))
+vi.mock('../src/main/orchestration/context', () => ({ loadProjectContext: vi.fn(() => new Promise(() => {})), projectInstructions: vi.fn(), PROJECT_CONTEXT_CONTRACT: '' }))
 vi.mock('../src/main/usage', () => ({ getSubscriptionUsage: vi.fn() }))
 vi.mock('electron', () => ({ powerSaveBlocker: { start: vi.fn(() => 1), stop: vi.fn() } }))
 
@@ -27,6 +27,8 @@ import { getSubscriptionUsage } from '../src/main/usage'
 import { paramsHash, lookupCommand } from '../src/main/remote/commands'
 import { registerDevice, revokeDevice } from '../src/main/remote/devices'
 import { tasks } from '../src/main/services/tasks'
+import * as grill from '../src/main/services/grill'
+import { ServiceError } from '../src/main/services/errors'
 import { projects } from '../src/main/services/projects'
 import { repos } from '../src/main/services/repos'
 import { withRepositoryLock, withTaskLock } from '../src/main/services/taskLock'
@@ -83,6 +85,41 @@ afterEach(async () => {
 })
 
 describe('remote allowlist and authorization', () => {
+  it('registers grill operations and validates rounds and task attachments', async () => {
+    expect(operations['grill.eligible']).toMatchObject({ kind: 'query', permission: 'read' })
+    for (const op of ['grill.next', 'grill.cancel', 'grill.save']) expect(operations[op]).toMatchObject({ kind: 'mutation', permission: 'control' })
+    const task = repo.createTask(input())
+    expect(await call('grill.eligible', taskParams(task.id))).toEqual({ ok: true, result: true })
+    const request = { ...input(), sessionId: 'session', rounds: [{ questions: [{ question: 'Why?', recommendation: '' }], answers: [] }] }
+    expect(await call('grill.next', request, 'invalid-round')).toMatchObject({ error: { code: 'invalid_request' } })
+    expect(await call('grill.next', { ...request, rounds: [], taskId: task.id, images: [image] }, 'invalid-images')).toMatchObject({ error: { code: 'invalid_request' } })
+    expect(await call('grill.save', { ...taskParams(task.id), description: 'Specification' }, 'save')).toMatchObject({ ok: true, result: { description: 'Specification' } })
+    repo.updateTask(task.id, { column: 'done' })
+    expect(await call('grill.save', { ...taskParams(task.id), description: 'Late' }, 'late-save')).toMatchObject({ error: { code: 'conflict' } })
+  })
+  it('isolates grill cancellation by device', async () => {
+    registerDevice({ id: 'phone2', name: 'Phone 2', canRead: true, canControl: true, projectIds: [project.id] })
+    const nextSpy = vi.spyOn(grill, 'next')
+    const pending = call('grill.next', { ...input(), sessionId: 'session', rounds: [] }, 'next')
+    await tick()
+    expect(nextSpy).toHaveBeenCalledWith(expect.objectContaining({ sessionId: 'remote-phone-session' }))
+    expect(await call('grill.cancel', { projectId: project.id, sessionId: 'session' }, 'other-cancel', 'phone2')).toEqual({ ok: true, result: null })
+    const cancel = call('grill.cancel', { projectId: project.id, sessionId: 'session' }, 'cancel')
+    chatContext.resolve(emptyContext)
+    expect(await pending).toMatchObject({ error: { code: 'conflict', message: 'The interview was cancelled.' } })
+    expect(await cancel).toEqual({ ok: true, result: null })
+    nextSpy.mockRestore()
+  })
+  it('preserves safe grill errors and hides other failures', async () => {
+    const spy = vi.spyOn(grill, 'next')
+    try {
+      const request = { ...input(), sessionId: 'session', rounds: [] }
+      spy.mockRejectedValueOnce(new Error('/private/agent output'))
+      expect(await call('grill.next', request, 'failure')).toMatchObject({ error: { code: 'internal', message: 'The interview agent failed. Check the CLI login and project model settings on the desktop.' } })
+      spy.mockRejectedValueOnce(new ServiceError('conflict', 'The interview was cancelled.'))
+      expect(await call('grill.next', request, 'cancelled')).toMatchObject({ error: { code: 'conflict', message: 'The interview was cancelled.' } })
+    } finally { spy.mockRestore() }
+  })
   it('exposes usage as a global read query and validates refresh requests', async () => {
     const usage = {
       claude: { provider: 'claude', status: 'ok', fiveHour: { usedPercent: 25, resetsAt: 1234 }, weekly: null, fetchedAt: 1000 },

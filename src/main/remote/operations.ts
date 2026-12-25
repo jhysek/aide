@@ -7,7 +7,8 @@ import { setChatOrigin, watchTask } from './watches'
 import { LOCAL_MCP_DEVICE_ID } from '../mcpServer/device'
 import * as repo from '../repo'
 import { listDocuments, readDocument } from '../documents'
-import { tasks, assertTaskInProject, assertRunInTask } from '../services/tasks'
+import { tasks, assertTaskInProject, assertRunInTask, saveTaskSpec } from '../services/tasks'
+import * as grill from '../services/grill'
 import { chat } from '../services/chat'
 import { repos, resolveRepo, statusAll, assertRepoFile, discardFiles as discardRepoFiles } from '../services/repos'
 import { isNested } from '../git/repos'
@@ -56,6 +57,21 @@ async function watched<T>(result: T | Promise<T>, { device }: Context, taskId: (
 }
 const project = { projectId: v.id }
 const task = { ...project, taskId: v.id }
+const grillRoundShape = v.object({
+  questions: v.array(v.object({ question: v.string(110_000), recommendation: v.string(10_000), options: v.optional(v.array(v.string(2_000), 20)) }), 20),
+  answers: v.array(v.string(10_000), 20)
+})
+const grillRound: v.Validator<ReturnType<typeof grillRoundShape>> = (value) => {
+  const round = grillRoundShape(value)
+  if (round.answers.length !== round.questions.length) v.invalid('Each question requires an answer.')
+  return round
+}
+const grillNextShape = v.object({ ...project, sessionId: v.id, taskId: v.optional(v.id), title: v.string(200), description: v.string(100_000), rounds: v.array(grillRound, 50), finish: v.optional(v.boolean), allowFallback: v.optional(v.boolean), images: v.optional(v.images) })
+const grillNext: v.Validator<ReturnType<typeof grillNextShape>> = (value) => {
+  const params = grillNextShape(value)
+  if (params.taskId !== undefined && params.images !== undefined) v.invalid('Attachments are only allowed for a new task.')
+  return params
+}
 const stash = v.optional(v.object({ stash: v.optional(v.boolean) }))
 const columns = v.enumeration(['backlog', 'in_progress', 'review', 'done'] as const)
 const repoParams = { ...project, repoPath: v.string(4096, true) }
@@ -216,6 +232,7 @@ const remotelyApprovable = (p: { projectId: string; approvalId: string }) => {
  * access is available to controlling devices only when explicitly enabled. Chat
  * approvals can be decided by controlling devices, except that approvals requiring
  * a secret token can only be rejected remotely, not approved.
+ * Grill interviews are available remotely with device-scoped sessions.
  */
 export const operations: Readonly<Record<string, Operation>> = Object.freeze({
   'terminal.open': operation('interactive', v.object({ ...project, ...size }), (p, { device }) => openRemoteTerminal(device.id, p.projectId, repo.getProject(p.projectId).path, p.cols, p.rows), terminalAccess),
@@ -313,6 +330,15 @@ export const operations: Readonly<Record<string, Operation>> = Object.freeze({
     if (!row) throw new ServiceError('not_found', 'Command not found.')
     if (row.projectId) requireProject(device, row.projectId)
   }),
+  'grill.eligible': operation('query', v.object(task), (p) => grill.eligible(p.projectId, p.taskId)),
+  'grill.next': operation('mutation', grillNext, async (p, { device }) => {
+    try { return await grill.next({ ...p, sessionId: `remote-${device.id}-${p.sessionId}` }) } catch (error) {
+      if (error instanceof ServiceError) throw error
+      throw new ServiceError('internal', 'The interview agent failed. Check the CLI login and project model settings on the desktop.')
+    }
+  }),
+  'grill.cancel': operation('mutation', v.object({ ...project, sessionId: v.id }), async (p, { device }) => { await grill.cancel(`remote-${device.id}-${p.sessionId}`); return null }),
+  'grill.save': operation('mutation', v.object({ ...task, title: v.optional(v.string(200)), description: v.string(100_000) }), (p) => saveTaskSpec(p)),
   'tasks.create': operation('mutation', v.object({ ...project, title: v.string(200), description: v.string(100_000), images: v.optional(v.images), mode: v.optional(v.enumeration(['implement', 'plan'] as const)), skipReview: v.optional(v.boolean), direct: v.optional(v.boolean) }), (p, context) => watched(tasks.create(p), context, (created) => created.id)),
   'tasks.update': operation('mutation', v.object({ ...task, patch: v.object({ title: v.optional(v.string(200)), description: v.optional(v.string(100_000)) }) }), (p) => tasks.update(p.taskId, p.patch)),
   'tasks.move': operation('mutation', v.object({ ...task, column: columns, orderedIds: v.array(v.id, 10_000) }), (p) => tasks.move(p.taskId, p.column, p.orderedIds)),

@@ -1,5 +1,6 @@
 /** Pure prompt and parsing helpers of the "Grill me" interview (no electron / db imports). */
 import type { GrillQuestion, GrillRound, GrillStep } from '@shared/grill'
+import { ServiceError } from '../services/errors'
 import { imagesBlock } from './prompts'
 import { sanitizeTitle } from './titleText'
 
@@ -87,7 +88,7 @@ export function parseGrillStep(res: { structured: unknown; finalText: string }, 
   if (description && (value?.done === true || finish)) {
     return { kind: 'spec', title: sanitizeTitle(text(value?.title)), description }
   }
-  if (finish) throw new Error('The agent did not return a specification. Try again.')
+  if (finish) throw new ServiceError('internal', 'The agent did not return a specification. Try again.')
   const questions: GrillQuestion[] = (Array.isArray(value?.questions) ? value.questions : [])
     .map((item): GrillQuestion => {
       const question = text(object(item)?.question)
@@ -105,5 +106,5 @@ export function parseGrillStep(res: { structured: unknown; finalText: string }, 
     })
     .filter((q) => q.question)
   if (questions.length) return { kind: 'questions', questions }
-  throw new Error('The agent returned neither questions nor a specification. Try again.')
+  throw new ServiceError('internal', 'The agent returned neither questions nor a specification. Try again.')
 }
