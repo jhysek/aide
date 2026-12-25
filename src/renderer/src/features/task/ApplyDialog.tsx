@@ -204,9 +204,9 @@ export function ApplyDialog() {
             </div>
           )}
 
-          <div className="mt-4 flex items-center justify-between gap-2">
-            <span className="text-[11px] text-faint">As a {strategy} on the current branch</span>
-            <div className="flex gap-2">
+          <div className="mt-4 flex flex-wrap items-center justify-between gap-2">
+            <span className="shrink-0 whitespace-nowrap text-[11px] text-faint">As a {strategy} on the current branch</span>
+            <div className="ml-auto flex flex-wrap justify-end gap-2">
               {result && !result.ok && result.reason === 'dirty' ? (
                 <Button variant="gradient" disabled={busy} onClick={() => void apply(true)}>
                   {busy ? <Loader2 size={14} className="animate-spin" /> : <ArrowUpRight size={14} />} Stash my changes & apply
