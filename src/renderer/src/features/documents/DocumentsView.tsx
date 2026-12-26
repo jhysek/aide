@@ -26,11 +26,11 @@ function DocumentItem({ doc, selected, onChoose }: { doc: ProjectDocument; selec
   )
 }
 
-function FolderNode({ folder, collapsed, selected, onToggle, onChoose }: { folder: DocumentFolder; collapsed: Set<string>; selected: string | null; onToggle: (key: string) => void; onChoose: (path: string) => void }) {
-  const open = !collapsed.has(folder.key)
+function FolderNode({ folder, expanded, selected, onToggle, onChoose }: { folder: DocumentFolder; expanded: Set<string>; selected: string | null; onToggle: (key: string) => void; onChoose: (path: string) => void }) {
+  const open = expanded.has(folder.key)
   const Icon = folder.repo ? FolderGit2 : open ? FolderOpen : Folder
   return (
-    <div className="mb-1">
+    <div className={cn('mb-1 rounded-lg', open && 'bg-white/[0.03]')}>
       <button onClick={() => onToggle(folder.key)} aria-expanded={open} className="flex w-full items-center gap-1.5 rounded-lg px-2 py-1.5 text-left text-[12px] font-medium text-fg transition-colors hover:bg-white/5">
         {open ? <ChevronDown size={13} className="shrink-0 text-muted" /> : <ChevronRight size={13} className="shrink-0 text-muted" />}
         <Icon size={13} className="shrink-0 text-muted" />
@@ -39,7 +39,7 @@ function FolderNode({ folder, collapsed, selected, onToggle, onChoose }: { folde
       </button>
       {open && (
         <div className="ml-2 border-l border-line pl-1">
-          {folder.folders.map((f) => <FolderNode key={f.key} folder={f} collapsed={collapsed} selected={selected} onToggle={onToggle} onChoose={onChoose} />)}
+          {folder.folders.map((f) => <FolderNode key={f.key} folder={f} expanded={expanded} selected={selected} onToggle={onToggle} onChoose={onChoose} />)}
           {folder.documents.map((doc) => <DocumentItem key={doc.path} doc={doc} selected={doc.path === selected} onChoose={onChoose} />)}
         </div>
       )}
@@ -47,10 +47,17 @@ function FolderNode({ folder, collapsed, selected, onToggle, onChoose }: { folde
   )
 }
 
+// Per project: the last selection already handled (tree pick or ancestor reveal), so remounts and refreshes keep folder state.
+const handledSelection = new Map<string, string>()
+
 export function DocumentsView({ project }: { project: Project }) {
   const tasks = useStore((s) => s.tasks)
-  const selected = useStore((s) => s.selectedDocument[project.id] ?? null)
+  const stored = useStore((s) => s.selectedDocument[project.id] ?? null)
   const [documents, setDocuments] = useState<ProjectDocument[]>([])
+  // Explicit selections live in the store; the first document is only a local display fallback.
+  const autoPath = useRef<string | null>(null)
+  if (!documents.some((d) => d.path === autoPath.current)) autoPath.current = documents[0]?.path ?? null
+  const selected = documents.some((d) => d.path === stored) ? stored : autoPath.current
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
   const [content, setContent] = useState<string | null>(null)
@@ -58,9 +65,10 @@ export function DocumentsView({ project }: { project: Project }) {
   const [deleting, setDeleting] = useState<ProjectDocument | null>(null)
   const [deleteBusy, setDeleteBusy] = useState(false)
   const [revisionsOpen, setRevisionsOpen] = useState(false)
-  const [collapsed, setCollapsed] = useState<Set<string>>(new Set())
+  const [expanded, setExpanded] = useState<Set<string>>(new Set())
   const generation = useRef(0)
-  const choose = useCallback((path: string | null) => {
+  const choose = useCallback((path: string) => {
+    handledSelection.set(project.id, path)
     useStore.setState((s) => ({ selectedDocument: { ...s.selectedDocument, [project.id]: path } }))
   }, [project.id])
   const refresh = useCallback(async () => {
@@ -70,14 +78,12 @@ export function DocumentsView({ project }: { project: Project }) {
       if (request !== generation.current) return
       setDocuments(list)
       setError(null)
-      const current = useStore.getState().selectedDocument[project.id]
-      if (!list.some((d) => d.path === current)) choose(list[0]?.path ?? null)
     } catch (e) {
       if (request === generation.current) setError(String(e))
     } finally {
       if (request === generation.current) setLoading(false)
     }
-  }, [project.id, project.settings.docsDir, choose])
+  }, [project.id, project.settings.docsDir])
 
   useEffect(() => {
     void refresh()
@@ -91,16 +97,17 @@ export function DocumentsView({ project }: { project: Project }) {
   }, [refresh, project.id])
 
   const tree = useMemo(() => buildDocumentTree(documents, docsDir(project.settings)), [documents, project.settings])
-  const toggle = useCallback((key: string) => setCollapsed((c) => {
+  const toggle = useCallback((key: string) => setExpanded((c) => {
     const next = new Set(c)
     if (!next.delete(key)) next.add(key)
     return next
   }), [])
   useEffect(() => {
-    if (!selected) return
-    const keys = ancestorKeys(tree, selected)
-    setCollapsed((c) => (keys.some((k) => c.has(k)) ? new Set([...c].filter((k) => !keys.includes(k))) : c))
-  }, [selected, tree])
+    if (!stored || handledSelection.get(project.id) === stored || !documents.some((d) => d.path === stored)) return
+    handledSelection.set(project.id, stored)
+    const keys = ancestorKeys(tree, stored)
+    setExpanded((c) => (keys.every((k) => c.has(k)) ? c : new Set([...c, ...keys])))
+  }, [stored, tree, documents, project.id])
 
   const document = documents.find((d) => d.path === selected)
   const linkedTask = document?.taskId ? tasks[document.taskId] : undefined
@@ -159,7 +166,7 @@ export function DocumentsView({ project }: { project: Project }) {
               <Button variant="secondary" size="sm" onClick={newPlan}>New plan</Button>
             </div>
           ) : <>
-            {tree.folders.map((f) => <FolderNode key={f.key} folder={f} collapsed={collapsed} selected={selected} onToggle={toggle} onChoose={choose} />)}
+            {tree.folders.map((f) => <FolderNode key={f.key} folder={f} expanded={expanded} selected={selected} onToggle={toggle} onChoose={choose} />)}
             {tree.documents.map((doc) => <DocumentItem key={doc.path} doc={doc} selected={doc.path === selected} onChoose={choose} />)}
           </>}
         </div>
